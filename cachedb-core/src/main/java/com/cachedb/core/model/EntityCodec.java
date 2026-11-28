@@ -1,11 +1,50 @@
 package com.reactor.cachedb.core.model;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 public interface EntityCodec<T> {
+    record EncodedWrite(byte[] wireBytes, String wireText, Map<String, Object> queuedColumns) {}
+
     String toRedisValue(T entity);
     T fromRedisValue(String encoded);
     Map<String, Object> toColumns(T entity);
+
+    /** True when this codec supports clean-break BINARY_V2 schema-ordinal wire encoding. */
+    default boolean binaryWireCodec() {
+        return false;
+    }
+
+    /** UTF-8-clean schema-ordinal BINARY_V2 string representation ("~B2:...") for Redis String channels. */
+    default String toBinaryRedisValue(T entity) {
+        return toRedisValue(entity);
+    }
+
+    /** Deserializes a UTF-8-clean schema-ordinal BINARY_V2 string ("~B2:..."). */
+    default T fromBinaryRedisValue(String encoded) {
+        return fromRedisValue(encoded);
+    }
+
+    /** Direct binary wire serialization without ASCII column-name repetition or UTF-16 String copies. */
+    default byte[] toWireBytes(T entity) {
+        String text = toRedisValue(entity);
+        return text == null ? null : text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Direct binary wire deserialization. */
+    default T fromWireBytes(byte[] wire) {
+        return fromRedisValue(wire == null ? null : new String(wire, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Combined Redis wire + write-behind queue encoding so encrypted entities perform AES-GCM
+     * encryption once per write instead of encrypting separately for Redis and the queue.
+     */
+    default EncodedWrite encodeWrite(T entity) {
+        Map<String, Object> queued = toQueuedColumns(entity);
+        String text = binaryWireCodec() ? toBinaryRedisValue(entity) : toRedisValue(entity);
+        return new EncodedWrite(text == null ? null : text.getBytes(StandardCharsets.UTF_8), text, queued);
+    }
 
     /** Return a new per-runtime codec for encrypted bindings. Legacy codecs remain unchanged. */
     default EntityCodec<T> bindEncryption(com.reactor.cachedb.core.crypto.CacheKeyProvider provider) {
@@ -85,8 +124,9 @@ public interface EntityCodec<T> {
         if (columns == null || columnName == null) {
             return null;
         }
-        if (columns.containsKey(columnName)) {
-            return columns.get(columnName);
+        Object direct = columns.get(columnName);
+        if (direct != null || columns.containsKey(columnName)) {
+            return direct;
         }
         for (Map.Entry<String, Object> entry : columns.entrySet()) {
             String key = entry.getKey();

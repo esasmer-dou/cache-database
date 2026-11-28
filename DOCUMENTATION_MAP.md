@@ -5,9 +5,9 @@ Turkish version: [tr/DOKUMAN_HARITASI.md](tr/DOKUMAN_HARITASI.md)
 This page is the entry point for CacheDB documentation. It is organized by the
 questions a new user or technical lead is likely to ask.
 
-## 0.19.1 Release
+## 0.19.2 Release
 
-`0.19.1` is the latest release on the Java 21 `0.19.x` line. Start with the [v0.19.1 Release Notes](docs/releases/v0.19.1.md), [v0.19.0 Release Notes](docs/releases/v0.19.0.md), [Upgrading to CacheDB 0.19](docs/upgrading-to-0.19.md), and [Release History](docs/release-history.md).
+`0.19.2` is the latest release on the Java 21 `0.19.x` line. Start with the [v0.19.2 Release Notes](docs/releases/v0.19.2.md), [v0.19.0 Release Notes](docs/releases/v0.19.0.md), [Upgrading to CacheDB 0.19](docs/upgrading-to-0.19.md), and [Release History](docs/release-history.md).
 
 ## First-Time Reader Path
 
@@ -191,6 +191,7 @@ with evidence.
 | [Durable Write Fences](docs/durable-write-fences.md) | Persistent SQL entity/tombstone version fences across worker restarts |
 | [Database-Aware Column Limits](docs/schema-column-limits.md) | Provider-aware identifier, parameter, and column width validation |
 | [Release History](docs/release-history.md) | Version timeline and publication status summary |
+| [v0.19.2 Release Notes](docs/releases/v0.19.2.md) | Compact `BINARY_V2` wire codecs, lock-free L1 near cache & telemetry, pooled compression & encryption, lazy keyset cursors, and batched Redis/JDBC I/O |
 | [v0.19.1 Release Notes](docs/releases/v0.19.1.md) | Oracle `NLSSORT=BINARY` keyset pagination fix, OpenJ9/HotSpot JFR portability, three-provider `StockDashboard` samples, and CI/documentation hardening |
 | [v0.19.0 Release Notes](docs/releases/v0.19.0.md) | Java 21 baseline, virtual threads, coalescing, L1 tracking, async/Reactor, Spring Data/Cache, encryption, retention, and tenant purge |
 | [v0.18.1 Release Notes](docs/releases/v0.18.1.md) | Composite schema guards, per-slot causal reads, runtime refresh pools, and Java 17 maintenance baseline |

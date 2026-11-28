@@ -94,6 +94,33 @@ public final class SpringDataQueries {
     }
 
     private static long valueBytes(Object value) {
-        return value == null ? 0 : 3L * scalar(value).length();
+        if (value == null) return 0L;
+        if (value instanceof String item) {
+            if (item.length() > 4096) throw new IllegalArgumentException("Derived operand exceeds 4096 characters");
+            return 3L * (2L + item.length());
+        }
+        if (value instanceof Integer || value instanceof Long || value instanceof Short
+                || value instanceof Byte || value instanceof Boolean) {
+            return 3L * 22L;
+        }
+        if (value instanceof Double item) {
+            if (!Double.isFinite(item)) throw new IllegalArgumentException("Non-finite derived numeric operand");
+            return 3L * 28L;
+        }
+        if (value instanceof Float item) {
+            if (!Float.isFinite(item)) throw new IllegalArgumentException("Non-finite derived numeric operand");
+            return 3L * 20L;
+        }
+        if (value instanceof java.util.UUID || value instanceof java.time.Instant
+                || value instanceof java.time.LocalDate || value instanceof java.time.LocalDateTime
+                || value instanceof java.time.OffsetDateTime) {
+            return 3L * 48L;
+        }
+        if (value instanceof Enum<?> item) {
+            String name = item.name();
+            if (name.length() > 4096) throw new IllegalArgumentException("Derived operand exceeds 4096 characters");
+            return 3L * (2L + name.length());
+        }
+        return 3L * scalar(value).length();
     }
 }

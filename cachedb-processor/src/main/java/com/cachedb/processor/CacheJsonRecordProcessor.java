@@ -173,18 +173,14 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                         + " switch (key) {\n");
         index = 0;
         for (RecordComponentElement field : fields) {
-            String expression = read(field.asType(), "reader", "limits", 0);
             code.append(" case \"").append(field.getSimpleName()).append("\" -> { ");
             if (field.asType().getKind().isPrimitive()) {
-                code.append(boxed(field.asType()))
-                        .append(" decoded = ")
-                        .append(expression)
-                        .append("; v")
-                        .append(index)
-                        .append(" = decoded == null ? ")
-                        .append(defaultValue(field.asType()))
-                        .append(" : decoded; ");
-            } else code.append("v").append(index).append(" = ").append(expression).append("; ");
+                code.append("v").append(index).append(" = ")
+                        .append(readPrimitive(field.asType(), "reader", "limits")).append("; ");
+            } else {
+                code.append("v").append(index).append(" = ")
+                        .append(read(field.asType(), "reader", "limits", 0)).append("; ");
+            }
             code.append("}\n");
             index++;
         }
@@ -212,6 +208,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
             String type,
             List<? extends RecordComponentElement> fields,
             String writerType) {
+        boolean tokenWriter = "com.reactor.cachedb.json.JsonTokenWriter".equals(writerType);
         code.append(" public void writeValue(")
                 .append(writerType)
                 .append(" writer, ")
@@ -225,18 +222,52 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
         int index = 0;
         for (var field : fields) {
             String local = "field" + index++;
+            String fieldName = field.getSimpleName().toString();
             code.append(" var ")
                     .append(local)
                     .append(" = value.")
-                    .append(field.getSimpleName())
-                    .append("();\n")
-                    .append(" writer.name(\"")
-                    .append(field.getSimpleName())
-                    .append("\");\n ")
-                    .append(write(field.asType(), "writer", local, "limits", 0))
+                    .append(fieldName)
+                    .append("();\n");
+            if (tokenWriter && isPlainAsciiIdentifier(fieldName)) {
+                code.append(" writer.trustedAsciiName(\"")
+                        .append(fieldName)
+                        .append("\", \"\\\"")
+                        .append(fieldName)
+                        .append("\\\"\");\n ");
+            } else {
+                code.append(" writer.name(\"")
+                        .append(fieldName)
+                        .append("\");\n ");
+            }
+            code.append(write(field.asType(), "writer", local, "limits", 0))
                     .append(";\n");
         }
         code.append(" writer.endObject();\n }\n");
+    }
+
+    private static boolean isPlainAsciiIdentifier(String name) {
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || c >= 0x7F || c == '"' || c == '\\') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private String readPrimitive(TypeMirror type, String reader, String limits) {
+        String method = switch (type.getKind()) {
+            case INT -> "intPrimitive";
+            case LONG -> "longPrimitive";
+            case SHORT -> "shortPrimitive";
+            case BYTE -> "bytePrimitive";
+            case DOUBLE -> "doublePrimitive";
+            case FLOAT -> "floatPrimitive";
+            case BOOLEAN -> "booleanPrimitive";
+            case CHAR -> "charPrimitive";
+            default -> throw new IllegalArgumentException("Not primitive: " + type);
+        };
+        return VALUES + "." + method + "(" + reader + ", " + limits + ")";
     }
 
     private String boxed(TypeMirror type) {

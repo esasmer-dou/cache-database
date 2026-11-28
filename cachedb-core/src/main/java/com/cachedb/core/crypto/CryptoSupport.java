@@ -3,6 +3,9 @@ package com.reactor.cachedb.core.crypto;
 import static com.reactor.cachedb.core.crypto.CacheEncryptionException.Code.*;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import javax.crypto.Cipher;
+import javax.crypto.Mac;
 
 /** Strict bounded framing, deliberately unlike replacement-based legacy UTF-8 codecs. */
 final class CryptoSupport {
@@ -10,6 +13,8 @@ final class CryptoSupport {
     static final int MAX_NAMESPACE_BYTES = 1024;
     static final int MAX_ID_BYTES = 1024;
     static final int MAX_COLUMN_BYTES = 128;
+    private static final byte[] PIPE = new byte[] {'|'};
+    private static final byte[] BLIND_PREFIX = "CacheDB:blind-index:v1|".getBytes(StandardCharsets.US_ASCII);
 
     private CryptoSupport() {}
 
@@ -18,6 +23,19 @@ final class CryptoSupport {
             throw new CacheEncryptionException(INVALID_CONFIGURATION);
         }
         for (int i = 1; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!alphaNumeric(c) && c != '.' && c != '_' && c != '-') {
+                throw new CacheEncryptionException(INVALID_CONFIGURATION);
+            }
+        }
+    }
+
+    static void nameSlice(String value, int start, int end) {
+        int len = end - start;
+        if (len <= 0 || len > MAX_NAME_CHARS || !alphaNumeric(value.charAt(start))) {
+            throw new CacheEncryptionException(INVALID_CONFIGURATION);
+        }
+        for (int i = start + 1; i < end; i++) {
             char c = value.charAt(i);
             if (!alphaNumeric(c) && c != '.' && c != '_' && c != '-') {
                 throw new CacheEncryptionException(INVALID_CONFIGURATION);
@@ -55,12 +73,23 @@ final class CryptoSupport {
         if (value == null || value.isEmpty() || value.length() > maxBytes) {
             throw new CacheEncryptionException(INVALID_CONTEXT);
         }
+        int bytes = 0;
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
             if (c == '|' || c < 0x20 || c == 0x7f) throw new CacheEncryptionException(INVALID_CONTEXT);
+            if (c < 0x80) bytes++;
+            else if (c < 0x800) bytes += 2;
+            else if (Character.isHighSurrogate(c)) {
+                if (++i >= value.length()) throw new CacheEncryptionException(INVALID_CONTEXT);
+                char low = value.charAt(i);
+                if (!Character.isLowSurrogate(low)) throw new CacheEncryptionException(INVALID_CONTEXT);
+                bytes += 4;
+            } else {
+                if (Character.isLowSurrogate(c)) throw new CacheEncryptionException(INVALID_CONTEXT);
+                bytes += 3;
+            }
+            if (bytes > maxBytes) throw new CacheEncryptionException(INVALID_CONTEXT);
         }
-        try { textLength(value, maxBytes); }
-        catch (CacheEncryptionException invalid) { throw new CacheEncryptionException(INVALID_CONTEXT); }
     }
 
     static void context(String namespace, String id, String column) {
@@ -73,14 +102,118 @@ final class CryptoSupport {
         return (namespace + '|' + id + '|' + column).getBytes(StandardCharsets.UTF_8);
     }
 
+    static void updateAad(Cipher cipher, String namespace, String id, String column, byte[] scratch) {
+        int pos = writeUtf8(namespace, scratch, 0, cipher);
+        pos = appendByte((byte) '|', scratch, pos, cipher);
+        pos = writeUtf8(id, scratch, pos, cipher);
+        pos = appendByte((byte) '|', scratch, pos, cipher);
+        pos = writeUtf8(column, scratch, pos, cipher);
+        if (pos > 0) {
+            cipher.updateAAD(scratch, 0, pos);
+        }
+    }
+
+    private static int appendByte(byte b, byte[] scratch, int pos, Cipher cipher) {
+        if (pos == scratch.length) {
+            cipher.updateAAD(scratch, 0, pos);
+            pos = 0;
+        }
+        scratch[pos++] = b;
+        return pos;
+    }
+
+    private static int writeUtf8(String s, byte[] scratch, int pos, Cipher cipher) {
+        for (int i = 0; i < s.length(); i++) {
+            if (pos > scratch.length - 4) {
+                cipher.updateAAD(scratch, 0, pos);
+                pos = 0;
+            }
+            char c = s.charAt(i);
+            if (c < 0x80) scratch[pos++] = (byte) c;
+            else if (c < 0x800) {
+                scratch[pos++] = (byte) (0xc0 | c >>> 6);
+                scratch[pos++] = (byte) (0x80 | c & 0x3f);
+            } else if (Character.isHighSurrogate(c)) {
+                int cp = Character.toCodePoint(c, s.charAt(++i));
+                scratch[pos++] = (byte) (0xf0 | cp >>> 18);
+                scratch[pos++] = (byte) (0x80 | cp >>> 12 & 0x3f);
+                scratch[pos++] = (byte) (0x80 | cp >>> 6 & 0x3f);
+                scratch[pos++] = (byte) (0x80 | cp & 0x3f);
+            } else {
+                scratch[pos++] = (byte) (0xe0 | c >>> 12);
+                scratch[pos++] = (byte) (0x80 | c >>> 6 & 0x3f);
+                scratch[pos++] = (byte) (0x80 | c & 0x3f);
+            }
+        }
+        return pos;
+    }
+
     static byte[] blindDomain(String keyRing, String namespace, String column) {
         return ("CacheDB:blind-index:v1|" + keyRing + '|' + namespace + '|' + column + '|')
                 .getBytes(StandardCharsets.UTF_8);
     }
 
-    static void canonicalBase64Url(String value, int start) {
+    static void updateBlindDomain(Mac mac, String keyRing, String namespace, String column, byte[] scratch) {
+        mac.update(BLIND_PREFIX);
+        updateMacUtf8(mac, keyRing, scratch);
+        mac.update(PIPE);
+        updateMacUtf8(mac, namespace, scratch);
+        mac.update(PIPE);
+        updateMacUtf8(mac, column, scratch);
+        mac.update(PIPE);
+    }
+
+    static void updateMacUtf8(Mac mac, String value, byte[] scratch) {
+        int used = 0;
+        for (int i = 0; i < value.length(); i++) {
+            if (used > scratch.length - 4) {
+                mac.update(scratch, 0, used);
+                used = 0;
+            }
+            char c = value.charAt(i);
+            if (c < 0x80) scratch[used++] = (byte) c;
+            else if (c < 0x800) {
+                scratch[used++] = (byte) (0xc0 | c >>> 6);
+                scratch[used++] = (byte) (0x80 | c & 0x3f);
+            } else if (Character.isHighSurrogate(c)) {
+                int cp = Character.toCodePoint(c, value.charAt(++i));
+                scratch[used++] = (byte) (0xf0 | cp >>> 18);
+                scratch[used++] = (byte) (0x80 | cp >>> 12 & 0x3f);
+                scratch[used++] = (byte) (0x80 | cp >>> 6 & 0x3f);
+                scratch[used++] = (byte) (0x80 | cp & 0x3f);
+            } else {
+                scratch[used++] = (byte) (0xe0 | c >>> 12);
+                scratch[used++] = (byte) (0x80 | c >>> 6 & 0x3f);
+                scratch[used++] = (byte) (0x80 | c & 0x3f);
+            }
+        }
+        if (used > 0) mac.update(scratch, 0, used);
+    }
+
+    static byte[] decodeCanonicalBase64Url(String value, int start, Base64.Decoder decoder) {
         int length = value.length() - start;
         // 12-byte nonce + 16-byte tag alone require 38 unpadded Base64url characters.
+        if (length < 38 || length % 4 == 1) throw new CacheEncryptionException(INVALID_ENVELOPE);
+        byte[] ascii = new byte[length];
+        int last = 0;
+        for (int i = start; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= 'A' && c <= 'Z') last = c - 'A';
+            else if (c >= 'a' && c <= 'z') last = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') last = c - '0' + 52;
+            else if (c == '-') last = 62;
+            else if (c == '_') last = 63;
+            else throw new CacheEncryptionException(INVALID_ENVELOPE);
+            ascii[i - start] = (byte) c;
+        }
+        if ((length % 4 == 2 && (last & 15) != 0) || (length % 4 == 3 && (last & 3) != 0)) {
+            throw new CacheEncryptionException(INVALID_ENVELOPE);
+        }
+        return decoder.decode(ascii);
+    }
+
+    static void canonicalBase64Url(String value, int start) {
+        int length = value.length() - start;
         if (length < 38 || length % 4 == 1) throw new CacheEncryptionException(INVALID_ENVELOPE);
         int last = 0;
         for (int i = start; i < value.length(); i++) {

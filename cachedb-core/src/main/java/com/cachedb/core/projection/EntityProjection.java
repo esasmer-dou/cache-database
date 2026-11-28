@@ -4,6 +4,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 public final class EntityProjection<T, P, ID> {
@@ -14,6 +15,7 @@ public final class EntityProjection<T, P, ID> {
     private final List<String> columns;
     private final List<String> rankedColumns;
     private final Function<P, Map<String, Object>> columnExtractor;
+    private final BiFunction<P, String, Object> directColumnAccessor;
     private final Function<T, P> projector;
     private final ProjectionRefreshMode refreshMode;
 
@@ -24,6 +26,7 @@ public final class EntityProjection<T, P, ID> {
             List<String> columns,
             List<String> rankedColumns,
             Function<P, Map<String, Object>> columnExtractor,
+            BiFunction<P, String, Object> directColumnAccessor,
             Function<T, P> projector,
             ProjectionRefreshMode refreshMode
     ) {
@@ -33,6 +36,7 @@ public final class EntityProjection<T, P, ID> {
         this.columns = List.copyOf(columns);
         this.rankedColumns = List.copyOf(rankedColumns);
         this.columnExtractor = Objects.requireNonNull(columnExtractor, "columnExtractor");
+        this.directColumnAccessor = directColumnAccessor;
         this.projector = Objects.requireNonNull(projector, "projector");
         this.refreshMode = Objects.requireNonNull(refreshMode, "refreshMode");
     }
@@ -52,6 +56,9 @@ public final class EntityProjection<T, P, ID> {
         if (columns == null || columns.isEmpty()) {
             throw new IllegalArgumentException("Projection columns cannot be empty");
         }
+        BiFunction<P, String, Object> direct = codec instanceof ProjectionSchema<P> schema
+                ? schema::columnValue
+                : (projection, col) -> columnExtractor.apply(projection).get(col);
         return new EntityProjection<>(
                 normalizedName,
                 codec,
@@ -59,6 +66,7 @@ public final class EntityProjection<T, P, ID> {
                 List.copyOf(columns),
                 List.of(),
                 projection -> new LinkedHashMap<>(columnExtractor.apply(projection)),
+                direct,
                 projector,
                 ProjectionRefreshMode.SYNC
         );
@@ -71,7 +79,21 @@ public final class EntityProjection<T, P, ID> {
             Function<T, P> projector
     ) {
         Objects.requireNonNull(schema, "schema");
-        return of(name, schema, idAccessor, schema.columns(), schema::columnValues, projector);
+        String normalizedName = Objects.requireNonNull(name, "name").trim();
+        if (normalizedName.isEmpty()) {
+            throw new IllegalArgumentException("Projection name cannot be blank");
+        }
+        return new EntityProjection<>(
+                normalizedName,
+                schema,
+                idAccessor,
+                schema.columns(),
+                List.of(),
+                schema::columnValues,
+                schema::columnValue,
+                projector,
+                ProjectionRefreshMode.SYNC
+        );
     }
 
     public String name() {
@@ -98,6 +120,10 @@ public final class EntityProjection<T, P, ID> {
         return columnExtractor;
     }
 
+    public Object columnValue(P projection, String column) {
+        return directColumnAccessor.apply(projection, column);
+    }
+
     public Function<T, P> projector() {
         return projector;
     }
@@ -115,7 +141,7 @@ public final class EntityProjection<T, P, ID> {
 
     public EntityProjection<T, P, ID> rankedBy(String... columns) {
         if (columns == null || columns.length == 0) {
-            return new EntityProjection<>(name, codec, idAccessor, this.columns, List.of(), columnExtractor, projector, refreshMode);
+            return new EntityProjection<>(name, codec, idAccessor, this.columns, List.of(), columnExtractor, directColumnAccessor, projector, refreshMode);
         }
         LinkedHashMap<String, Boolean> deduplicated = new LinkedHashMap<>();
         for (String column : columns) {
@@ -134,16 +160,17 @@ public final class EntityProjection<T, P, ID> {
                 this.columns,
                 List.copyOf(deduplicated.keySet()),
                 columnExtractor,
+                directColumnAccessor,
                 projector,
                 refreshMode
         );
     }
 
     public EntityProjection<T, P, ID> asyncRefresh() {
-        return new EntityProjection<>(name, codec, idAccessor, columns, rankedColumns, columnExtractor, projector, ProjectionRefreshMode.ASYNC);
+        return new EntityProjection<>(name, codec, idAccessor, columns, rankedColumns, columnExtractor, directColumnAccessor, projector, ProjectionRefreshMode.ASYNC);
     }
 
     public EntityProjection<T, P, ID> syncRefresh() {
-        return new EntityProjection<>(name, codec, idAccessor, columns, rankedColumns, columnExtractor, projector, ProjectionRefreshMode.SYNC);
+        return new EntityProjection<>(name, codec, idAccessor, columns, rankedColumns, columnExtractor, directColumnAccessor, projector, ProjectionRefreshMode.SYNC);
     }
 }

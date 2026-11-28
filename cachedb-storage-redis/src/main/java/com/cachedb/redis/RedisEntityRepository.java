@@ -403,7 +403,7 @@ public final class RedisEntityRepository<T, ID>
     }
 
     private HotLookup<T> decodeAsyncPoint(ID id, String entityKey, RedisPointRead read,
-            boolean local, long epoch, boolean touch) {
+            boolean local, RedisNearCacheCoordinator.Store.Stamp stamp, boolean touch) {
         if (read.tombstone() != null) {
             if (touch) observationOutcome(Outcome.TOMBSTONE);
             return HotLookup.tombstoned();
@@ -417,8 +417,8 @@ public final class RedisEntityRepository<T, ID>
             return HotLookup.outsidePolicy();
         }
         if (touch) pageCacheManager.recordEntityAccess(id);
-        if (local && nearCacheActive()) nearCache.put(String.valueOf(id), payload,
-                shareableNearEntity(entity, payload), pointReadTtl(read, entityKey), epoch, 0);
+        if (local && stamp != null && nearCacheActive()) nearCache.put(String.valueOf(id), payload,
+                shareableNearEntity(entity, payload), pointReadTtl(read, entityKey), stamp, 0);
         return HotLookup.hit(entity);
     }
 
@@ -490,7 +490,7 @@ public final class RedisEntityRepository<T, ID>
         private java.util.concurrent.CompletableFuture<HotLookup<T>> hot(ID id) {
             long started = System.nanoTime();
             boolean local = nearCacheActive();
-            long epoch = local ? nearCache.epoch() : 0; // Conservative global invalidation stamp, captured before I/O.
+            var stamp = local ? nearCache.capture(String.valueOf(id)) : null;
             T cached = nearValue(id);
             if (cached != null) {
                 recordRedisRead(started);
@@ -509,7 +509,7 @@ public final class RedisEntityRepository<T, ID>
                             raw, pointReads.runtime().physicalCompletion(raw));
                 }, read -> {
                     delivery.checkActive();
-                    return decodeAsyncPoint(id, entityKey, read, local, epoch, true);
+                    return decodeAsyncPoint(id, entityKey, read, local, stamp, true);
                 });
                 delivery.bind(gate, result);
             } catch (Throwable failure) { delivery.failSetup(failure); }
@@ -551,7 +551,7 @@ public final class RedisEntityRepository<T, ID>
 
         private com.reactor.cachedb.core.async.CacheAsyncExecutor.ExternalOperation<RedisAsyncReadWindow.Row<T>> row(ID id, RedisAsyncReadDelivery<?> delivery) {
             boolean local = nearCacheActive();
-            long epoch = local ? nearCache.epoch() : 0;
+            var stamp = local ? nearCache.capture(String.valueOf(id)) : null;
             delivery.checkActive();
             var cached = nearAsyncRow(id, delivery);
             if (cached != null) return new com.reactor.cachedb.core.async.CacheAsyncExecutor.ExternalOperation<>(
@@ -566,7 +566,7 @@ public final class RedisEntityRepository<T, ID>
                 if (read.payload() != null && read.tombstone() == null)
                     delivery.charge(com.reactor.cachedb.core.codec.Utf8Length.of(read.payload()));
                 else delivery.checkActive();
-                var lookup = decodeAsyncPoint(id, entityKey, read, local, epoch, false);
+                var lookup = decodeAsyncPoint(id, entityKey, read, local, stamp, false);
                 return new RedisAsyncReadWindow.Row<>(lookup.value(), lookup.isHit()
                         ? com.reactor.cachedb.core.codec.Utf8Length.of(read.payload()) : 0, lookup.isHit(),
                         lookup.isHit() ? read.payload() : null);
@@ -647,7 +647,7 @@ public final class RedisEntityRepository<T, ID>
                 throw new IllegalStateException("Causal bulk entity payload unavailable; source cannot certify it");
             if (read.payload() != null && read.tombstone() == null)
                 delivery.charge(com.reactor.cachedb.core.codec.Utf8Length.of(read.payload()));
-            var lookup = decodeAsyncPoint(id, key, read, false, 0, false);
+            var lookup = decodeAsyncPoint(id, key, read, false, null, false);
             return new RedisAsyncReadWindow.Row<>(lookup.value(), lookup.isHit()
                     ? com.reactor.cachedb.core.codec.Utf8Length.of(read.payload()) : 0, lookup.isHit(),
                     lookup.isHit() ? read.payload() : null);
@@ -2585,28 +2585,35 @@ public final class RedisEntityRepository<T, ID>
     public T patch(ID id, Map<String, Object> updates) {
         if (observationEnabled && !CacheObservationContext.isOwnedBy(observationOwner))
             return observeWrite(CacheOperation.PATCH, () -> patch(id, updates));
-        return patchInternal(id, updates, true).entity();
+        return patchInternal(id, updates, true, false).entity();
     }
 
     @Override
     public WriteReceipt<T, ID> patchWithReceipt(ID id, Map<String, Object> updates) {
         if (observationEnabled && !CacheObservationContext.isOwnedBy(observationOwner))
             return observeWrite(CacheOperation.PATCH, () -> patchWithReceipt(id, updates));
-        return patchInternal(id, updates, false);
+        return patchInternal(id, updates, false, false);
     }
 
-    private WriteReceipt<T, ID> patchInternal(ID id, Map<String, Object> updates, boolean hotRequired) {
+    @Override
+    public boolean patchIfPresent(ID id, Map<String, Object> updates) {
+        if (observationEnabled && !CacheObservationContext.isOwnedBy(observationOwner))
+            return observeWrite(CacheOperation.PATCH, () -> patchIfPresent(id, updates));
+        return patchInternal(id, updates, false, true) != null;
+    }
+
+    private WriteReceipt<T, ID> patchInternal(ID id, Map<String, Object> updates, boolean hotRequired, boolean nullOnHotUnavailable) {
         if (metadata.tenantPurgeEnabled() && !ownedProtectedMutation(activeTenant()))
             return protectedMutation(activeTenant(), () -> {
-                try { return patchInternal(id, updates, hotRequired); }
+                try { return patchInternal(id, updates, hotRequired, nullOnHotUnavailable); }
                 finally { invalidateNear(id); }
             });
         observationTier(Tier.REDIS);
-        if (!queryIndexManager.hasCompositeSortIndexes()) return patchInternalUnfenced(id, updates, hotRequired);
-        return queryIndexManager.withCompositeMutation(() -> patchInternalUnfenced(id, updates, hotRequired));
+        if (!queryIndexManager.hasCompositeSortIndexes()) return patchInternalUnfenced(id, updates, hotRequired, nullOnHotUnavailable);
+        return queryIndexManager.withCompositeMutation(() -> patchInternalUnfenced(id, updates, hotRequired, nullOnHotUnavailable));
     }
 
-    private WriteReceipt<T, ID> patchInternalUnfenced(ID id, Map<String, Object> updates, boolean hotRequired) {
+    private WriteReceipt<T, ID> patchInternalUnfenced(ID id, Map<String, Object> updates, boolean hotRequired, boolean nullOnHotUnavailable) {
         com.reactor.cachedb.core.api.CacheUnitOfWork.rejectImmediateReceipt();
         com.reactor.cachedb.core.crypto.EncryptedStorageChecks.requireBound(metadata, codec);
         java.util.Objects.requireNonNull(id, "id");
@@ -2653,10 +2660,16 @@ public final class RedisEntityRepository<T, ID>
             if (!tenantOwnerKnown) tenantOwnerKnown = verifyObservedOwner(id, patchTenant, false, false, values.get(3));
             if (values.get(2) != null) throw new IllegalStateException("PATCH cannot recreate a deleted entity");
             boolean hot = values.get(0) != null;
-            if (!hot && watching()) throw new com.reactor.cachedb.core.repository.HotUpdateUnavailableException(
-                    com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata) ? null : id);
-            if (!hot && !deltas.isEmpty()) throw new com.reactor.cachedb.core.repository.HotUpdateUnavailableException(
-                    com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata) ? null : id);
+            if (!hot && watching()) {
+                if (nullOnHotUnavailable) return null;
+                throw new com.reactor.cachedb.core.repository.HotUpdateUnavailableException(
+                        com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata) ? null : id);
+            }
+            if (!hot && !deltas.isEmpty()) {
+                if (nullOnHotUnavailable) return null;
+                throw new com.reactor.cachedb.core.repository.HotUpdateUnavailableException(
+                        com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata) ? null : id);
+            }
             if (!hot && (hotRequired || !settings.coldPatchEnabled()))
                 throw new IllegalStateException("PATCH entity return requires a complete hot entity");
             boolean hasProjections = entityRegistry != null && !entityRegistry.projections(metadata.entityName()).isEmpty();
@@ -2778,9 +2791,18 @@ public final class RedisEntityRepository<T, ID>
                 ID id = metadata.idAccessor().apply(entity);
                 verifyTenant(entity);
                 invalidateNear(id);
-                String encoded = codec.toRedisValue(entity);
                 Map<String, Object> columns = codec.toColumns(entity);
                 queryIndexManager.validateCompositeValues(columns);
+                String encoded;
+                Map<String, Object> queuedColumns;
+                if (protectedMapping) {
+                    var encodedWrite = codec.encodeWrite(entity);
+                    encoded = encodedWrite.wireText();
+                    queuedColumns = encodedWrite.queuedColumns();
+                } else {
+                    encoded = codec.toRedisValue(entity);
+                    queuedColumns = columns;
+                }
                 long estimatedBytes = estimatePayloadBytes(encoded);
                 boolean cacheEntity =
                         shouldCacheEntity(
@@ -2789,7 +2811,6 @@ public final class RedisEntityRepository<T, ID>
                                 CacheAdmissionSource.WRITE,
                                 effectivePolicy,
                                 estimatedBytes);
-                Map<String, Object> queuedColumns = protectedMapping ? codec.toQueuedColumns(entity) : columns;
                 if (protectedMapping)
                     protectedPreparedBytes = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.preparedBytes(protectedPreparedBytes, encoded, queuedColumns);
                 WriteOperation<T, ID> operation =
@@ -2902,9 +2923,19 @@ public final class RedisEntityRepository<T, ID>
                             metadata.redisNamespace(),
                             id,
                             compactionShardCount);
-            String encoded = codec.toRedisValue(entity);
             Map<String, Object> columns = codec.toColumns(entity);
             queryIndexManager.validateCompositeValues(columns);
+            boolean protectedMapping = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata);
+            String encoded;
+            Map<String, Object> queuedColumns;
+            if (protectedMapping) {
+                var encodedWrite = codec.encodeWrite(entity);
+                encoded = encodedWrite.wireText();
+                queuedColumns = encodedWrite.queuedColumns();
+            } else {
+                encoded = codec.toRedisValue(entity);
+                queuedColumns = columns;
+            }
             long estimatedPayloadBytes = estimatePayloadBytes(encoded);
             boolean cacheEntity =
                     shouldCacheEntity(
@@ -2913,8 +2944,6 @@ public final class RedisEntityRepository<T, ID>
                             CacheAdmissionSource.WRITE,
                             effectiveCachePolicy,
                             estimatedPayloadBytes);
-            boolean protectedMapping = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata);
-            Map<String, Object> queuedColumns = protectedMapping ? codec.toQueuedColumns(entity) : columns;
             if (protectedMapping)
                 com.reactor.cachedb.core.crypto.EncryptedStorageChecks.preparedBytes(0, encoded, queuedColumns);
             WriteOperation<T, ID> operation =

@@ -49,6 +49,9 @@ public interface EntityRepository<T, ID> {
     }
 
     Optional<T> findById(ID id);
+    default boolean existsById(ID id) {
+        return findById(id).isPresent();
+    }
     default HotLookup<T> findHotById(ID id) {
         return findById(id).map(HotLookup::hit).orElseGet(HotLookup::notCached);
     }
@@ -95,6 +98,15 @@ public interface EntityRepository<T, ID> {
     /** Cold SQL-only updates may return a receipt without an entity payload. */
     default WriteReceipt<T, ID> patchWithReceipt(ID id, Map<String, Object> columnUpdates) {
         throw unsupported(RepositoryCapability.PARTIAL_UPDATE);
+    }
+    /** Non-throwing conditional hot patch avoiding stack-trace allocation on cache misses. */
+    default boolean patchIfPresent(ID id, Map<String, Object> columnUpdates) {
+        try {
+            patchWithReceipt(id, columnUpdates);
+            return true;
+        } catch (com.reactor.cachedb.core.repository.HotUpdateUnavailableException missing) {
+            return false;
+        }
     }
     default WriteReceipt<T, ID> saveWithReceipt(T entity) {
         throw unsupported(RepositoryCapability.WRITE_RECEIPT);

@@ -1,6 +1,7 @@
 package com.reactor.cachedb.core.repository;
 
 import com.reactor.cachedb.core.codec.LengthPrefixedPayloadCodec;
+import com.reactor.cachedb.core.codec.Utf8Length;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -24,22 +25,34 @@ public final class WindowCursor {
     private static final String CONTRACT_VERSION = "2";
     private static final String REDIS_LEXICAL_VERSION = "3-redis-score-lex-id";
     private static final String REDIS_LONG_LEXICAL_VERSION = "4-redis-long-lex-id";
-    private static final ThreadLocal<MessageDigest> SHA_256 = ThreadLocal.withInitial(WindowCursor::sha256);
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
+    private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
+    private static final MessageDigest SHA_256_PROTOTYPE = initSha256Prototype();
 
     private WindowCursor() {
     }
 
     public static String encode(Map<String, ?> values) {
         requireSortValues(values);
-        LinkedHashMap<String, String> encoded = new LinkedHashMap<>(values.size());
+        LinkedHashMap<String, String> encoded = LinkedHashMap.newLinkedHashMap(values.size());
         values.forEach((key, value) -> encoded.put(requireKey(key), encodeValue(value)));
         return encodePayload(encoded);
     }
 
     public static String encode(Map<String, ?> values, String contract) {
+        return encodeWithFingerprint(values, contractFingerprint(contract));
+    }
+
+    public static String contractFingerprint(String contract) {
+        return fingerprint(contract);
+    }
+
+    public static String encodeWithFingerprint(Map<String, ?> values, String contractFingerprint) {
         requireSortValues(values);
-        String contractFingerprint = fingerprint(contract);
-        LinkedHashMap<String, String> encoded = new LinkedHashMap<>(values.size() + 2);
+        if (contractFingerprint == null || contractFingerprint.isBlank()) {
+            throw new IllegalArgumentException("cursor contract fingerprint must not be blank");
+        }
+        LinkedHashMap<String, String> encoded = LinkedHashMap.newLinkedHashMap(values.size() + 2);
         encoded.put(VERSION_KEY, CONTRACT_VERSION);
         encoded.put(CONTRACT_KEY, contractFingerprint);
         values.forEach((key, value) -> {
@@ -53,7 +66,7 @@ public final class WindowCursor {
     }
 
     private static String encodePayload(Map<String, String> encoded) {
-        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(
+        String token = URL_ENCODER.encodeToString(
                 LengthPrefixedPayloadCodec.encode(encoded).getBytes(StandardCharsets.UTF_8)
         );
         if (token.length() > MAX_TOKEN_LENGTH) {
@@ -81,7 +94,7 @@ public final class WindowCursor {
             throw new IllegalArgumentException("cursor is blank or too large");
         }
         try {
-            byte[] bytes = Base64.getUrlDecoder().decode(token);
+            byte[] bytes = URL_DECODER.decode(token);
             String payload;
             if (REDIS_LEXICAL_VERSION.equals(expectedVersion) || REDIS_LONG_LEXICAL_VERSION.equals(expectedVersion)) {
                 try { payload = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString(); }
@@ -134,7 +147,7 @@ public final class WindowCursor {
     /** Distinct wire contract; legacy typed cursors must never be reinterpreted as Redis order. */
     public static String encodeRedisLexical(double score, String id, String contract) {
         RedisLexicalPosition position = new RedisLexicalPosition(score, id);
-        var fields = new LinkedHashMap<String, String>();
+        var fields = LinkedHashMap.<String, String>newLinkedHashMap(4);
         fields.put(VERSION_KEY, REDIS_LEXICAL_VERSION);
         fields.put(CONTRACT_KEY, fingerprint(contract));
         fields.put("redis_score", encodeValue(position.score()));
@@ -153,7 +166,7 @@ public final class WindowCursor {
     /** Exact Long position; never encode a rounded Redis double as a Long continuation. */
     public static String encodeRedisLongLexical(long sortValue, String id, String contract) {
         RedisLongPosition position = new RedisLongPosition(sortValue, id);
-        var fields = new LinkedHashMap<String, String>();
+        var fields = LinkedHashMap.<String, String>newLinkedHashMap(4);
         fields.put(VERSION_KEY, REDIS_LONG_LEXICAL_VERSION);
         fields.put(CONTRACT_KEY, fingerprint(contract));
         fields.put("redis_long", encodeValue(position.sortValue()));
@@ -176,14 +189,7 @@ public final class WindowCursor {
     private static void requireRedisId(String id) {
         if (id == null || id.isEmpty() || id.length() > 4096)
             throw new IllegalArgumentException("Invalid Redis lexical ID");
-        for (int i = 0; i < id.length(); i++) {
-            char c = id.charAt(i);
-            if (Character.isHighSurrogate(c)) {
-                if (++i == id.length() || !Character.isLowSurrogate(id.charAt(i)))
-                    throw new IllegalArgumentException("Invalid cursor Unicode");
-            } else if (Character.isLowSurrogate(c)) throw new IllegalArgumentException("Invalid cursor Unicode");
-        }
-        if (id.getBytes(StandardCharsets.UTF_8).length > 4096)
+        if (strictUtf8Length(id) > 4096)
             throw new IllegalArgumentException("Cursor ID exceeds 4096 UTF-8 bytes");
     }
 
@@ -191,17 +197,33 @@ public final class WindowCursor {
         public RedisLexicalPosition {
             if (!Double.isFinite(score) || id == null || id.isEmpty() || id.length() > 4096)
                 throw new IllegalArgumentException("Invalid Redis lexical position");
-            for (int i = 0; i < id.length(); i++) {
-                char c = id.charAt(i);
-                if (Character.isHighSurrogate(c)) {
-                    if (++i == id.length() || !Character.isLowSurrogate(id.charAt(i)))
-                        throw new IllegalArgumentException("Invalid cursor Unicode");
-                } else if (Character.isLowSurrogate(c)) throw new IllegalArgumentException("Invalid cursor Unicode");
-            }
-            if (id.getBytes(StandardCharsets.UTF_8).length > 4096)
+            if (strictUtf8Length(id) > 4096)
                 throw new IllegalArgumentException("Cursor ID exceeds 4096 UTF-8 bytes");
             if (score == 0d) score = 0d;
         }
+    }
+
+    private static int strictUtf8Length(String value) {
+        int bytes = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x80) {
+                bytes++;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= value.length() || !Character.isLowSurrogate(value.charAt(i + 1))) {
+                    throw new IllegalArgumentException("Invalid cursor Unicode");
+                }
+                bytes += 4;
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                throw new IllegalArgumentException("Invalid cursor Unicode");
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
     }
 
     private static void requireSortValues(Map<String, ?> values) {
@@ -214,18 +236,25 @@ public final class WindowCursor {
         if (contract == null || contract.isBlank() || contract.length() > 4_096) {
             throw new IllegalArgumentException("cursor contract must contain between 1 and 4096 characters");
         }
-        MessageDigest digest = SHA_256.get();
-        digest.reset();
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(
+        MessageDigest digest = newSha256();
+        return URL_ENCODER.encodeToString(
                 digest.digest(contract.getBytes(StandardCharsets.UTF_8))
         );
     }
 
-    private static MessageDigest sha256() {
+    private static MessageDigest initSha256Prototype() {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException failure) {
             throw new ExceptionInInitializerError(failure);
+        }
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return (MessageDigest) SHA_256_PROTOTYPE.clone();
+        } catch (CloneNotSupportedException unsupported) {
+            return initSha256Prototype();
         }
     }
 
@@ -255,37 +284,74 @@ public final class WindowCursor {
         if (encoded == null || encoded.length() < 2 || encoded.charAt(1) != ':') {
             throw new IllegalArgumentException("Malformed cursor value");
         }
-        String value = encoded.substring(2);
         return switch (encoded.charAt(0)) {
-            case 'S', 'E' -> value;
-            case 'I' -> Integer.valueOf(value);
-            case 'L' -> Long.valueOf(value);
-            case 'H' -> Short.valueOf(value);
-            case 'Y' -> Byte.valueOf(value);
-            case 'D' -> Double.valueOf(value);
-            case 'F' -> Float.valueOf(value);
-            case 'M' -> new BigDecimal(value);
-            case 'B' -> parseBoolean(value);
-            case 'T' -> Instant.parse(value);
-            case 'A' -> LocalDate.parse(value);
-            case 'C' -> LocalDateTime.parse(value);
-            case 'O' -> OffsetDateTime.parse(value);
-            case 'U' -> UUID.fromString(value);
+            case 'S', 'E' -> encoded.substring(2);
+            case 'I' -> Integer.valueOf(parseCanonicalInt(encoded, Integer.MIN_VALUE, Integer.MAX_VALUE));
+            case 'L' -> Long.valueOf(parseCanonicalLong(encoded));
+            case 'H' -> Short.valueOf((short) parseCanonicalInt(encoded, Short.MIN_VALUE, Short.MAX_VALUE));
+            case 'Y' -> Byte.valueOf((byte) parseCanonicalInt(encoded, Byte.MIN_VALUE, Byte.MAX_VALUE));
+            case 'D' -> Double.valueOf(encoded.substring(2));
+            case 'F' -> Float.valueOf(encoded.substring(2));
+            case 'M' -> new BigDecimal(encoded.substring(2));
+            case 'B' -> parseBooleanSlice(encoded);
+            case 'T' -> Instant.parse(encoded.substring(2));
+            case 'A' -> LocalDate.parse(encoded.substring(2));
+            case 'C' -> LocalDateTime.parse(encoded.substring(2));
+            case 'O' -> OffsetDateTime.parse(encoded.substring(2));
+            case 'U' -> UUID.fromString(encoded.substring(2));
             default -> throw new IllegalArgumentException("Unknown cursor value type");
         };
     }
 
+    private static int parseCanonicalInt(String encoded, int min, int max) {
+        checkCanonicalIntegerSlice(encoded);
+        int parsed = Integer.parseInt(encoded, 2, encoded.length(), 10);
+        if (parsed < min || parsed > max) {
+            throw new IllegalArgumentException("Cursor integer out of range");
+        }
+        return parsed;
+    }
+
+    private static long parseCanonicalLong(String encoded) {
+        checkCanonicalIntegerSlice(encoded);
+        return Long.parseLong(encoded, 2, encoded.length(), 10);
+    }
+
+    private static void checkCanonicalIntegerSlice(String encoded) {
+        int len = encoded.length() - 2;
+        if (len <= 0) throw new IllegalArgumentException("Empty integer cursor value");
+        char first = encoded.charAt(2);
+        if (first == '+') throw new IllegalArgumentException("Non-canonical integer cursor sign");
+        if (first == '0' && len > 1) throw new IllegalArgumentException("Leading zero in integer cursor");
+        if (first == '-' && (len == 1 || encoded.charAt(3) == '0')) {
+            throw new IllegalArgumentException("Non-canonical negative integer cursor");
+        }
+    }
+
     private static String requireKey(String key) {
-        if (key == null || !key.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+        if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("Invalid cursor field: " + key);
+        }
+        char first = key.charAt(0);
+        if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_')) {
+            throw new IllegalArgumentException("Invalid cursor field: " + key);
+        }
+        for (int i = 1; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                throw new IllegalArgumentException("Invalid cursor field: " + key);
+            }
         }
         return key;
     }
 
-    private static Boolean parseBoolean(String value) {
-        if (!"true".equals(value) && !"false".equals(value)) {
-            throw new IllegalArgumentException("Malformed boolean cursor value");
+    private static Boolean parseBooleanSlice(String encoded) {
+        if (encoded.length() == 6 && encoded.regionMatches(2, "true", 0, 4)) {
+            return Boolean.TRUE;
         }
-        return Boolean.valueOf(value);
+        if (encoded.length() == 7 && encoded.regionMatches(2, "false", 0, 5)) {
+            return Boolean.FALSE;
+        }
+        throw new IllegalArgumentException("Malformed boolean cursor value");
     }
 }

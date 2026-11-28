@@ -37,7 +37,7 @@ The stricter Production GA and application-cutover checks below remain separate.
 
 ## Production GA Framework Gates
 
-`0.19.1` is a numbered framework package release. Its release notes explicitly
+`0.19.2` is a numbered framework package release. Its release notes explicitly
 disclose the acceptance boundaries, including raw T4 (`PASS_BY_ACCEPTANCE_EXCEPTION`)
 and separate physical Data Guard / topology qualification. A stable version number or
 a successful `FrameworkPackage` distribution check must not be presented as full

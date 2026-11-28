@@ -385,6 +385,10 @@ public final class RedisFunctionExecutor {
         return version;
     }
 
+    String compactionCompleteFunctionName() {
+        return config == null ? null : config.compactionCompleteFunctionName();
+    }
+
     public String compactionComplete(
             String compactionPendingKey,
             String compactionPayloadKey,

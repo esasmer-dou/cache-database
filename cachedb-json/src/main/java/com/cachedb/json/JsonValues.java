@@ -96,13 +96,80 @@ public final class JsonValues {
     }
 
     public static Short shortValue(JsonReader reader, JsonCodecLimits limits) throws IOException {
-        BigDecimal value = decimal(reader, limits);
-        return value == null ? null : value.shortValueExact();
+        String value = number(reader, limits);
+        if (value == null) return null;
+        if (fractional(value)) return new BigDecimal(value).shortValueExact();
+        int parsed = Integer.parseInt(value);
+        if (parsed < Short.MIN_VALUE || parsed > Short.MAX_VALUE)
+            throw new ArithmeticException("Short overflow");
+        return (short) parsed;
     }
 
     public static Byte byteValue(JsonReader reader, JsonCodecLimits limits) throws IOException {
-        BigDecimal value = decimal(reader, limits);
-        return value == null ? null : value.byteValueExact();
+        String value = number(reader, limits);
+        if (value == null) return null;
+        if (fractional(value)) return new BigDecimal(value).byteValueExact();
+        int parsed = Integer.parseInt(value);
+        if (parsed < Byte.MIN_VALUE || parsed > Byte.MAX_VALUE)
+            throw new ArithmeticException("Byte overflow");
+        return (byte) parsed;
+    }
+
+    public static int intPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        String value = number(reader, limits);
+        if (value == null) return 0;
+        return fractional(value) ? new BigDecimal(value).intValueExact() : Integer.parseInt(value);
+    }
+
+    public static long longPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        String value = number(reader, limits);
+        if (value == null) return 0L;
+        return fractional(value) ? new BigDecimal(value).longValueExact() : Long.parseLong(value);
+    }
+
+    public static short shortPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        String value = number(reader, limits);
+        if (value == null) return 0;
+        if (fractional(value)) return new BigDecimal(value).shortValueExact();
+        int parsed = Integer.parseInt(value);
+        if (parsed < Short.MIN_VALUE || parsed > Short.MAX_VALUE)
+            throw new ArithmeticException("Short overflow");
+        return (short) parsed;
+    }
+
+    public static byte bytePrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        String value = number(reader, limits);
+        if (value == null) return 0;
+        if (fractional(value)) return new BigDecimal(value).byteValueExact();
+        int parsed = Integer.parseInt(value);
+        if (parsed < Byte.MIN_VALUE || parsed > Byte.MAX_VALUE)
+            throw new ArithmeticException("Byte overflow");
+        return (byte) parsed;
+    }
+
+    public static double doublePrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        String token = number(reader, limits);
+        if (token == null) return 0D;
+        double value = Double.parseDouble(token);
+        if (!Double.isFinite(value)) throw new IOException("Non-finite JSON number");
+        return value;
+    }
+
+    public static float floatPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        String token = number(reader, limits);
+        if (token == null) return 0F;
+        float value = Float.parseFloat(token);
+        if (!Float.isFinite(value)) throw new IOException("Non-finite JSON number");
+        return value;
+    }
+
+    public static boolean booleanPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        return !isNull(reader) && reader.nextBoolean();
+    }
+
+    public static char charPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
+        Character c = character(reader, limits);
+        return c == null ? '\0' : c.charValue();
     }
 
     public static Double doubleValue(JsonReader reader, JsonCodecLimits limits) throws IOException {
@@ -321,9 +388,6 @@ public final class JsonValues {
 
     public static void number(JsonTokenWriter writer, long value, JsonCodecLimits limits)
             throws IOException {
-        if (limits.maxNumberDigits() < 20
-                && Long.toString(value).length() > limits.maxNumberDigits())
-            throw new IOException("JSON number budget exceeded");
         writer.value(value);
     }
 

@@ -1703,6 +1703,7 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         renderRepositoryRouteCatalog(out, model);
         renderRouteConstants(out, model);
         out.append("    private final com.reactor.cachedb.core.api.CacheSession cacheDatabase;\n");
+        out.append("    private final com.reactor.cachedb.core.model.EntityCodec<").append(entity.typeName()).append("> runtimeCodec;\n");
         out.append("    private final com.reactor.cachedb.core.api.EntityRepository<")
                 .append(entity.typeName()).append(", ").append(entity.idField().typeName()).append("> hotRepository;\n");
         out.append("    private final java.util.concurrent.locks.ReentrantLock sourceBindingLock = new java.util.concurrent.locks.ReentrantLock();\n");
@@ -1726,6 +1727,11 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         out.append("        this((com.reactor.cachedb.core.api.CacheSession) cacheDatabase);\n    }\n\n");
         out.append("    public ").append(implementationName).append("(com.reactor.cachedb.core.api.CacheSession cacheDatabase) {\n");
         out.append("        this.cacheDatabase = java.util.Objects.requireNonNull(cacheDatabase, \"cacheDatabase\");\n");
+        out.append("        com.reactor.cachedb.core.model.EntityCodec<").append(entity.typeName())
+                .append("> resolvedCodec = cacheDatabase.runtimeCodec(").append(entity.bindingTypeName())
+                .append(".METADATA, ").append(entity.bindingTypeName()).append(".CODEC);\n");
+        out.append("        this.runtimeCodec = resolvedCodec != null ? resolvedCodec : ")
+                .append(entity.bindingTypeName()).append(".CODEC;\n");
         out.append("        this.hotRepository = ").append(entity.bindingTypeName()).append(".repository(cacheDatabase);\n");
         for (ProjectionModel projection : model.projections()) {
             out.append("        this.").append(projection.fieldName()).append(" = ")
@@ -1756,7 +1762,8 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         for (PatchMethod patch : model.patchMethods()) {
             out.append("    @Override public ").append(patch.returnType()).append(' ').append(patch.name())
                     .append('(').append(renderParameters(patch.parameters())).append(") {\n")
-                    .append("        java.util.Map<String, Object> changes = new java.util.LinkedHashMap<>();\n");
+                    .append("        java.util.Map<String, Object> changes = new java.util.LinkedHashMap<>(")
+                    .append(patch.columns().size() * 4 / 3 + 2).append(");\n");
             patch.columns().forEach((column, parameter) -> {
                 out.append("        changes.put(").append(quote(column)).append(", ");
                 var delta = patch.deltas().get(column);
@@ -1769,8 +1776,8 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
             String invocation = "hotRepository." + (patch.returnType().equals(model.entity().typeName()) ? "patch(" : "patchWithReceipt(")
                     + patch.id().name() + ", changes)";
             if (patch.returnType().equals("void")) out.append("        ").append(invocation).append(";\n");
-            else if (patch.returnType().equals("boolean")) out.append("        try { ").append(invocation)
-                    .append("; return true; } catch (com.reactor.cachedb.core.repository.HotUpdateUnavailableException missing) { return false; }\n");
+            else if (patch.returnType().equals("boolean")) out.append("        return hotRepository.patchIfPresent(")
+                    .append(patch.id().name()).append(", changes);\n");
             else out.append("        return ").append(invocation).append(";\n");
             out.append("    }\n");
         }
@@ -2113,7 +2120,7 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         out.append(";\n");
         if (!route.query().redisCompositeIndex().isEmpty()) {
             out.append("        return base.orderBy(sorts").append(suffix)
-                    .append("().toArray(com.reactor.cachedb.core.query.QuerySort[]::new)).limitTo(window.limit());\n    }\n\n");
+                    .append("()).limitTo(window.limit());\n    }\n\n");
         } else {
             out.append("        return com.reactor.cachedb.core.query.KeysetPagination.apply(base, window, sorts")
                     .append(suffix).append("(), ").append(quote(route.routeName())).append(", ")
@@ -2304,8 +2311,8 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
 
     private String extractor(RepositoryModel model, RouteMethod route) {
         return route.projection() == null
-                ? model.entity().bindingTypeName() + ".CODEC::toColumns"
-                : route.projection().fieldName() + ".columnExtractor()";
+                ? "this.runtimeCodec::entityColumnValue"
+                : route.projection().fieldName() + "::columnValue";
     }
 
     private String renderBuilderParameters(RouteMethod route) {

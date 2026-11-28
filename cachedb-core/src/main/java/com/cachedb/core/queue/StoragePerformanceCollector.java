@@ -1,17 +1,21 @@
 package com.reactor.cachedb.core.queue;
 
-import java.util.ArrayDeque;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.concurrent.atomic.LongAdder;
 
 public class StoragePerformanceCollector {
 
     private static final int SAMPLE_LIMIT = 256;
+    private static final int SAMPLE_MASK = SAMPLE_LIMIT - 1;
     private static final int BREAKDOWN_TAG_LIMIT = 1_024;
     private static final String OVERFLOW_TAG = "__overflow__";
     private static final StoragePerformanceCollector NO_OP = new NoOpStoragePerformanceCollector();
@@ -30,12 +34,12 @@ public class StoragePerformanceCollector {
         return NO_OP;
     }
 
-    public long redisReadOperationCount() { return redisRead.operationCount.get(); }
-    public long redisReadTotalMicros() { return redisRead.totalMicros.get(); }
-    public long redisWriteOperationCount() { return redisWrite.operationCount.get(); }
-    public long redisWriteTotalMicros() { return redisWrite.totalMicros.get(); }
-    public long sqlWriteOperationCount() { return postgresWrite.operationCount.get(); }
-    public long sqlWriteTotalMicros() { return postgresWrite.totalMicros.get(); }
+    public long redisReadOperationCount() { return redisRead.operationCount.sum(); }
+    public long redisReadTotalMicros() { return redisRead.totalMicros.sum(); }
+    public long redisWriteOperationCount() { return redisWrite.operationCount.sum(); }
+    public long redisWriteTotalMicros() { return redisWrite.totalMicros.sum(); }
+    public long sqlWriteOperationCount() { return postgresWrite.operationCount.sum(); }
+    public long sqlWriteTotalMicros() { return postgresWrite.totalMicros.sum(); }
 
     public void recordRedisRead(long elapsedMicros) {
         record(redisRead, redisReadBreakdown, PerformanceObservationContext.currentTag(), elapsedMicros);
@@ -87,22 +91,34 @@ public class StoragePerformanceCollector {
 
     public void recordCacheAdmission(String tag, boolean admitted) {
         String normalized = normalizeTag(tag);
-        if (normalized.isBlank()) {
+        if (normalized.isEmpty()) {
             return;
         }
-        String boundedTag = boundedTag(cacheAdmissionBreakdown, normalized);
-        cacheAdmissionBreakdown.computeIfAbsent(boundedTag, ignored -> new CacheAdmissionAccumulator())
-                .recordAdmission(admitted);
+        CacheAdmissionAccumulator acc = cacheAdmissionBreakdown.get(normalized);
+        if (acc == null) {
+            String boundedTag = cacheAdmissionBreakdown.size() < BREAKDOWN_TAG_LIMIT ? normalized : OVERFLOW_TAG;
+            acc = cacheAdmissionBreakdown.get(boundedTag);
+            if (acc == null) {
+                acc = cacheAdmissionBreakdown.computeIfAbsent(boundedTag, ignored -> new CacheAdmissionAccumulator());
+            }
+        }
+        acc.recordAdmission(admitted);
     }
 
     public void recordCacheEviction(String tag, long evictedCount) {
         String normalized = normalizeTag(tag);
-        if (normalized.isBlank() || evictedCount <= 0L) {
+        if (normalized.isEmpty() || evictedCount <= 0L) {
             return;
         }
-        String boundedTag = boundedTag(cacheAdmissionBreakdown, normalized);
-        cacheAdmissionBreakdown.computeIfAbsent(boundedTag, ignored -> new CacheAdmissionAccumulator())
-                .recordEviction(evictedCount);
+        CacheAdmissionAccumulator acc = cacheAdmissionBreakdown.get(normalized);
+        if (acc == null) {
+            String boundedTag = cacheAdmissionBreakdown.size() < BREAKDOWN_TAG_LIMIT ? normalized : OVERFLOW_TAG;
+            acc = cacheAdmissionBreakdown.get(boundedTag);
+            if (acc == null) {
+                acc = cacheAdmissionBreakdown.computeIfAbsent(boundedTag, ignored -> new CacheAdmissionAccumulator());
+            }
+        }
+        acc.recordEviction(evictedCount);
     }
 
     public StoragePerformanceSnapshot snapshot() {
@@ -143,11 +159,19 @@ public class StoragePerformanceCollector {
             String tag,
             long elapsedMicros
     ) {
-        aggregate.record(elapsedMicros);
+        long nowMillis = System.currentTimeMillis();
+        aggregate.record(elapsedMicros, nowMillis);
         String normalized = normalizeTag(tag);
-        if (!normalized.isBlank()) {
-            String boundedTag = boundedTag(breakdown, normalized);
-            breakdown.computeIfAbsent(boundedTag, ignored -> new LatencyAccumulator()).record(elapsedMicros);
+        if (!normalized.isEmpty()) {
+            LatencyAccumulator target = breakdown.get(normalized);
+            if (target == null) {
+                String boundedTag = breakdown.size() < BREAKDOWN_TAG_LIMIT ? normalized : OVERFLOW_TAG;
+                target = breakdown.get(boundedTag);
+                if (target == null) {
+                    target = breakdown.computeIfAbsent(boundedTag, ignored -> new LatencyAccumulator());
+                }
+            }
+            target.record(elapsedMicros, nowMillis);
         }
     }
 
@@ -161,9 +185,12 @@ public class StoragePerformanceCollector {
     private Map<String, LatencyMetricSnapshot> snapshot(ConcurrentHashMap<String, LatencyAccumulator> accumulators) {
         ArrayList<String> keys = new ArrayList<>(accumulators.keySet());
         Collections.sort(keys);
-        LinkedHashMap<String, LatencyMetricSnapshot> snapshot = new LinkedHashMap<>();
+        LinkedHashMap<String, LatencyMetricSnapshot> snapshot = new LinkedHashMap<>(keys.size());
         for (String key : keys) {
-            snapshot.put(key, accumulators.get(key).snapshot());
+            LatencyAccumulator acc = accumulators.get(key);
+            if (acc != null) {
+                snapshot.put(key, acc.snapshot());
+            }
         }
         return Map.copyOf(snapshot);
     }
@@ -178,9 +205,12 @@ public class StoragePerformanceCollector {
     private Map<String, CacheAdmissionMetricSnapshot> snapshotAdmission(ConcurrentHashMap<String, CacheAdmissionAccumulator> accumulators) {
         ArrayList<String> keys = new ArrayList<>(accumulators.keySet());
         Collections.sort(keys);
-        LinkedHashMap<String, CacheAdmissionMetricSnapshot> snapshot = new LinkedHashMap<>();
+        LinkedHashMap<String, CacheAdmissionMetricSnapshot> snapshot = new LinkedHashMap<>(keys.size());
         for (String key : keys) {
-            snapshot.put(key, accumulators.get(key).snapshot());
+            CacheAdmissionAccumulator acc = accumulators.get(key);
+            if (acc != null) {
+                snapshot.put(key, acc.snapshot());
+            }
         }
         return Map.copyOf(snapshot);
     }
@@ -193,47 +223,76 @@ public class StoragePerformanceCollector {
     }
 
     private String normalizeTag(String tag) {
-        return tag == null ? "" : tag.trim();
+        if (tag == null || tag.isEmpty()) {
+            return "";
+        }
+        return tag.trim();
     }
 
     private static final class LatencyAccumulator {
-        private final AtomicLong operationCount = new AtomicLong();
-        private final AtomicLong totalMicros = new AtomicLong();
-        private final AtomicLong maxMicros = new AtomicLong();
+        private static final VarHandle LONG_ARRAY = MethodHandles.arrayElementVarHandle(long[].class);
+        private static final long UNSET = -1L;
+
+        private final LongAdder operationCount = new LongAdder();
+        private final LongAdder totalMicros = new LongAdder();
+        private final LongAccumulator maxMicros = new LongAccumulator(Math::max, 0L);
         private final AtomicLong lastMicros = new AtomicLong();
         private final AtomicLong lastObservedAtEpochMillis = new AtomicLong();
-        private final ArrayDeque<Long> samples = new ArrayDeque<>();
+        private final AtomicLong sampleIndex = new AtomicLong();
+        private volatile boolean ringFull;
+        private final long[] samples = new long[SAMPLE_LIMIT];
 
-        void record(long elapsedMicros) {
+        LatencyAccumulator() {
+            Arrays.fill(samples, UNSET);
+        }
+
+        void record(long elapsedMicros, long nowMillis) {
             long normalized = Math.max(0L, elapsedMicros);
-            operationCount.incrementAndGet();
-            totalMicros.addAndGet(normalized);
-            maxMicros.accumulateAndGet(normalized, Math::max);
-            lastMicros.set(normalized);
-            lastObservedAtEpochMillis.set(System.currentTimeMillis());
-            synchronized (samples) {
-                samples.addLast(normalized);
-                while (samples.size() > SAMPLE_LIMIT) {
-                    samples.removeFirst();
-                }
+            operationCount.increment();
+            totalMicros.add(normalized);
+            if (normalized > maxMicros.get()) {
+                maxMicros.accumulate(normalized);
             }
+            lastMicros.setOpaque(normalized);
+            lastObservedAtEpochMillis.setOpaque(nowMillis);
+            int slot;
+            if (!ringFull) {
+                long idx = sampleIndex.getAndIncrement();
+                if (idx >= SAMPLE_LIMIT - 1) {
+                    ringFull = true;
+                }
+                slot = (int) (idx & SAMPLE_MASK);
+            } else {
+                slot = java.util.concurrent.ThreadLocalRandom.current().nextInt(SAMPLE_LIMIT);
+            }
+            LONG_ARRAY.setRelease(samples, slot, normalized);
         }
 
         LatencyMetricSnapshot snapshot() {
-            long count = operationCount.get();
+            long count = operationCount.sum();
             if (count == 0L) {
                 return LatencyMetricSnapshot.empty();
             }
-            List<Long> sortedSamples;
-            synchronized (samples) {
-                sortedSamples = new ArrayList<>(samples);
+            long[] buffer = new long[SAMPLE_LIMIT];
+            int collected = 0;
+            for (int i = 0; i < SAMPLE_LIMIT; i++) {
+                long value = (long) LONG_ARRAY.getAcquire(samples, i);
+                if (value != UNSET) {
+                    buffer[collected++] = value;
+                }
             }
-            Collections.sort(sortedSamples);
+            if (collected == 0) {
+                long fallback = lastMicros.get();
+                buffer[0] = fallback;
+                collected = 1;
+            } else {
+                Arrays.sort(buffer, 0, collected);
+            }
             return new LatencyMetricSnapshot(
                     count,
-                    totalMicros.get() / Math.max(1L, count),
-                    percentile(sortedSamples, 0.95d),
-                    percentile(sortedSamples, 0.99d),
+                    totalMicros.sum() / Math.max(1L, count),
+                    percentile(buffer, collected, 0.95d),
+                    percentile(buffer, collected, 0.99d),
                     maxMicros.get(),
                     lastMicros.get(),
                     lastObservedAtEpochMillis.get()
@@ -241,50 +300,51 @@ public class StoragePerformanceCollector {
         }
 
         void clear() {
-            operationCount.set(0L);
-            totalMicros.set(0L);
-            maxMicros.set(0L);
+            operationCount.reset();
+            totalMicros.reset();
+            maxMicros.reset();
             lastMicros.set(0L);
             lastObservedAtEpochMillis.set(0L);
-            synchronized (samples) {
-                samples.clear();
+            sampleIndex.set(0L);
+            for (int i = 0; i < SAMPLE_LIMIT; i++) {
+                LONG_ARRAY.setRelease(samples, i, UNSET);
             }
         }
 
-        private long percentile(List<Long> values, double percentile) {
-            if (values.isEmpty()) {
+        private static long percentile(long[] sortedValues, int length, double percentile) {
+            if (length <= 0) {
                 return 0L;
             }
-            int index = (int) Math.ceil(percentile * values.size()) - 1;
-            int bounded = Math.max(0, Math.min(values.size() - 1, index));
-            return values.get(bounded);
+            int index = (int) Math.ceil(percentile * length) - 1;
+            int bounded = Math.max(0, Math.min(length - 1, index));
+            return sortedValues[bounded];
         }
     }
 
     private static final class CacheAdmissionAccumulator {
-        private final AtomicLong admittedCount = new AtomicLong();
-        private final AtomicLong rejectedCount = new AtomicLong();
-        private final AtomicLong evictedCount = new AtomicLong();
+        private final LongAdder admittedCount = new LongAdder();
+        private final LongAdder rejectedCount = new LongAdder();
+        private final LongAdder evictedCount = new LongAdder();
         private final AtomicLong lastObservedAtEpochMillis = new AtomicLong();
 
         void recordAdmission(boolean admitted) {
             if (admitted) {
-                admittedCount.incrementAndGet();
+                admittedCount.increment();
             } else {
-                rejectedCount.incrementAndGet();
+                rejectedCount.increment();
             }
-            lastObservedAtEpochMillis.set(System.currentTimeMillis());
+            lastObservedAtEpochMillis.setOpaque(System.currentTimeMillis());
         }
 
         void recordEviction(long count) {
-            evictedCount.addAndGet(Math.max(0L, count));
-            lastObservedAtEpochMillis.set(System.currentTimeMillis());
+            evictedCount.add(Math.max(0L, count));
+            lastObservedAtEpochMillis.setOpaque(System.currentTimeMillis());
         }
 
         CacheAdmissionMetricSnapshot snapshot() {
-            long admitted = admittedCount.get();
-            long rejected = rejectedCount.get();
-            long evicted = evictedCount.get();
+            long admitted = admittedCount.sum();
+            long rejected = rejectedCount.sum();
+            long evicted = evictedCount.sum();
             if (admitted == 0L && rejected == 0L && evicted == 0L) {
                 return CacheAdmissionMetricSnapshot.empty();
             }
@@ -297,9 +357,9 @@ public class StoragePerformanceCollector {
         }
 
         void clear() {
-            admittedCount.set(0L);
-            rejectedCount.set(0L);
-            evictedCount.set(0L);
+            admittedCount.reset();
+            rejectedCount.reset();
+            evictedCount.reset();
             lastObservedAtEpochMillis.set(0L);
         }
     }

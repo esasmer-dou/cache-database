@@ -294,7 +294,7 @@ function Test-CanonicalReleaseGate {
         Check ('canonical-release-function-'+$name) ($definitions.Count -eq 1)
         . ([scriptblock]::Create($definitions[0].Extent.Text))
     }
-    foreach ($tag in @('v0.19.0','v0.19.1','v0.20.0','v1.0.0')) {
+    foreach ($tag in @('v0.19.0','v0.19.1','v0.19.2','v0.20.0','v1.0.0')) {
         Check ('canonical-release-successor-'+$tag) (Test-CanonicalK8sRelease $tag)
     }
     foreach ($tag in @('v0.18.1','v0.17.0','v0.0.1')) {

@@ -117,6 +117,7 @@ final class SnapshotSpool implements AutoCloseable {
         private final Function<R, Iterable<V>> projection;
         private final Runnable check;
         private final OutputStream counted;
+        private final ByteArrayOutputStream compressBuffer;
         private final JsonArrayCodec.ArrayEncoder<V> encoder;
         private final Set<String> ids = new HashSet<>();
         private int roots;
@@ -132,9 +133,14 @@ final class SnapshotSpool implements AutoCloseable {
             this.projection = projection;
             this.check = check;
             digest = plan.contentReuse() ? SnapshotPublication.sha256() : null;
-            var buffer = new BufferedOutputStream(Channels.newOutputStream(channel), 64 * 1024);
+            this.compressBuffer = plan.spoolCompressionThresholdBytes() > 0
+                    ? new ByteArrayOutputStream(Math.max(4096, plan.spoolCompressionThresholdBytes()))
+                    : null;
+            OutputStream sink = compressBuffer != null
+                    ? compressBuffer
+                    : new BufferedOutputStream(Channels.newOutputStream(channel), 64 * 1024);
             counted =
-                    new FilterOutputStream(buffer) {
+                    new FilterOutputStream(sink) {
                         long checked;
 
                         private void checkpoint() {
@@ -170,8 +176,8 @@ final class SnapshotSpool implements AutoCloseable {
                 throw new IllegalStateException("Invalid or duplicate snapshot root identity");
             long start = bytes;
             long fileStart = start;
-            if (plan.spoolCompressionThresholdBytes() > 0) {
-                counted.flush();
+            if (compressBuffer != null) {
+                compressBuffer.reset();
                 fileStart = channel.position();
             }
             if (digest != null) {
@@ -185,23 +191,27 @@ final class SnapshotSpool implements AutoCloseable {
             if (length > Integer.MAX_VALUE - 8L)
                 throw new IllegalStateException("Snapshot response exceeds Java String capacity");
             int storedBytes = (int) length;
-            if (plan.spoolCompressionThresholdBytes() > 0) {
+            if (compressBuffer != null) {
                 counted.flush();
+                byte[] rawBytes = compressBuffer.toByteArray();
+                ByteBuffer toWrite;
                 if (length >= plan.spoolCompressionThresholdBytes()
                         && length <= com.reactor.cachedb.core.codec.PayloadCompressionCodec.MAX_PAYLOAD_BYTES) {
-                    String raw = readBytes(fileStart, (int) length, check);
+                    String raw = new String(rawBytes, StandardCharsets.UTF_8);
                     String compressed = com.reactor.cachedb.core.codec.PayloadCompressionCodec.compressIfBeneficial(
                             raw, plan.spoolCompressionThresholdBytes());
                     if (compressed != raw) {
-                        ByteBuffer encoded = StandardCharsets.UTF_8.encode(compressed);
-                        storedBytes = encoded.remaining();
-                        channel.position(fileStart);
-                        while (encoded.hasRemaining()) {
-                            check.run();
-                            if (channel.write(encoded) <= 0) throw new IOException("Snapshot spool write made no progress");
-                        }
-                        channel.truncate(channel.position());
+                        toWrite = StandardCharsets.UTF_8.encode(compressed);
+                        storedBytes = toWrite.remaining();
+                    } else {
+                        toWrite = ByteBuffer.wrap(rawBytes);
                     }
+                } else {
+                    toWrite = ByteBuffer.wrap(rawBytes);
+                }
+                while (toWrite.hasRemaining()) {
+                    check.run();
+                    if (channel.write(toWrite) <= 0) throw new IOException("Snapshot spool write made no progress");
                 }
             }
             String partition =

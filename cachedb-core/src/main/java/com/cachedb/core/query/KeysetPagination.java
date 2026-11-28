@@ -10,10 +10,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /** Stable lexicographic keyset pagination shared by generated hot and source routes. */
 public final class KeysetPagination {
+    private static final QuerySpec DEFAULT_BASE = QuerySpec.builder().build();
+
     private KeysetPagination() {
     }
 
@@ -28,31 +31,37 @@ public final class KeysetPagination {
             String routeName,
             String scope
     ) {
-        QuerySpec normalized = base == null ? QuerySpec.builder().build() : base;
+        QuerySpec normalized = base == null ? DEFAULT_BASE : base;
         WindowRequest window = request == null ? WindowRequest.first(Math.min(100, normalized.limit())) : request;
         requireStableSorts(stableSorts);
-        QuerySpec result = normalized.orderBy(stableSorts.toArray(QuerySort[]::new)).limitTo(window.queryLimit());
+        QuerySpec result = normalized.orderBy(stableSorts).limitTo(window.queryLimit());
         if (window.after() == null) {
             return result;
         }
         Map<String, Object> cursor = routeName == null
                 ? WindowCursor.decode(window.after())
                 : WindowCursor.decode(window.after(), cursorContract(routeName, scope, stableSorts));
+        ArrayList<Object> orderedValues = new ArrayList<>(stableSorts.size());
+        for (QuerySort sort : stableSorts) {
+            orderedValues.add(requiredCursorValue(cursor, sort.column()));
+        }
         ArrayList<QueryNode> alternatives = new ArrayList<>(stableSorts.size());
         for (int current = 0; current < stableSorts.size(); current++) {
             ArrayList<QueryNode> conjunction = new ArrayList<>(current + 1);
             for (int prior = 0; prior < current; prior++) {
                 QuerySort sort = stableSorts.get(prior);
-                conjunction.add(QueryFilter.eq(sort.column(), requiredCursorValue(cursor, sort.column())));
+                conjunction.add(QueryFilter.eq(sort.column(), orderedValues.get(prior)));
             }
             QuerySort sort = stableSorts.get(current);
-            Object value = requiredCursorValue(cursor, sort.column());
+            Object value = orderedValues.get(current);
             conjunction.add(sort.direction() == QuerySortDirection.DESC
                     ? QueryFilter.lt(sort.column(), value)
                     : QueryFilter.gt(sort.column(), value));
             alternatives.add(QueryGroup.and(conjunction.toArray(QueryNode[]::new)));
         }
-        return result.and(QueryGroup.or(alternatives.toArray(QueryNode[]::new)));
+        QueryGroup syntheticOr = QueryGroup.or(alternatives.toArray(QueryNode[]::new));
+        return result.and(syntheticOr)
+                .withKeysetSeek(new QuerySpec.KeysetSeek(stableSorts, orderedValues, syntheticOr));
     }
 
     public static <T> HotWindow<T> hotWindow(
@@ -85,6 +94,37 @@ public final class KeysetPagination {
         return new HotWindow<>(slice.items(), slice.nextCursor(), coverage);
     }
 
+    public static <T> HotWindow<T> hotWindow(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            RouteCoverage coverage,
+            String routeName,
+            String scope
+    ) {
+        Slice<T> slice = sliceDirect(
+                rawItems,
+                request,
+                stableSorts,
+                columnAccessor,
+                routeName == null ? null : cursorContract(routeName, scope, stableSorts)
+        );
+        return new HotWindow<>(slice.items(), slice.nextCursor(), coverage);
+    }
+
+    public static <T> HotWindow<T> hotWindowDirect(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            RouteCoverage coverage,
+            String routeName,
+            String scope
+    ) {
+        return hotWindow(rawItems, request, stableSorts, columnAccessor, coverage, routeName, scope);
+    }
+
     public static <T> SourceWindow<T> sourceWindow(
             List<T> rawItems,
             WindowRequest request,
@@ -110,7 +150,40 @@ public final class KeysetPagination {
                 columns,
                 cursorContract(routeName, scope, stableSorts)
         );
+        return new SourceWindow<>(slice.items(), nextCursorOf(slice));
+    }
+
+    public static <T> SourceWindow<T> sourceWindow(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            String routeName,
+            String scope
+    ) {
+        Slice<T> slice = sliceDirect(
+                rawItems,
+                request,
+                stableSorts,
+                columnAccessor,
+                routeName == null ? null : cursorContract(routeName, scope, stableSorts)
+        );
         return new SourceWindow<>(slice.items(), slice.nextCursor());
+    }
+
+    public static <T> SourceWindow<T> sourceWindowDirect(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            String routeName,
+            String scope
+    ) {
+        return sourceWindow(rawItems, request, stableSorts, columnAccessor, routeName, scope);
+    }
+
+    private static <T> String nextCursorOf(Slice<T> slice) {
+        return slice.nextCursor();
     }
 
     private static <T> Slice<T> slice(
@@ -129,12 +202,42 @@ public final class KeysetPagination {
             return new Slice<>(items, null);
         }
         Map<String, Object> values = columns.apply(items.get(items.size() - 1));
-        LinkedHashMap<String, Object> cursorValues = new LinkedHashMap<>(stableSorts.size());
+        LinkedHashMap<String, Object> cursorValues = LinkedHashMap.newLinkedHashMap(stableSorts.size());
         for (QuerySort sort : stableSorts) {
             if (!values.containsKey(sort.column())) {
                 throw new IllegalStateException("Cursor extractor did not provide sort column " + sort.column());
             }
             cursorValues.put(sort.column(), values.get(sort.column()));
+        }
+        String nextCursor = cursorContract == null
+                ? WindowCursor.encode(cursorValues)
+                : WindowCursor.encode(cursorValues, cursorContract);
+        return new Slice<>(items, nextCursor);
+    }
+
+    private static <T> Slice<T> sliceDirect(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            String cursorContract
+    ) {
+        WindowRequest window = request == null ? WindowRequest.first(100) : request;
+        requireStableSorts(stableSorts);
+        List<T> safe = rawItems == null ? List.of() : rawItems;
+        boolean hasMore = safe.size() > window.limit();
+        List<T> items = List.copyOf(safe.subList(0, Math.min(window.limit(), safe.size())));
+        if (!hasMore || items.isEmpty()) {
+            return new Slice<>(items, null);
+        }
+        T tail = items.get(items.size() - 1);
+        LinkedHashMap<String, Object> cursorValues = LinkedHashMap.newLinkedHashMap(stableSorts.size());
+        for (QuerySort sort : stableSorts) {
+            Object extracted = columnAccessor.apply(tail, sort.column());
+            if (extracted == null) {
+                throw new IllegalStateException("Cursor extractor did not provide sort column " + sort.column());
+            }
+            cursorValues.put(sort.column(), extracted);
         }
         String nextCursor = cursorContract == null
                 ? WindowCursor.encode(cursorValues)

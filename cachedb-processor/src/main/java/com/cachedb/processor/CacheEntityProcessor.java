@@ -2611,18 +2611,24 @@ public final class CacheEntityProcessor extends AbstractProcessor {
     }
 
     private void encryptedHydrate(StringBuilder out, EntityModel model, boolean redis, boolean logical) {
+        if (!redis) {
+            for (int index = 0; index < model.persistedFields().size(); index++) {
+                FieldModel field = model.persistedFields().get(index);
+                out.append("                Object colVal").append(index).append(" = columnValue(columns, ")
+                        .append(javaStringLiteral(field.columnName())).append(");\n");
+            }
+        }
         for (int index = 0; index < model.persistedFields().size(); index++) {
             FieldModel field = model.persistedFields().get(index);
             if (field.encryption() == null || !redis && (logical || !field.encryption().scope().equals("REDIS_AND_SOURCE"))) continue;
-            String raw = redis ? "value" + index : "com.reactor.cachedb.core.crypto.EncryptedCodecSupport.sourceEnvelope(columnValue(columns, "
-                    + javaStringLiteral(field.columnName()) + "))";
+            String raw = redis ? "value" + index : "com.reactor.cachedb.core.crypto.EncryptedCodecSupport.sourceEnvelope(colVal" + index + ")";
             out.append("                String clear").append(index).append(" = ").append(encryptedExpression(model, field, raw, true)).append(";\n");
         }
         if (model.recordType()) out.append("                return new ").append(model.simpleName()).append("(\n");
         else out.append("                ").append(model.simpleName()).append(" entity = new ").append(model.simpleName()).append("();\n");
         for (int index = 0; index < model.persistedFields().size(); index++) {
             FieldModel field = model.persistedFields().get(index);
-            String raw = redis ? "value" + index : "columnValue(columns, " + javaStringLiteral(field.columnName()) + ")";
+            String raw = redis ? "value" + index : "colVal" + index;
             String expression;
             if (field.encryption() != null && (redis || !logical && field.encryption().scope().equals("REDIS_AND_SOURCE"))) {
                 expression = fromStringExpression("clear" + index, field);
@@ -2636,6 +2642,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
 
     private void renderEncryptedCodec(StringBuilder out, EntityModel model) {
         String entity = model.simpleName();
+        int fieldCount = model.persistedFields().size();
         out.append("    private static final class Codec implements EntityCodec<").append(entity).append("> {\n")
                 .append("        private final com.reactor.cachedb.core.crypto.JcaFieldEncryption encryption;\n");
         for (FieldModel field : model.persistedFields()) if (field.codecTypeName() != null)
@@ -2656,10 +2663,179 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 .append("        public EntityCodec<").append(entity).append("> bindEncryption(com.reactor.cachedb.core.crypto.CacheKeyProvider provider) { return new Codec(provider); }\n")
                 .append("        public boolean encryptionBound() { return encryption != null; }\n")
                 .append("        public boolean encryptedMapping() { return true; }\n")
-                .append("        public boolean directColumnAccess() { return true; }\n");
+                .append("        public boolean directColumnAccess() { return true; }\n")
+                .append("        public boolean binaryWireCodec() { return true; }\n");
+        encryptedStart(out, "byte[] toWireBytes(" + entity + " entity)");
+        encryptedContext(out, model, "entity");
+        out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.writer(")
+                .append(fieldCount).append(", ").append(fieldCount * 24).append(");\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                String clear = toStringExpression(accessExpression(model, field), field);
+                out.append("                writer.writeString(").append(i).append(", ")
+                        .append(encryptedExpression(model, field, clear, false)).append(");\n");
+            } else {
+                out.append("                ").append(binaryWriteStatement(model, field, i, "writer")).append('\n');
+            }
+        }
+        out.append("                return writer.toByteArray();\n");
+        encryptedEnd(out);
+        encryptedStart(out, entity + " fromWireBytes(byte[] wire)");
+        out.append("                if (wire == null) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
+                .append("                if (wire.length < 3 || wire[0] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
+                .append("                    return fromRedisValue(new String(wire, java.nio.charset.StandardCharsets.UTF_8));\n")
+                .append("                }\n")
+                .append("                var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, ").append(fieldCount).append(");\n")
+                .append("                if (reader.wireFieldCount() != ").append(fieldCount).append(") throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n");
+        FieldModel idField = model.idField();
+        FieldModel encTenant = encryptedTenant(model);
+        int idIdx = model.persistedFields().indexOf(idField);
+        int tenantIdx = encTenant == null ? -1 : model.persistedFields().indexOf(encTenant);
+        out.append("                if (!reader.isPresent(").append(idIdx).append(")) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                out.append("                String cipher").append(i).append(" = reader.readString(").append(i).append(");\n");
+            } else {
+                out.append("                ").append(field.typeName()).append(" val").append(i).append(" = ")
+                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+            }
+        }
+        out.append("                reader.finish();\n")
+                .append("                String rowId = com.reactor.cachedb.core.crypto.EncryptedCodecSupport.rowId(")
+                .append(toStringExpression("val" + idIdx, idField)).append(");\n")
+                .append("                String namespace = ");
+        if (encTenant == null) {
+            out.append(javaStringLiteral(model.redisNamespace()));
+        } else {
+            out.append("com.reactor.cachedb.core.crypto.EncryptedCodecSupport.tenantNamespace(")
+                    .append(javaStringLiteral(model.redisNamespace())).append(", val").append(tenantIdx).append(")");
+        }
+        out.append(";\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                if (!boxedTypeName(field.typeName()).equals(field.typeName())) {
+                    out.append("                if (cipher").append(i).append(" == null) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n");
+                }
+                out.append("                String clear").append(i).append(" = ").append(encryptedExpression(model, field, "cipher" + i, true)).append(";\n")
+                        .append("                ").append(field.typeName()).append(" val").append(i).append(" = ")
+                        .append(fromStringExpression("clear" + i, field)).append(";\n");
+            }
+        }
+        if (model.recordType()) {
+            out.append("                return new ").append(entity).append("(");
+            for (int i = 0; i < fieldCount; i++) {
+                if (i > 0) out.append(", ");
+                out.append("val").append(i);
+            }
+            out.append(");\n");
+        } else {
+            out.append("                ").append(entity).append(" hydrated = new ").append(entity).append("();\n");
+            for (int i = 0; i < fieldCount; i++) {
+                out.append("                hydrated.").append(model.persistedFields().get(i).fieldName()).append(" = val").append(i).append(";\n");
+            }
+            out.append("                return hydrated;\n");
+        }
+        encryptedEnd(out);
+        encryptedStart(out, "EntityCodec.EncodedWrite encodeWrite(" + entity + " entity)");
+        encryptedContext(out, model, "entity");
+        out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringWriter(")
+                .append(fieldCount).append(", ").append(fieldCount * 24).append(");\n")
+                .append("                Map<String, Object> queued = new LinkedHashMap<>(").append((fieldCount + 2) * 4 / 3 + 2).append(");\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                String clear = toStringExpression(accessExpression(model, field), field);
+                out.append("                String enc").append(i).append(" = ")
+                        .append(encryptedExpression(model, field, clear, false)).append(";\n")
+                        .append("                writer.writeString(").append(i).append(", enc").append(i).append(");\n")
+                        .append("                queued.put(").append(javaStringLiteral(field.columnName())).append(", enc").append(i).append(");\n");
+            } else {
+                out.append("                ").append(binaryWriteStatement(model, field, i, "writer")).append('\n')
+                        .append("                queued.put(").append(javaStringLiteral(field.columnName())).append(", ")
+                        .append(toColumnValueExpression(model, field)).append(");\n");
+            }
+        }
+        out.append("                queued.put(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_FORMAT, com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_VERSION);\n");
+        if (encTenant != null) {
+            out.append("                queued.put(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_TENANT, \"~T1:\" + ")
+                    .append(accessExpression(model, encTenant)).append(");\n");
+        }
+        out.append("                String wireText = writer.toString();\n")
+                .append("                return new EntityCodec.EncodedWrite(null, wireText, queued);\n");
+        encryptedEnd(out);
+        encryptedStart(out, "String toBinaryRedisValue(" + entity + " entity)");
+        encryptedContext(out, model, "entity");
+        out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringWriter(")
+                .append(fieldCount).append(", ").append(fieldCount * 24).append(");\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                String clear = toStringExpression(accessExpression(model, field), field);
+                out.append("                writer.writeString(").append(i).append(", ")
+                        .append(encryptedExpression(model, field, clear, false)).append(");\n");
+            } else {
+                out.append("                ").append(binaryWriteStatement(model, field, i, "writer")).append('\n');
+            }
+        }
+        out.append("                return writer.toString();\n");
+        encryptedEnd(out);
+        encryptedStart(out, entity + " fromBinaryRedisValue(String encoded)");
+        out.append("                if (!com.reactor.cachedb.core.codec.BinaryPayloadCodec.isBinaryString(encoded)) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
+                .append("                var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringReader(encoded, ").append(fieldCount).append(");\n")
+                .append("                if (reader.wireFieldCount() != ").append(fieldCount).append(") throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
+                .append("                if (!reader.isPresent(").append(idIdx).append(")) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                out.append("                String cipher").append(i).append(" = reader.readString(").append(i).append(");\n");
+            } else {
+                out.append("                ").append(field.typeName()).append(" val").append(i).append(" = ")
+                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+            }
+        }
+        out.append("                reader.finish();\n")
+                .append("                String rowId = com.reactor.cachedb.core.crypto.EncryptedCodecSupport.rowId(")
+                .append(toStringExpression("val" + idIdx, idField)).append(");\n")
+                .append("                String namespace = ");
+        if (encTenant == null) {
+            out.append(javaStringLiteral(model.redisNamespace()));
+        } else {
+            out.append("com.reactor.cachedb.core.crypto.EncryptedCodecSupport.tenantNamespace(")
+                    .append(javaStringLiteral(model.redisNamespace())).append(", val").append(tenantIdx).append(")");
+        }
+        out.append(";\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.encryption() != null) {
+                if (!boxedTypeName(field.typeName()).equals(field.typeName())) {
+                    out.append("                if (cipher").append(i).append(" == null) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n");
+                }
+                out.append("                String clear").append(i).append(" = ").append(encryptedExpression(model, field, "cipher" + i, true)).append(";\n")
+                        .append("                ").append(field.typeName()).append(" val").append(i).append(" = ")
+                        .append(fromStringExpression("clear" + i, field)).append(";\n");
+            }
+        }
+        if (model.recordType()) {
+            out.append("                return new ").append(entity).append("(");
+            for (int i = 0; i < fieldCount; i++) {
+                if (i > 0) out.append(", ");
+                out.append("val").append(i);
+            }
+            out.append(");\n");
+        } else {
+            out.append("                ").append(entity).append(" hydrated = new ").append(entity).append("();\n");
+            for (int i = 0; i < fieldCount; i++) {
+                out.append("                hydrated.").append(model.persistedFields().get(i).fieldName()).append(" = val").append(i).append(";\n");
+            }
+            out.append("                return hydrated;\n");
+        }
+        encryptedEnd(out);
         encryptedStart(out, "String toRedisValue(" + entity + " entity)");
         encryptedContext(out, model, "entity");
-        out.append("                StringBuilder payload = new StringBuilder();\n");
+        out.append("                StringBuilder payload = new StringBuilder(").append(fieldCount * 32).append(");\n");
         for (FieldModel field : model.persistedFields()) {
             String value = toStringExpression(accessExpression(model, field), field);
             if (field.encryption() != null) value = encryptedExpression(model, field, value, false);
@@ -2669,6 +2845,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         out.append("                return payload.toString();\n");
         encryptedEnd(out);
         encryptedStart(out, entity + " fromRedisValue(String encoded)");
+        out.append("                if (com.reactor.cachedb.core.codec.BinaryPayloadCodec.isBinaryString(encoded)) return fromBinaryRedisValue(encoded);\n");
         for (int i = 0; i < model.persistedFields().size(); i++) out.append("                String value").append(i).append(" = null;\n");
         out.append("                boolean[] seen = new boolean[").append(model.persistedFields().size()).append("];\n")
                 .append("                var cursor = LengthPrefixedPayloadCodec.cursor(encoded);\n")
@@ -2911,6 +3088,90 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedEnd(out);
     }
 
+    private String binaryWriteStatement(EntityModel model, FieldModel field, int ordinal, String writerVar) {
+        String access = accessExpression(model, field);
+        if (field.codecTypeName() != null) {
+            return writerVar + ".writeString(" + ordinal + ", " + toStringExpression(access, field) + ");";
+        }
+        if (field.enumType()) {
+            return writerVar + ".writeEnum(" + ordinal + ", " + access + ");";
+        }
+        return switch (field.typeName()) {
+            case "boolean" -> writerVar + ".writeBoolean(" + ordinal + ", " + access + ");";
+            case "java.lang.Boolean" -> writerVar + ".writeBoxedBoolean(" + ordinal + ", " + access + ");";
+            case "byte" -> writerVar + ".writeByte(" + ordinal + ", " + access + ");";
+            case "java.lang.Byte" -> writerVar + ".writeBoxedByte(" + ordinal + ", " + access + ");";
+            case "short" -> writerVar + ".writeShort(" + ordinal + ", " + access + ");";
+            case "java.lang.Short" -> writerVar + ".writeBoxedShort(" + ordinal + ", " + access + ");";
+            case "int" -> writerVar + ".writeInt(" + ordinal + ", " + access + ");";
+            case "java.lang.Integer" -> writerVar + ".writeBoxedInt(" + ordinal + ", " + access + ");";
+            case "long" -> writerVar + ".writeLong(" + ordinal + ", " + access + ");";
+            case "java.lang.Long" -> writerVar + ".writeBoxedLong(" + ordinal + ", " + access + ");";
+            case "float" -> writerVar + ".writeFloat(" + ordinal + ", " + access + ");";
+            case "java.lang.Float" -> writerVar + ".writeBoxedFloat(" + ordinal + ", " + access + ");";
+            case "double" -> writerVar + ".writeDouble(" + ordinal + ", " + access + ");";
+            case "java.lang.Double" -> writerVar + ".writeBoxedDouble(" + ordinal + ", " + access + ");";
+            case "java.lang.String" -> writerVar + ".writeString(" + ordinal + ", " + access + ");";
+            case "java.math.BigDecimal" -> writerVar + ".writeBigDecimal(" + ordinal + ", " + access + ");";
+            case "java.util.UUID" -> writerVar + ".writeUuid(" + ordinal + ", " + access + ");";
+            case "java.time.Instant" -> writerVar + ".writeInstant(" + ordinal + ", " + access + ");";
+            case "java.time.LocalDate" -> writerVar + ".writeLocalDate(" + ordinal + ", " + access + ");";
+            case "java.time.LocalTime" -> writerVar + ".writeLocalTime(" + ordinal + ", " + access + ");";
+            case "java.time.LocalDateTime" -> writerVar + ".writeLocalDateTime(" + ordinal + ", " + access + ");";
+            case "java.time.OffsetDateTime" -> writerVar + ".writeOffsetDateTime(" + ordinal + ", " + access + ");";
+            default -> throw new IllegalArgumentException("Unsupported binary type: " + field.typeName());
+        };
+    }
+
+    private String binaryReadExpression(FieldModel field, int ordinal, String readerVar) {
+        if (field.codecTypeName() != null) {
+            String rawVar = readerVar + ".readString(" + ordinal + ")";
+            return "!" + readerVar + ".isPresent(" + ordinal + ") ? " + defaultFieldLiteral(field.typeName())
+                    + " : " + field.fieldName().toUpperCase() + "_CODEC.decode(" + rawVar + ")";
+        }
+        if (field.enumType()) {
+            return readerVar + ".readEnum(" + ordinal + ", " + field.typeName() + ".class)";
+        }
+        return switch (field.typeName()) {
+            case "boolean" -> readerVar + ".readPrimitiveBoolean(" + ordinal + ")";
+            case "java.lang.Boolean" -> readerVar + ".readBoxedBoolean(" + ordinal + ")";
+            case "byte" -> readerVar + ".readPrimitiveByte(" + ordinal + ")";
+            case "java.lang.Byte" -> readerVar + ".readBoxedByte(" + ordinal + ")";
+            case "short" -> readerVar + ".readPrimitiveShort(" + ordinal + ")";
+            case "java.lang.Short" -> readerVar + ".readBoxedShort(" + ordinal + ")";
+            case "int" -> readerVar + ".readPrimitiveInt(" + ordinal + ")";
+            case "java.lang.Integer" -> readerVar + ".readBoxedInt(" + ordinal + ")";
+            case "long" -> readerVar + ".readPrimitiveLong(" + ordinal + ")";
+            case "java.lang.Long" -> readerVar + ".readBoxedLong(" + ordinal + ")";
+            case "float" -> readerVar + ".readPrimitiveFloat(" + ordinal + ")";
+            case "java.lang.Float" -> readerVar + ".readBoxedFloat(" + ordinal + ")";
+            case "double" -> readerVar + ".readPrimitiveDouble(" + ordinal + ")";
+            case "java.lang.Double" -> readerVar + ".readBoxedDouble(" + ordinal + ")";
+            case "java.lang.String" -> readerVar + ".readString(" + ordinal + ")";
+            case "java.math.BigDecimal" -> readerVar + ".readBigDecimal(" + ordinal + ")";
+            case "java.util.UUID" -> readerVar + ".readUuid(" + ordinal + ")";
+            case "java.time.Instant" -> readerVar + ".readInstant(" + ordinal + ")";
+            case "java.time.LocalDate" -> readerVar + ".readLocalDate(" + ordinal + ")";
+            case "java.time.LocalTime" -> readerVar + ".readLocalTime(" + ordinal + ")";
+            case "java.time.LocalDateTime" -> readerVar + ".readLocalDateTime(" + ordinal + ")";
+            case "java.time.OffsetDateTime" -> readerVar + ".readOffsetDateTime(" + ordinal + ")";
+            default -> throw new IllegalArgumentException("Unsupported binary type: " + field.typeName());
+        };
+    }
+
+    private String defaultFieldLiteral(String typeName) {
+        return switch (typeName) {
+            case "boolean" -> "false";
+            case "byte" -> "(byte) 0";
+            case "short" -> "(short) 0";
+            case "int" -> "0";
+            case "long" -> "0L";
+            case "float" -> "0F";
+            case "double" -> "0D";
+            default -> "null";
+        };
+    }
+
     private void renderCodec(StringBuilder builder, EntityModel model) {
         if (hasEncryption(model)) {
             renderEncryptedCodec(builder, model);
@@ -2920,11 +3181,92 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             renderWideCodec(builder, model);
             return;
         }
+        int fieldCount = model.persistedFields().size();
         builder.append("    private static final class Codec implements EntityCodec<").append(model.simpleName()).append("> {\n");
         renderColumnAccessor(builder, model);
+        builder.append("        @Override\n")
+                .append("        public boolean binaryWireCodec() { return true; }\n\n")
+                .append("        @Override\n")
+                .append("        public byte[] toWireBytes(").append(model.simpleName()).append(" entity) {\n")
+                .append("            var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.writer(")
+                .append(fieldCount).append(", ").append(fieldCount * 16).append(");\n");
+        for (int i = 0; i < fieldCount; i++) {
+            builder.append("            ").append(binaryWriteStatement(model, model.persistedFields().get(i), i, "writer")).append('\n');
+        }
+        builder.append("            return writer.toByteArray();\n")
+                .append("        }\n\n")
+                .append("        @Override\n")
+                .append("        public ").append(model.simpleName()).append(" fromWireBytes(byte[] wire) {\n")
+                .append("            if (wire == null || wire.length < 3 || wire[0] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
+                .append("                return fromRedisValue(wire == null ? null : new String(wire, java.nio.charset.StandardCharsets.UTF_8));\n")
+                .append("            }\n")
+                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, ").append(fieldCount).append(");\n");
+        if (model.recordType()) {
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                builder.append("            ").append(field.typeName()).append(" val").append(i).append(" = ")
+                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+            }
+            builder.append("            reader.finish();\n")
+                    .append("            return new ").append(model.simpleName()).append("(");
+            for (int i = 0; i < fieldCount; i++) {
+                if (i > 0) builder.append(", ");
+                builder.append("val").append(i);
+            }
+            builder.append(");\n");
+        } else {
+            builder.append("            ").append(model.simpleName()).append(" entity = new ").append(model.simpleName()).append("();\n");
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                builder.append("            entity.").append(field.fieldName()).append(" = ")
+                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+            }
+            builder.append("            reader.finish();\n")
+                    .append("            return entity;\n");
+        }
+        builder.append("        }\n\n")
+                .append("        @Override\n")
+                .append("        public String toBinaryRedisValue(").append(model.simpleName()).append(" entity) {\n")
+                .append("            var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringWriter(")
+                .append(fieldCount).append(", ").append(fieldCount * 16).append(");\n");
+        for (int i = 0; i < fieldCount; i++) {
+            builder.append("            ").append(binaryWriteStatement(model, model.persistedFields().get(i), i, "writer")).append('\n');
+        }
+        builder.append("            return writer.toString();\n")
+                .append("        }\n\n")
+                .append("        @Override\n")
+                .append("        public ").append(model.simpleName()).append(" fromBinaryRedisValue(String encoded) {\n")
+                .append("            if (!com.reactor.cachedb.core.codec.BinaryPayloadCodec.isBinaryString(encoded)) {\n")
+                .append("                return fromRedisValue(encoded);\n")
+                .append("            }\n")
+                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringReader(encoded, ").append(fieldCount).append(");\n");
+        if (model.recordType()) {
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                builder.append("            ").append(field.typeName()).append(" val").append(i).append(" = ")
+                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+            }
+            builder.append("            reader.finish();\n")
+                    .append("            return new ").append(model.simpleName()).append("(");
+            for (int i = 0; i < fieldCount; i++) {
+                if (i > 0) builder.append(", ");
+                builder.append("val").append(i);
+            }
+            builder.append(");\n");
+        } else {
+            builder.append("            ").append(model.simpleName()).append(" entity = new ").append(model.simpleName()).append("();\n");
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                builder.append("            entity.").append(field.fieldName()).append(" = ")
+                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+            }
+            builder.append("            reader.finish();\n")
+                    .append("            return entity;\n");
+        }
+        builder.append("        }\n\n");
         builder.append("        @Override\n");
         builder.append("        public String toRedisValue(").append(model.simpleName()).append(" entity) {\n");
-        builder.append("            StringBuilder payload = new StringBuilder();\n");
+        builder.append("            StringBuilder payload = new StringBuilder(").append(fieldCount * 24).append(");\n");
         for (FieldModel field : model.persistedFields()) {
             builder.append("            LengthPrefixedPayloadCodec.appendField(payload, ").append(javaStringLiteral(field.columnName().length() + ":" + field.columnName())).append(", ")
                     .append(toStringExpression(accessExpression(model, field), field)).append(");\n");
@@ -2933,7 +3275,8 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("        }\n\n");
         builder.append("        @Override\n");
         builder.append("        public ").append(model.simpleName()).append(" fromRedisValue(String encoded) {\n");
-        for (int i = 0; i < model.persistedFields().size(); i++) {
+        builder.append("            if (com.reactor.cachedb.core.codec.BinaryPayloadCodec.isBinaryString(encoded)) return fromBinaryRedisValue(encoded);\n");
+        for (int i = 0; i < fieldCount; i++) {
             builder.append("            String value").append(i).append(" = null;\n");
         }
         builder.append("            var cursor = LengthPrefixedPayloadCodec.cursor(encoded);\n");
@@ -2941,7 +3284,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("                String column = cursor.name();\n");
         builder.append("                if (column == null) continue;\n");
         builder.append("                switch (column) {\n");
-        for (int i = 0; i < model.persistedFields().size(); i++) {
+        for (int i = 0; i < fieldCount; i++) {
             builder.append("                    case ").append(javaStringLiteral(model.persistedFields().get(i).columnName()))
                     .append(" -> value").append(i).append(" = cursor.value();\n");
         }
@@ -2950,16 +3293,16 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("            }\n");
         if (model.recordType()) {
             builder.append("            return new ").append(model.simpleName()).append("(\n");
-            for (int index = 0; index < model.persistedFields().size(); index++) {
+            for (int index = 0; index < fieldCount; index++) {
                 FieldModel field = model.persistedFields().get(index);
                 builder.append("                    ")
                         .append(fromStringExpression("value" + index, field))
-                        .append(index == model.persistedFields().size() - 1 ? "\n" : ",\n");
+                        .append(index == fieldCount - 1 ? "\n" : ",\n");
             }
             builder.append("            );\n");
         } else {
             builder.append("            ").append(model.simpleName()).append(" entity = new ").append(model.simpleName()).append("();\n");
-            for (int index = 0; index < model.persistedFields().size(); index++) {
+            for (int index = 0; index < fieldCount; index++) {
                 FieldModel field = model.persistedFields().get(index);
                 builder.append("            entity.").append(field.fieldName()).append(" = ")
                         .append(fromStringExpression("value" + index, field)).append(";\n");
@@ -2969,27 +3312,33 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("        }\n\n");
         builder.append("        @Override\n");
         builder.append("        public ").append(model.simpleName()).append(" fromColumns(Map<String, Object> columns) {\n");
+        for (int index = 0; index < fieldCount; index++) {
+            FieldModel field = model.persistedFields().get(index);
+            builder.append("            Object raw").append(index).append(" = columnValue(columns, ")
+                    .append(javaStringLiteral(field.columnName())).append(");\n");
+        }
         if (model.recordType()) {
             builder.append("            return new ").append(model.simpleName()).append("(\n");
-            for (int index = 0; index < model.persistedFields().size(); index++) {
+            for (int index = 0; index < fieldCount; index++) {
                 FieldModel field = model.persistedFields().get(index);
                 builder.append("                    ")
-                        .append(fromColumnExpression("columnValue(columns, \"" + field.columnName() + "\")", field))
-                        .append(index == model.persistedFields().size() - 1 ? "\n" : ",\n");
+                        .append(fromColumnExpression("raw" + index, field))
+                        .append(index == fieldCount - 1 ? "\n" : ",\n");
             }
             builder.append("            );\n");
         } else {
             builder.append("            ").append(model.simpleName()).append(" entity = new ").append(model.simpleName()).append("();\n");
-            for (FieldModel field : model.persistedFields()) {
+            for (int index = 0; index < fieldCount; index++) {
+                FieldModel field = model.persistedFields().get(index);
                 builder.append("            entity.").append(field.fieldName()).append(" = ")
-                        .append(fromColumnExpression("columnValue(columns, \"" + field.columnName() + "\")", field)).append(";\n");
+                        .append(fromColumnExpression("raw" + index, field)).append(";\n");
             }
             builder.append("            return entity;\n");
         }
         builder.append("        }\n\n");
         builder.append("        @Override\n");
         builder.append("        public Map<String, Object> toColumns(").append(model.simpleName()).append(" entity) {\n");
-        builder.append("            LinkedHashMap<String, Object> columns = new LinkedHashMap<>();\n");
+        builder.append("            LinkedHashMap<String, Object> columns = new LinkedHashMap<>(").append(fieldCount * 4 / 3 + 2).append(");\n");
         for (FieldModel field : model.persistedFields()) {
             builder.append("            columns.put(").append(javaStringLiteral(field.columnName())).append(", ")
                     .append(toColumnValueExpression(model, field)).append(");\n");
@@ -3007,14 +3356,42 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("    private static final class Codec implements EntityCodec<").append(entity).append("> {\n")
                 .append("        private static final Map<String, Integer> FIELD_INDEX = fieldIndexes();\n")
                 .append("        private static Map<String, Integer> fieldIndexes() {\n")
-                .append("            Map<String, Integer> fields = new LinkedHashMap<>();\n");
+                .append("            Map<String, Integer> fields = new LinkedHashMap<>(").append(count * 4 / 3 + 2).append(");\n");
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            index").append(chunk).append("(fields);\n");
         builder.append("            return java.util.Collections.unmodifiableMap(fields);\n        }\n")
+                .append("        public boolean binaryWireCodec() { return true; }\n")
+                .append("        public byte[] toWireBytes(").append(entity).append(" entity) {\n")
+                .append("            var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.writer(")
+                .append(count).append(", ").append(count * 16).append(");\n");
+        for (int chunk = 0; chunk < chunks; chunk++) builder.append("            writeWire").append(chunk).append("(entity, writer);\n");
+        builder.append("            return writer.toByteArray();\n        }\n")
+                .append("        public ").append(entity).append(" fromWireBytes(byte[] wire) {\n")
+                .append("            if (wire == null || wire.length < 3 || wire[0] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
+                .append("                return fromRedisValue(wire == null ? null : new String(wire, java.nio.charset.StandardCharsets.UTF_8));\n")
+                .append("            }\n")
+                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, ").append(count).append(");\n")
+                .append("            ").append(entity).append(" entity = new ").append(entity).append("();\n");
+        for (int chunk = 0; chunk < chunks; chunk++) builder.append("            readWire").append(chunk).append("(entity, reader);\n");
+        builder.append("            reader.finish();\n")
+                .append("            return entity;\n        }\n")
+                .append("        public String toBinaryRedisValue(").append(entity).append(" entity) {\n")
+                .append("            var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringWriter(")
+                .append(count).append(", ").append(count * 16).append(");\n");
+        for (int chunk = 0; chunk < chunks; chunk++) builder.append("            writeStringWire").append(chunk).append("(entity, writer);\n");
+        builder.append("            return writer.toString();\n        }\n")
+                .append("        public ").append(entity).append(" fromBinaryRedisValue(String encoded) {\n")
+                .append("            if (!com.reactor.cachedb.core.codec.BinaryPayloadCodec.isBinaryString(encoded)) return fromRedisValue(encoded);\n")
+                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringReader(encoded, ").append(count).append(");\n")
+                .append("            ").append(entity).append(" entity = new ").append(entity).append("();\n");
+        for (int chunk = 0; chunk < chunks; chunk++) builder.append("            readStringWire").append(chunk).append("(entity, reader);\n");
+        builder.append("            reader.finish();\n")
+                .append("            return entity;\n        }\n")
                 .append("        public String toRedisValue(").append(entity).append(" entity) {\n")
-                .append("            StringBuilder payload = new StringBuilder();\n");
+                .append("            StringBuilder payload = new StringBuilder(").append(count * 24).append(");\n");
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            encode").append(chunk).append("(entity, payload);\n");
         builder.append("            return payload.toString();\n        }\n")
                 .append("        public ").append(entity).append(" fromRedisValue(String encoded) {\n")
+                .append("            if (com.reactor.cachedb.core.codec.BinaryPayloadCodec.isBinaryString(encoded)) return fromBinaryRedisValue(encoded);\n")
                 .append("            String[] values = new String[").append(count).append("];\n")
                 .append("            var cursor = LengthPrefixedPayloadCodec.cursor(encoded);\n")
                 .append("            while (cursor.next()) {\n")
@@ -3028,7 +3405,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            readColumns").append(chunk).append("(entity, columns);\n");
         builder.append("            return entity;\n        }\n")
                 .append("        public Map<String, Object> toColumns(").append(entity).append(" entity) {\n")
-                .append("            Map<String, Object> columns = new LinkedHashMap<>();\n");
+                .append("            Map<String, Object> columns = new LinkedHashMap<>(").append(count * 4 / 3 + 2).append(");\n");
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            writeColumns").append(chunk).append("(entity, columns);\n");
         builder.append("            return columns;\n        }\n");
         renderColumnAccessor(builder, model);
@@ -3038,6 +3415,28 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             builder.append("        private static void index").append(chunk).append("(Map<String, Integer> fields) {\n");
             for (int index = start; index < end; index++) builder.append("            fields.put(")
                     .append(javaStringLiteral(model.persistedFields().get(index).columnName())).append(", ").append(index).append(");\n");
+            builder.append("        }\n")
+                    .append("        private static void writeWire").append(chunk).append("(").append(entity).append(" entity, com.reactor.cachedb.core.codec.BinaryPayloadCodec.Writer writer) {\n");
+            for (int index = start; index < end; index++) builder.append("            ")
+                    .append(binaryWriteStatement(model, model.persistedFields().get(index), index, "writer")).append('\n');
+            builder.append("        }\n")
+                    .append("        private static void readWire").append(chunk).append("(").append(entity).append(" entity, com.reactor.cachedb.core.codec.BinaryPayloadCodec.Reader reader) {\n");
+            for (int index = start; index < end; index++) {
+                FieldModel field = model.persistedFields().get(index);
+                builder.append("            entity.").append(field.fieldName()).append(" = ")
+                        .append(binaryReadExpression(field, index, "reader")).append(";\n");
+            }
+            builder.append("        }\n")
+                    .append("        private static void writeStringWire").append(chunk).append("(").append(entity).append(" entity, com.reactor.cachedb.core.codec.BinaryPayloadCodec.StringWriter writer) {\n");
+            for (int index = start; index < end; index++) builder.append("            ")
+                    .append(binaryWriteStatement(model, model.persistedFields().get(index), index, "writer")).append('\n');
+            builder.append("        }\n")
+                    .append("        private static void readStringWire").append(chunk).append("(").append(entity).append(" entity, com.reactor.cachedb.core.codec.BinaryPayloadCodec.StringReader reader) {\n");
+            for (int index = start; index < end; index++) {
+                FieldModel field = model.persistedFields().get(index);
+                builder.append("            entity.").append(field.fieldName()).append(" = ")
+                        .append(binaryReadExpression(field, index, "reader")).append(";\n");
+            }
             builder.append("        }\n")
                     .append("        private static void encode").append(chunk).append("(").append(entity).append(" entity, StringBuilder payload) {\n");
             for (FieldModel field : model.persistedFields().subList(start, end)) builder.append("            LengthPrefixedPayloadCodec.appendField(payload, ")
@@ -3052,9 +3451,13 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             }
             builder.append("        }\n")
                     .append("        private void readColumns").append(chunk).append("(").append(entity).append(" entity, Map<String, Object> columns) {\n");
-            for (FieldModel field : model.persistedFields().subList(start, end)) builder.append("            entity.")
-                    .append(field.fieldName()).append(" = ")
-                    .append(fromColumnExpression("columnValue(columns, " + javaStringLiteral(field.columnName()) + ")", field)).append(";\n");
+            for (int index = start; index < end; index++) {
+                FieldModel field = model.persistedFields().get(index);
+                builder.append("            Object raw").append(index).append(" = columnValue(columns, ")
+                        .append(javaStringLiteral(field.columnName())).append(");\n")
+                        .append("            entity.").append(field.fieldName()).append(" = ")
+                        .append(fromColumnExpression("raw" + index, field)).append(";\n");
+            }
             builder.append("        }\n")
                     .append("        private static void writeColumns").append(chunk).append("(").append(entity).append(" entity, Map<String, Object> columns) {\n");
             for (FieldModel field : model.persistedFields().subList(start, end)) builder.append("            columns.put(")

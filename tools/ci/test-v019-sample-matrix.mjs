@@ -56,8 +56,8 @@ const collection=prefix+'postman/cache-database-postgresql-sample.postman_collec
 const mutations=[
     ['unrecognized-guide-status',prefix+'README.md',s=>s+'\nUNKNOWN_SOURCE_STATUS\n'],
     ['fabricated-guide-pass',prefix+'README.md',s=>s+'\nRUNTIME_ACCEPTED\n'],
-    ['stale-guide-version',prefix+'README.md',s=>s.replace('<cachedb.version>0.19.1</cachedb.version>','<cachedb.version>0.18.1</cachedb.version>')],
-    ['stale-turkish-version',prefix+'README.tr.md',s=>s.replace('<cachedb.version>0.19.1</cachedb.version>','<cachedb.version>0.18.1</cachedb.version>')],
+    ['stale-guide-version',prefix+'README.md',s=>s.replace('<cachedb.version>0.19.2</cachedb.version>','<cachedb.version>0.18.1</cachedb.version>')],
+    ['stale-turkish-version',prefix+'README.tr.md',s=>s.replace('<cachedb.version>0.19.2</cachedb.version>','<cachedb.version>0.18.1</cachedb.version>')],
     ['fabricated-source-pass','tools/samples/v019-scenarios.json',s=>{
         const data=JSON.parse(s),feature=data.deferredFeatures.find(f=>f.id==='tenant-purge');
         feature.status='RUNTIME_ACCEPTED';feature.runtimeEvidence={claimed:true};return JSON.stringify(data);}],

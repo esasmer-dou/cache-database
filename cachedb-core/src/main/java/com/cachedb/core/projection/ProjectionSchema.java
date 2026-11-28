@@ -1,5 +1,6 @@
 package com.reactor.cachedb.core.projection;
 
+import com.reactor.cachedb.core.codec.BinaryPayloadCodec;
 import com.reactor.cachedb.core.codec.LengthPrefixedPayloadCodec;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -16,6 +17,7 @@ import java.util.function.Function;
 
 /**
  * Reflection-free projection schema shared by Redis serialization and query indexing.
+ * Supports clean-break BINARY_V2 schema-ordinal encoding on the Redis wire path.
  */
 public final class ProjectionSchema<P> implements ProjectionCodec<P> {
 
@@ -28,7 +30,7 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
         this.columns = List.copyOf(columns);
         this.columnNames = columns.stream().map(Column::name).toList();
         this.decoder = decoder;
-        Map<String, Integer> indexes = new LinkedHashMap<>();
+        Map<String, Integer> indexes = LinkedHashMap.newLinkedHashMap(columns.size());
         for (int i = 0; i < columns.size(); i++) indexes.put(columns.get(i).name(), i);
         this.positions = Map.copyOf(indexes);
     }
@@ -38,9 +40,79 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
     }
 
     @Override
+    public boolean binaryWireCodec() {
+        return true;
+    }
+
+    @Override
+    public byte[] toWireBytes(P projection) {
+        Objects.requireNonNull(projection, "projection");
+        int count = columns.size();
+        BinaryPayloadCodec.Writer writer = BinaryPayloadCodec.writer(count, count * 16);
+        for (int i = 0; i < count; i++) {
+            String value = columns.get(i).encodedValue(projection);
+            if (value != null) {
+                writer.writeString(i, value);
+            }
+        }
+        return writer.toByteArray();
+    }
+
+    @Override
+    public P fromWireBytes(byte[] wire) {
+        if (wire == null || wire.length < 3
+                || wire[0] != BinaryPayloadCodec.MAGIC_0
+                || wire[1] != BinaryPayloadCodec.VERSION_2) {
+            return fromRedisValue(wire == null ? null : new String(wire, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        int count = columns.size();
+        BinaryPayloadCodec.Reader reader = BinaryPayloadCodec.reader(wire, count);
+        String[] values = new String[count];
+        boolean[] present = new boolean[count];
+        for (int i = 0; i < count; i++) {
+            if (reader.isPresent(i)) {
+                values[i] = reader.readString(i);
+                present[i] = true;
+            }
+        }
+        reader.finish();
+        return decoder.apply(new ProjectionRow(positions, values, present, null, 0));
+    }
+
+    @Override
+    public String toBinaryRedisValue(P projection) {
+        Objects.requireNonNull(projection, "projection");
+        int count = columns.size();
+        BinaryPayloadCodec.StringWriter writer = BinaryPayloadCodec.stringWriter(count, count * 16);
+        for (int i = 0; i < count; i++) {
+            String value = columns.get(i).encodedValue(projection);
+            if (value != null) {
+                writer.writeString(i, value);
+            }
+        }
+        return writer.toString();
+    }
+
+    @Override
+    public P fromBinaryRedisValue(String encoded) {
+        int count = columns.size();
+        BinaryPayloadCodec.StringReader reader = BinaryPayloadCodec.stringReader(encoded, count);
+        String[] values = new String[count];
+        boolean[] present = new boolean[count];
+        for (int i = 0; i < count; i++) {
+            if (reader.isPresent(i)) {
+                values[i] = reader.readString(i);
+                present[i] = true;
+            }
+        }
+        reader.finish();
+        return decoder.apply(new ProjectionRow(positions, values, present, null, 0));
+    }
+
+    @Override
     public String toRedisValue(P projection) {
         Objects.requireNonNull(projection, "projection");
-        StringBuilder payload = new StringBuilder();
+        StringBuilder payload = new StringBuilder(columns.size() * 24);
         for (Column<P, ?> column : columns) {
             LengthPrefixedPayloadCodec.appendField(payload, column.prefix(), column.encodedValue(projection));
         }
@@ -49,6 +121,9 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
 
     @Override
     public P fromRedisValue(String encoded) {
+        if (BinaryPayloadCodec.isBinaryString(encoded)) {
+            return fromBinaryRedisValue(encoded);
+        }
         String[] values = new String[columns.size()];
         boolean[] present = new boolean[columns.size()];
         String[] extras = null;
@@ -62,7 +137,7 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
                 present[position] = true;
             } else {
                 if (extras == null) extras = new String[8];
-                else if (extraSize == extras.length) extras = java.util.Arrays.copyOf(extras,extras.length*2);
+                else if (extraSize == extras.length) extras = java.util.Arrays.copyOf(extras, extras.length * 2);
                 extras[extraSize++] = name;
                 extras[extraSize++] = cursor.value();
             }
@@ -74,9 +149,16 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
         return columnNames;
     }
 
+    public Object columnValue(P projection, String columnName) {
+        Objects.requireNonNull(projection, "projection");
+        if (columnName == null) return null;
+        Integer pos = positions.get(columnName);
+        return pos == null ? null : columns.get(pos).rawValue(projection);
+    }
+
     public Map<String, Object> columnValues(P projection) {
         Objects.requireNonNull(projection, "projection");
-        LinkedHashMap<String, Object> values = new LinkedHashMap<>(columns.size());
+        LinkedHashMap<String, Object> values = LinkedHashMap.newLinkedHashMap(columns.size());
         for (Column<P, ?> column : columns) {
             values.put(column.name(), column.rawValue(projection));
         }

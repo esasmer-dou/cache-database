@@ -7,13 +7,13 @@
 CacheDB 0.19.0, eski varsayılan kitaplığın üzerine yazmak yerine yan yana bir Redis Function kitaplığı yükler.
 Bu isim değişikliği; varlık, sürüm, silinme işareti, stream ve indeks anahtarlarının düzenini değiştirmez.
 
-| Ayar | 0.18.1 varsayılanı | 0.19.0 varsayılanı |
-| --- | --- | --- |
-| libraryName | cachedb | cachedb_v019 |
-| libraryVersion | 0.18.0 | 0.19.0 |
-| upsertFunctionName | entity_upsert | entity_upsert_v019 |
-| deleteFunctionName | entity_delete | entity_delete_v019 |
-| compactionCompleteFunctionName | compaction_complete | compaction_complete_v019 |
+| Ayar | 0.18.1 varsayılanı | 0.19.0 / 0.19.1 varsayılanı | 0.19.2 varsayılanı |
+| --- | --- | --- | --- |
+| libraryName | cachedb | cachedb_v019 | cachedb_v019 |
+| libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 |
+| upsertFunctionName | entity_upsert | entity_upsert_v019 | entity_upsert_v019 |
+| deleteFunctionName | entity_delete | entity_delete_v019 | entity_delete_v019 |
+| compactionCompleteFunctionName | compaction_complete | compaction_complete_v019 | compaction_complete_v019 |
 
 Sınırlı toplu silme giriş noktası deleteFunctionName üzerinden türetilir: entity_delete_v019_bulk.
 Bu türetilmiş isim de çakışmamalıdır. Redis işlev isimleri yalnız kitaplık içinde değil, kitaplıklar

@@ -3,11 +3,11 @@ package com.reactor.cachedb.core.async;
 import com.reactor.cachedb.core.trace.TraceContextPropagator;
 import com.reactor.cachedb.core.trace.TraceContexts;
 import java.time.Duration;
-import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,7 +42,9 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     private final Semaphore dispatchSlots;
     private final ReentrantLock lifecycle = new ReentrantLock();
     private final Condition idle = lifecycle.newCondition();
-    private final Set<CompletableFuture<?>> tasks = new HashSet<>();
+    private final Set<CompletableFuture<?>> tasks = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger activeTasks = new AtomicInteger();
+    private final AtomicInteger idleWaiters = new AtomicInteger();
     private final AtomicInteger externalOutstanding = new AtomicInteger();
     private final LongAdder externalAccepted = new LongAdder(), externalRejected = new LongAdder();
     private final LongAdder externalCompleted = new LongAdder(), externalFailed = new LongAdder(), externalCancelled = new LongAdder();
@@ -70,8 +72,8 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         this.trace = Objects.requireNonNull(trace, "trace");
         this.shutdownTimeout = checkedTimeout(shutdownTimeout);
         this.maxConcurrent = maxConcurrent;
-        permits = new Semaphore(maxConcurrent, true);
-        dispatchSlots = new Semaphore(maxConcurrent, true);
+        permits = new Semaphore(maxConcurrent, false);
+        dispatchSlots = new Semaphore(maxConcurrent, false);
         owned = executor == null ? Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("cachedb-async-", 0).inheritInheritableThreadLocals(false).factory()) : null;
         this.executor = executor == null ? owned : executor;
@@ -81,25 +83,31 @@ public final class CacheAsyncExecutor implements AutoCloseable {
 
     private <V> CompletableFuture<V> submitInternal(Callable<V> operation, boolean tracked) {
         Objects.requireNonNull(operation, "operation");
+        activeTasks.incrementAndGet();
+        if (closed) {
+            decrementActive();
+            return rejection(CacheAsyncRejectedException.Reason.CLOSED);
+        }
+        if (!permits.tryAcquire()) {
+            decrementActive();
+            return rejection(CacheAsyncRejectedException.Reason.SATURATED);
+        }
+        if (!dispatchSlots.tryAcquire()) {
+            permits.release();
+            decrementActive();
+            return rejection(CacheAsyncRejectedException.Reason.SATURATED);
+        }
         Task<V> task;
-        lifecycle.lock();
         try {
-            if (closed) return rejection(CacheAsyncRejectedException.Reason.CLOSED);
-            if (!permits.tryAcquire()) return rejection(CacheAsyncRejectedException.Reason.SATURATED);
-            if (!dispatchSlots.tryAcquire()) {
-                permits.release();
-                return rejection(CacheAsyncRejectedException.Reason.SATURATED);
-            }
-            try {
-                task = new Task<>(operation);
-                tasks.add(task);
-                accepted.increment();
-            } catch (RuntimeException | Error failure) {
-                permits.release();
-                dispatchSlots.release();
-                return CompletableFuture.failedFuture(failure);
-            }
-        } finally { lifecycle.unlock(); }
+            task = new Task<>(operation);
+            tasks.add(task);
+            accepted.increment();
+        } catch (RuntimeException | Error failure) {
+            permits.release();
+            dispatchSlots.release();
+            decrementActive();
+            return CompletableFuture.failedFuture(failure);
+        }
 
         // Third-party context capture and executor dispatch must never run under the lifecycle lock.
         try {
@@ -113,7 +121,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         } catch (Error fatal) {
             task.reject(fatal);
             if (!tracked) throw fatal;
-            task.completeExceptionally(fatal); // An executor may throw after starting; retain the honest task lifetime.
+            task.completeExceptionally(fatal);
         } finally { task.submittingThread = null; }
         return task;
     }
@@ -159,21 +167,26 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             java.util.function.Function<R, V> mapper) {
         Objects.requireNonNull(start, "start");
         Objects.requireNonNull(mapper, "mapper");
+        activeTasks.incrementAndGet();
+        if (closed) {
+            decrementActive();
+            return externalRejection(CacheAsyncRejectedException.Reason.CLOSED);
+        }
+        if (!permits.tryAcquire()) {
+            decrementActive();
+            return externalRejection(CacheAsyncRejectedException.Reason.SATURATED);
+        }
         ExternalTask<R, V> task;
-        lifecycle.lock();
         try {
-            if (closed) return externalRejection(CacheAsyncRejectedException.Reason.CLOSED);
-            if (!permits.tryAcquire()) return externalRejection(CacheAsyncRejectedException.Reason.SATURATED);
-            try {
-                task = new ExternalTask<>(mapper, true);
-                tasks.add(task);
-                externalOutstanding.incrementAndGet();
-                externalAccepted.increment();
-            } catch (RuntimeException | Error failure) {
-                permits.release();
-                return CompletableFuture.failedFuture(failure);
-            }
-        } finally { lifecycle.unlock(); }
+            task = new ExternalTask<>(mapper, true);
+            tasks.add(task);
+            externalOutstanding.incrementAndGet();
+            externalAccepted.increment();
+        } catch (RuntimeException | Error failure) {
+            permits.release();
+            decrementActive();
+            return CompletableFuture.failedFuture(failure);
+        }
         try {
             task.contextual = CacheAsyncContext.wrap(trace, task::map);
             if (closed || task.cancelRequested.get()) {
@@ -222,14 +235,16 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         return CompletableFuture.failedFuture(new CacheAsyncRejectedException(reason));
     }
 
-    /** Read-only fast-path lifecycle check; admission still checks atomically under lifecycle. */
+    /** Read-only fast-path lifecycle check; admission still checks atomically with activeTasks. */
     public boolean accepting() { return !closed; }
 
     /** Reject new operations without interrupting already admitted callbacks or storage I/O. */
     public void stopAccepting() {
         lifecycle.lock();
-        try { closed = true; }
-        finally { lifecycle.unlock(); }
+        try {
+            closed = true;
+            idle.signalAll();
+        } finally { lifecycle.unlock(); }
     }
 
     private <V> CompletableFuture<V> rejection(CacheAsyncRejectedException.Reason reason) {
@@ -237,23 +252,29 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         return CompletableFuture.failedFuture(new CacheAsyncRejectedException(reason));
     }
 
+    private void decrementActive() {
+        if (activeTasks.decrementAndGet() == 0 && (closed || idleWaiters.get() > 0)) {
+            lifecycle.lock();
+            try {
+                idle.signalAll();
+            } finally {
+                lifecycle.unlock();
+            }
+        }
+    }
+
     private void finished(CompletableFuture<?> task) {
-        lifecycle.lock();
-        try {
-            tasks.remove(task);
+        if (tasks.remove(task)) {
             permits.release();
-            idle.signalAll();
-        } finally { lifecycle.unlock(); }
+            decrementActive();
+        }
     }
 
     /** Snapshot values are diagnostic, not an admission reservation. No tenant/id labels. */
     public Snapshot snapshot() {
-        lifecycle.lock();
-        try {
-            return new Snapshot(maxConcurrent, permits.availablePermits(),
-                    maxConcurrent - dispatchSlots.availablePermits(), closed,
-                    accepted.sum(), rejected.sum(), completed.sum(), failed.sum(), cancelled.sum());
-        } finally { lifecycle.unlock(); }
+        return new Snapshot(maxConcurrent, permits.availablePermits(),
+                maxConcurrent - dispatchSlots.availablePermits(), closed,
+                accepted.sum(), rejected.sum(), completed.sum(), failed.sum(), cancelled.sum());
     }
 
     public record Snapshot(int maxConcurrent, int availablePermits, int outstandingDispatches,
@@ -263,13 +284,17 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     public boolean awaitIdle(Duration timeout) throws InterruptedException {
         long remaining = checkedTimeout(timeout).toNanos();
         lifecycle.lockInterruptibly();
+        idleWaiters.incrementAndGet();
         try {
-            while (!tasks.isEmpty()) {
+            while (activeTasks.get() > 0 || !tasks.isEmpty()) {
                 if (remaining <= 0) return false;
                 remaining = idle.awaitNanos(remaining);
             }
             return true;
-        } finally { lifecycle.unlock(); }
+        } finally {
+            idleWaiters.decrementAndGet();
+            lifecycle.unlock();
+        }
     }
 
     private static Duration checkedTimeout(Duration timeout) {
@@ -285,9 +310,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
      * No retries, rollback, or fabricated completion. May be retried after storage drains.
      */
     @Override public void close() {
-        lifecycle.lock();
-        try { closed = true; }
-        finally { lifecycle.unlock(); }
+        stopAccepting();
         if (owned != null) owned.shutdown();
         long deadline = System.nanoTime() + shutdownTimeout.toNanos();
         try {
@@ -360,8 +383,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         }
 
         void notStarted(Throwable problem) {
-            // This path is only for capture/start failure before an ExternalOperation was returned.
-            // Once a source exists, its physical signal remains authoritative.
             failure = problem;
             if (source == null) physicalDone = true;
             raw = null;
@@ -383,8 +404,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             if (!callbackDone) return;
             Throwable problem = failure != null ? failure : physicalFailure;
             if (!physicalDone) {
-                // In particular, raw deadline delivery must not wait for a longer socket/pool timeout.
-                // Publish only the failure; the registered task and its physical permit stay owned here.
                 if (problem != null && !cancelRequested.get() && published.compareAndSet(false, true)) {
                     if (admitted) externalFailed.increment();
                     super.completeExceptionally(problem);
@@ -400,7 +419,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                 CacheAsyncExecutor.this.finished(this);
             }
             physicalLifetime.complete(null);
-            // Admission/context/storage have all exited before arbitrary user callbacks can run.
             if (cancelRequested.get() || !published.compareAndSet(false, true)) {
                 publicationExited = true;
                 return;
@@ -482,7 +500,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                 finished(this);
                 releaseDispatch();
             }
-            // I/O permits are free; the tracked delivery lifetime still owns retained results.
             try { publishWorkerResult(); }
             finally {
                 executionExited = true;
@@ -516,7 +533,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                     contextual = null;
                     finished(this);
                     detached = true;
-                    // The borrowed executor stub keeps its dispatch reservation until drained.
                 }
                 boolean changed = super.cancel(false);
                 if (changed && cancellationRecorded.compareAndSet(false, true)) cancelled.increment();

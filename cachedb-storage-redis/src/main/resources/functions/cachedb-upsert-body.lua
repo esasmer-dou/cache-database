@@ -65,12 +65,14 @@ local function cachedb_upsert(keys, args)
         end
     end
     local currentVersion = tonumber(redis.call('GET', versionKey) or '0')
+    local cachedRunId
     if args[trailerIndex+17]~=nil then
         local ri=tonumber(args[trailerIndex+18] or '')
         if not generation or args[trailerIndex+17]~='cachedb:runtime:v1' or not ri
             or ri%1~=0 or ri<9 or ri>=#keys or ri==gi or ri==ai or ri==ci
             or #args~=trailerIndex+19 then return redis.error_reply('CDB_RUNTIME_INCOMPLETE') end
-        cachedb_runtime_admit(keys[ri],args[trailerIndex+19])
+        cachedRunId=cachedb_version_run_id()
+        cachedb_runtime_admit(keys[ri],args[trailerIndex+19],cachedRunId)
     end
     if expectedVersion ~= nil and expectedVersion >= 0 and currentVersion ~= expectedVersion then
         return -(currentVersion + 1)
@@ -87,11 +89,11 @@ local function cachedb_upsert(keys, args)
     local versionText
     if generation then
         versionText = cachedb_version_next(keys[gi], keys[ai], keys[ci], generation,
-            redis.call('GET', versionKey) or '0')
+            tostring(currentVersion), cachedRunId)
         redis.call('SET', versionKey, versionText)
     else
-        redis.call('INCR', versionKey)
-        versionText = redis.call('GET', versionKey)
+        local nextVer = redis.call('INCR', versionKey)
+        versionText = nextVer < 100000000000000 and tostring(nextVer) or redis.call('GET', versionKey)
     end
     local version = tonumber(versionText)
 

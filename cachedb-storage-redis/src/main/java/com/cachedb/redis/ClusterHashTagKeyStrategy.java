@@ -72,7 +72,7 @@ public final class ClusterHashTagKeyStrategy extends RedisKeyStrategy {
     }
 
     public static String scopedPrefix(String prefix, String scope) {
-        if (prefix == null || !prefix.matches("[A-Za-z0-9:_-]{1,100}"))
+        if (!isValidClusterToken(prefix))
             throw new IllegalArgumentException("Invalid cluster key prefix");
         return prefix + ":" + tag(scope);
     }
@@ -87,9 +87,27 @@ public final class ClusterHashTagKeyStrategy extends RedisKeyStrategy {
     }
 
     private static String tag(String scope) {
-        if (scope == null || !scope.matches("[A-Za-z0-9:_-]{1,100}"))
+        if (!isValidClusterToken(scope))
             throw new IllegalArgumentException("Invalid cluster atomic scope");
         return "{" + scope + "}";
+    }
+
+    private static boolean isValidClusterToken(String value) {
+        if (value == null || value.isEmpty() || value.length() > 100) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!((c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == ':'
+                    || c == '_'
+                    || c == '-')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
