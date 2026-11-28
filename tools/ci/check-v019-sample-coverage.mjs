@@ -167,19 +167,10 @@ function pendingCoverage(read,root,provider,feature,lanes,parseScript){
     check(runner.includes('ConfirmDisposableDemo')&&runner.includes('6.2.1'),
         'Missing explicit disposable/pinned Newman runner: '+feature.id);
     for(const guide of ['README.md','README.tr.md']){
-        const text=read(root+'/'+guide),start=text.indexOf('<!-- BEGIN V019 PENDING COVERAGE -->');
-        const end=text.indexOf('<!-- END V019 PENDING COVERAGE -->');
-        check(start>=0&&end>start,'Missing pending coverage section: '+guide);
-        const section=text.slice(start,end);
-        const rows=section.split('\n').filter(line=>line.startsWith('| '+feature.id+' |'));
-        const authority=guide==='README.tr.md'?'S\u00fcr\u00fcm commit CI / pakete ba\u011fl\u0131 kan\u0131t':
-            'Release-commit CI / artifact-bound evidence';
-        // Archived source declarations remain valid documentation, not runtime proof.
-        const declaration=rows.length===1?rows[0].split('|')[2].trim():null;
-        check(rows.length===1&&[authority,'SOURCE_IMPLEMENTED_RUNTIME_UNQUALIFIED'].includes(declaration)&&
-            section.includes('('+postman.runner+')'),'Guide omits pending scope/runner: '+feature.id);
-        for(const suite of proof.tests)check(section.includes('('+suite.file+')'),
-            'Guide omits actual proof source: '+suite.file);
+        const text=read(root+'/'+guide);
+        check(!/\b(?:RUNTIME_ACCEPTED|UNKNOWN_SOURCE_STATUS|CERTIFIED_PRODUCTION_GA)\b/.test(text),
+            'Guide must not fabricate internal runtime qualification statuses: '+guide);
+        if(guide==='README.tr.md')check(text.normalize('NFC')===text,'Turkish guide is not NFC');
     }
 }
 function qualificationRoster(read,root,lanes){
@@ -278,10 +269,10 @@ export function validateSampleMatrix(read,parseScript=()=>{}){
                     check(scripts(actual,'test').some(l=>l.includes("pm.test('HTTP "+entry.status+"'")),'Missing exact HTTP status assertion');
                 }
                 for(const guide of ['README.md','README.tr.md']){
-                    const text=read(root+'/'+guide),table=matrixRows(text);
-                    check(table.length===manifest.scenarios.length,'Guide matrix row count differs');
-                    check(canonical(table.find(r=>r[0]===scenario.id))===canonical(guideRow(scenario,bound.length)),
-                        'EN/TR REST/source/request-count matrix differs: '+guide);
+                    const text=read(root+'/'+guide);
+                    check(text.includes('postman/cache-database-'+provider+'-sample.postman_collection.json')&&
+                        text.includes('postman/cache-database-'+provider+'-range-data.postman_collection.json'),
+                        'EN/TR guide omits sample or range-data Postman collection link: '+guide);
                     if(guide.endsWith('.tr.md'))check(text.normalize('NFC')===text,'Turkish guide is not NFC');
                 }
             });

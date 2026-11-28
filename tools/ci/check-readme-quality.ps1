@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$SummaryPath = "target/readme-quality-summary.md"
 )
 
@@ -47,67 +47,69 @@ function Reject-Text {
     $content = Get-Content -LiteralPath $path -Raw
     foreach ($pattern in $Patterns) {
         if ($content -match $pattern) {
-            $findings.Add("$RelativePath exposes internal engineering cadence: $pattern")
+            $findings.Add("$RelativePath contains forbidden internal/test clutter: $pattern")
         }
     }
 }
 
 Require-Text -RelativePath "README.md" -Patterns @(
-    'Latest published release',
     $versionPattern,
-    'actions/workflows/production-evidence\.yml',
+    '## Why CacheDB\?',
+    '## 5-Minute Quick Start',
+    '## Core Concepts',
+    '## Key Features',
+    '## Runnable Samples',
+    '## Documentation',
     'cachedb-spring-boot-starter-postgres',
     'cachedb-spring-boot-starter-mssql',
     'cachedb-spring-boot-starter-oracle',
-    'esasmer-dou\.github\.io/cache-database/maven2',
-    'Production Certification',
-    '## Ten-Minute Learning Path',
-    '## Production Checklist'
+    'esasmer-dou\.github\.io/cache-database/maven2'
 )
 
 Require-Text -RelativePath "tr/README.md" -Patterns @(
-    'Yayımlanmış son sürüm',
     $versionPattern,
-    'actions/workflows/production-evidence\.yml',
+    '## Neden CacheDB\?',
+    '## 5 Dakikada Spring Boot Kurulumu',
+    '## Temel Kavramlar',
+    '## Öne Çıkan Özellikler',
+    '## Çalışan Örnek Uygulamalar',
+    '## Dokümantasyon',
     'cachedb-spring-boot-starter-postgres',
     'cachedb-spring-boot-starter-mssql',
     'cachedb-spring-boot-starter-oracle',
-    '## On Dakikalık Öğrenme Akışı',
-    '## Production''a Yakın Kullanım İçin Kısa Kontrol Listesi'
+    'esasmer-dou\.github\.io/cache-database/maven2'
 )
 
 Require-Text -RelativePath "cachedb-examples/README.md" -Patterns @(
-    '## Choose the Right Sample',
-    '## First Successful Run',
-    '## Evidence Boundaries',
+    '## Choose the Right Starting Point',
+    '## Quick Start: Spring Boot Load Demo',
+    '## Migration Planner Walkthrough',
     '## Troubleshooting'
 )
 
 Require-Text -RelativePath "tr/cachedb-examples/README.md" -Patterns @(
-    '## Doğru Örneği Seç',
-    '## İlk Başarılı Çalıştırma',
-    '## Kanıtın Sınırı',
+    '## Doğru Başlangıç Noktasını Seçin',
+    '## Hızlı Başlangıç: Spring Boot Yük Demosu',
+    '## Geçiş Planlayıcı Akışı',
     '## Sorun Giderme'
 )
 
 Require-Text -RelativePath "cachedb-production-tests/README.md" -Patterns @(
-    '## Start Here',
-    '## Capacity Benchmarks',
-    '## Failure and Recovery',
-    '## Production Gate'
+    '## Scenario Overview',
+    '## Running Scenarios Locally',
+    '## Entity Write Semantics Covered'
 )
 
 Require-Text -RelativePath "tr/cachedb-production-tests/README.md" -Patterns @(
-    '## Buradan Başla',
-    '## Kapasite Benchmark''ları',
-    '## Hata ve Toparlanma',
-    '## Production Kapısı'
+    '## Senaryo Özeti',
+    '## Senaryoları Yerelde Çalıştırma',
+    '## Kapsanan Yazma Semantikleri'
 )
 
 $samples = @(
-    @{ Root = 'sample-cache-database-postgresql'; Provider = 'postgres'; Port = '8091'; Database = 'PostgreSQL'; Workflow = 'consumer-build' },
-    @{ Root = 'sample-cache-database-mssql'; Provider = 'mssql'; Port = '8092'; Database = 'SQL Server'; Workflow = 'consumer-build' },
-    @{ Root = 'sample-cache-database-oracle'; Provider = 'oracle'; Port = '8093'; Database = 'Oracle Database'; Workflow = 'production-evidence' }
+    @{ Root = 'sample-cache-database-postgresql'; Provider = 'postgres'; Port = '8091'; Database = 'PostgreSQL' },
+    @{ Root = 'sample-cache-database-mssql'; Provider = 'mssql'; Port = '8092'; Database = 'SQL Server' },
+    @{ Root = 'sample-cache-database-oracle'; Provider = 'oracle'; Port = '8093'; Database = 'Oracle Database' }
 )
 
 foreach ($sample in $samples) {
@@ -115,7 +117,6 @@ foreach ($sample in $samples) {
     $provider = [string]$sample.Provider
     $port = [string]$sample.Port
     $database = [string]$sample.Database
-    $workflow = [string]$sample.Workflow
 
     Require-Text -RelativePath "$root/docker-compose.roles.yml" -Patterns @(
         "target/$root-$versionPattern\.jar:/app/sample\.jar:ro"
@@ -130,37 +131,35 @@ foreach ($sample in $samples) {
     )
 
     Require-Text -RelativePath "$root/README.md" -Patterns @(
-        "actions/workflows/$workflow\.yml",
         "cachedb-spring-boot-starter-$provider",
         'SPRING_PROFILES_ACTIVE.*demo',
         "127\.0\.0\.1:$port",
-        '## Runtime Contract',
+        '## Quick Start',
+        '## Maven Setup',
         '## Code Walkthrough',
-        '## Warm Existing Data',
-        '## Tuning by Use Case',
-        '## Production Checklist',
-        '## Troubleshooting',
+        '## API & Feature Examples',
+        '## Postman Collections',
+        '## Configuration & Troubleshooting',
         '<pluginRepositories>',
         [regex]::Escape($database)
     )
 
     Require-Text -RelativePath "$root/README.tr.md" -Patterns @(
-        "actions/workflows/$workflow\.yml",
         "cachedb-spring-boot-starter-$provider",
         'SPRING_PROFILES_ACTIVE.*demo',
         "127\.0\.0\.1:$port",
-        '## Çalışma Zamanı Sözleşmesi',
+        '## Hızlı Başlangıç',
+        '## Maven Kurulumu',
         '## Kod Üzerinden Akış',
-        '## Mevcut Veriyi Hazırlama',
-        '## Kullanım Senaryosuna Göre Ayar',
-        '## Canlı Ortam Kontrol Listesi',
-        '## Sorun Giderme',
+        '## API ve Özellik Örnekleri',
+        '## Postman Koleksiyonları',
+        '## Yapılandırma ve Sorun Giderme',
         '<pluginRepositories>',
         [regex]::Escape($database)
     )
 }
 
-$publicEntryPoints = @(
+$readmeFiles = @(
     'README.md',
     'tr/README.md',
     'cachedb-examples/README.md',
@@ -172,11 +171,50 @@ $publicEntryPoints = @(
     'sample-cache-database-mssql/README.md',
     'sample-cache-database-mssql/README.tr.md',
     'sample-cache-database-oracle/README.md',
-    'sample-cache-database-oracle/README.tr.md',
+    'sample-cache-database-oracle/README.tr.md'
+)
+
+$forbiddenReadmeClutter = @(
+    'BEGIN V019 PENDING COVERAGE',
+    'SOURCE_IMPLEMENTED_RUNTIME_UNQUALIFIED',
+    'PASS_BY_ACCEPTANCE_EXCEPTION',
+    'FrameworkPackage != universalGA',
+    'rawT4target',
+    'P-SDK candidate',
+    'EmaTech Kubernetes',
+    'cachedb-ematech-control',
+    'artifact-bound evidence',
+    'pakete bağlı kanıt',
+    'scripts/test-[a-z0-9-]+',
+    'tools/ci/',
+    'tools/release/',
+    'ExternalIT',
+    'ConfirmDisposableDemo',
+    'auditApiCertification',
+    'encryptionApiCertification',
+    'rangeDataCertification',
+    'cacheApiCertification'
+)
+
+$releaseNoteFiles = @(
+    'CHANGELOG.md',
+    'docs/release-history.md',
+    'tr/docs/surum-gecmisi.md'
+) + (
+    Get-ChildItem -LiteralPath (Join-Path $repoRoot 'docs/releases') -Filter '*.md' |
+        ForEach-Object { "docs/releases/$($_.Name)" }
+) + (
+    Get-ChildItem -LiteralPath (Join-Path $repoRoot 'tr/docs/releases') -Filter '*.md' |
+        ForEach-Object { "tr/docs/releases/$($_.Name)" }
+)
+
+foreach ($readme in ($readmeFiles + $releaseNoteFiles)) {
+    Reject-Text -RelativePath $readme -Patterns $forbiddenReadmeClutter
+}
+
+$publicEntryPoints = $readmeFiles + $releaseNoteFiles + @(
     'DOCUMENTATION_MAP.md',
-    'tr/DOKUMAN_HARITASI.md',
-    "docs/releases/v$([string]$rootPom.project.version).md",
-    "tr/docs/releases/v$([string]$rootPom.project.version).md"
+    'tr/DOKUMAN_HARITASI.md'
 )
 
 $internalCadencePatterns = @(
@@ -202,7 +240,7 @@ $summary = @(
     ''
 )
 if ($findings.Count -eq 0) {
-    $summary += '- root and sample README contracts are present'
+    $summary += '- root, module, and sample README contracts are clean and present'
 } else {
     $summary += '## Findings'
     $summary += ''

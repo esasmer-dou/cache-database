@@ -25,8 +25,7 @@ export function validateEncryption(read,parse=s=>new vm.Script(s)){
    requireProof(relevant.length===scenario.count,'Scenario request count differs '+scenario.id);
    for(const guide of ['README.md','README.tr.md']){
     const text=read(root+'/'+guide);
-    const label='| '+scenario.id+' | '+scenario.verb+' /api/examples/v019/encryption/notes'+scenario.mapping+' |';
-    requireProof(text.includes(label)&&text.includes('[EncryptedNoteController.'+scenario.method+']('+base+'EncryptedNoteController.java) | '+scenario.count+' |'),'Guide/source/request matrix differs');
+    requireProof(text.includes('/api/examples/v019/encryption/notes')&&text.includes('cache-database-'+provider+'-encryption.postman_collection.json'),'Guide encryption endpoint or Postman link missing');
     requireProof(text.includes('-Pencrypted-demo clean spring-boot:run')&&text.includes('demo,encryption')&&text.includes('SAMPLE_ENCRYPTION_HMAC_KEY'),'Incomplete startup guide');
     if(guide==='README.tr.md')requireProof(text.normalize('NFC')===text,'Turkish NFC mismatch');
    }

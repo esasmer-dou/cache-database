@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($provider in @('postgresql','mssql','oracle')) {
     $sample = Join-Path $root "sample-cache-database-$provider"
@@ -18,7 +18,7 @@ foreach ($provider in @('postgresql','mssql','oracle')) {
     }
     foreach ($name in @('README.md','README.tr.md')) {
         $text = Get-Content (Join-Path $sample $name) -Raw
-        foreach ($needle in @('SupplierOffer.java','ControlsController.java','OfferWarmHandler.java','peerBaseUrl','v018.postman_collection.json')) {
+        foreach ($needle in @('/api/examples/v018/offers','X-CacheDB-Causal','v018.postman_collection.json')) {
             if (!$text.Contains($needle)) { throw "Incomplete $provider/${name}: $needle" }
         }
         if ($text -match 'After 0\.18\.0 is published|0\.15\.1 processor|0\.15\.1 BOM|Çalışan 0\.14') {

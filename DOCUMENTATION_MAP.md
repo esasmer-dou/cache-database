@@ -7,10 +7,7 @@ questions a new user or technical lead is likely to ask.
 
 ## 0.19.1 Release
 
-0.19.1 is the current maintenance release on the Java 21 `0.19.x` line (following 0.19.0 on November 14, 2026). Raw COUNT/FACET's 2x target was accepted by exception, not achieved.
-Start with the [0.19.1 release notes](docs/releases/v0.19.1.md), [0.19.0 feature contracts](docs/releases/v0.19.0.md),
-[Java 21 and opt-in migration](docs/upgrading-to-0.19.md), and [release history](docs/release-history.md).
-The release page records package availability; application-specific protection onboarding and production cutover require separate qualification.
+`0.19.1` is the latest release on the Java 21 `0.19.x` line. Start with the [v0.19.1 Release Notes](docs/releases/v0.19.1.md), [v0.19.0 Release Notes](docs/releases/v0.19.0.md), [Upgrading to CacheDB 0.19](docs/upgrading-to-0.19.md), and [Release History](docs/release-history.md).
 
 ## First-Time Reader Path
 

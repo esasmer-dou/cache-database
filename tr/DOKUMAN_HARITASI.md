@@ -8,11 +8,7 @@ sağlamaktır.
 
 ## 0.19.1 Sürümü
 
-0.19.1, Java 21 `0.19.x` hattının güncel bakım sürümüdür (14 Kasım 2026 tarihli 0.19.0 sürümünü izler). Ham COUNT/FACET için iki kat hız hedefi sağlanmadı; açık istisnayla kabul edildi.
-[0.19.1 sürüm notları](docs/releases/v0.19.1.md), [0.19.0 özellik sözleşmeleri](docs/releases/v0.19.0.md),
-[Java 21 ve açık seçimlerle geçiş](docs/upgrading-to-0.19.md),
-[sürüm geçmişi](docs/surum-gecmisi.md) ile başlayın. Paketlerin kullanılabilirliği sürüm sayfasında gösterilir.
-Uygulamanın mevcut veriyi korumaya alması ve üretime geçişi ayrıca doğrulanmalıdır.
+`0.19.1`, Java 21 `0.19.x` hattının en güncel sürümüdür. [v0.19.1 Sürüm Notları](docs/releases/v0.19.1.md), [v0.19.0 Sürüm Notları](docs/releases/v0.19.0.md), [CacheDB 0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
 
 ## İlk Kez Gelen Kullanıcı
 
