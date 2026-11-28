@@ -1,223 +1,55 @@
 # CacheDB
 
-> **Current framework release: 0.19.1 (Java 21 `0.19.x` line).** [0.19.1 release notes](docs/releases/v0.19.1.md), [0.19.0 feature notes](docs/releases/v0.19.0.md),
-> [upgrade guide](docs/upgrading-to-0.19.md), and [changelog](CHANGELOG.md). Matching artifacts and SHA-256
-> checksums are published on the [release page](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.1)
-> and public Maven repository; package availability is separate from application-specific cutover or Data Guard GA qualification.
-
-> [Releases and downloads](https://github.com/esasmer-dou/cache-database/releases) | [public Maven repository](https://esasmer-dou.github.io/cache-database/maven2). Maven downloads do not require a GitHub token or a framework source build.
+**Compile-time generated, Redis-first active-data persistence and read models for Java 21 & Spring Boot — backed by PostgreSQL, SQL Server, or Oracle Database.**
 
 English | [Türkçe](tr/README.md)
 
-**Java 17 LTS maintenance line (0.18.1):** [Near cache, facets and composite indexes](docs/near-cache-facets-indexes.md)
-covers bulk L1 reads, soft-TTL refresh, minimum-version entity reads, tenant-scoped
-atomic batches and projections, grouped aggregates, and explicit JDBC compaction.
-[v0.18.1 release notes](docs/releases/v0.18.1.md).
+[![Latest Release](https://img.shields.io/github/v/release/esasmer-dou/cache-database?display_name=tag&sort=semver)](https://github.com/esasmer-dou/cache-database/releases/latest)
+[![CI](https://github.com/esasmer-dou/cache-database/actions/workflows/ci-unit-and-contracts.yml/badge.svg?branch=main)](https://github.com/esasmer-dou/cache-database/actions/workflows/ci-unit-and-contracts.yml)
+[![Java 21+](https://img.shields.io/badge/Java-21%2B-ed8b00.svg)](https://openjdk.org/projects/jdk/21/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0b7285.svg)](LICENSE)
 
-[![Latest release](https://img.shields.io/github/v/release/esasmer-dou/cache-database?display_name=tag&sort=semver)](https://github.com/esasmer-dou/cache-database/releases/latest)
-[![Production evidence](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml/badge.svg?branch=main)](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml)
-[![Release checks](https://github.com/esasmer-dou/cache-database/actions/workflows/production-ga-release-readiness.yml/badge.svg)](https://github.com/esasmer-dou/cache-database/actions/workflows/production-ga-release-readiness.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-0b7285.svg)](LICENSE)
+[Why CacheDB](#why-cachedb) · [5-Minute Quick Start](#5-minute-quick-start) · [Core Concepts](#core-concepts) · [Key Features](#key-features) · [Runnable Samples](#runnable-samples) · [Documentation](#documentation)
 
-[Why CacheDB](#product-positioning-what-cachedb-is-and-is-not) |
-[Quick start](#install-in-5-minutes-spring-boot) |
-[Relations](#relation-model) |
-[Projections](#when-projection-is-required) |
-[Declarative refresh](docs/snapshot-projections.md) |
-[Typed snapshots and runtime roles](docs/typed-snapshots-runtime-testing.md) |
-[Production](#production-checklist) |
-[Documentation](#documentation-map)
+---
 
-CacheDB is a Redis-first Java data-layer framework that keeps the selected SQL
-database as the durable source of truth. PostgreSQL, SQL Server, and Oracle
-Database are explicit, first-class providers with separate starters and
-provider-specific evidence lanes. CacheDB is built for teams that want ORM-like developer ergonomics
-without hiding operational read, write, warm, or archive behavior behind
-runtime magic.
+## Why CacheDB?
 
-The core design rule is simple:
+Most high-throughput backends eventually outgrow putting ad-hoc `@Cacheable` annotations or handwritten Redis hashes in front of a relational database. Unbounded caches drift from SQL, blow up memory, or collapse under relation N+1 storms.
 
-- do not move the whole database into Redis
-- explicitly define what is hot
-- keep the selected SQL provider responsible for durable history
-- use projections/read models for relation-heavy and globally sorted screens
-- generate metadata at compile time instead of discovering it with runtime
-  reflection
+**CacheDB** gives you **ORM-like developer ergonomics with explicit, compile-time verified boundaries**:
 
-All three providers cover the same CacheDB application model: generated
-repositories, bounded active routes, projections, warm/backfill, write-behind,
-outbox integration, and explicit source routes. Database-specific connection,
-locking, timeout, indexing, and HA behavior must still be proven in the
-application's own staging topology.
+- **Redis serves hot operational reads** — sub-millisecond point lookups, compact projections, ranked timelines, and composite keyset cursors.
+- **SQL remains your durable source of truth** — asynchronous, version-fenced write-behind persists mutations to **PostgreSQL**, **SQL Server**, or **Oracle Database**, while cold/archive queries use explicit SQL routes.
+- **Zero runtime reflection** — a Java annotation processor (`cachedb-processor`) validates entities, queries, projections, and limits at compile time and generates type-safe repositories and Jackson-free codecs.
+- **Predictable memory & latency** — hot-window policies, relation limits, payload budgets, and tenant quotas keep Redis bounded by design.
 
-| Release information | Value |
-| --- | --- |
-| Latest published release | [GitHub release](https://github.com/esasmer-dou/cache-database/releases/latest) |
-| Release documentation | `0.19.1`; actual availability and checksums are authoritative on the release page |
-| Minimum Java and library bytecode for 0.19.x (`0.19.1`) | Java 21+ (LTS) |
-| Runnable samples | Java 21 |
-| Local provider test topology | Redis 8, PostgreSQL 16, SQL Server 2022, Oracle Database Free 23 |
-| Application API | Compile-time generated `@CacheRepository` interfaces |
+```mermaid
+flowchart LR
+    App["Spring Boot / Java 21 Service"] --> Repo["@CacheRepository (Compile-Time Generated)"]
+    Repo -->|Hot Reads & Projections| Redis["Redis 8 / Cluster + Optional L1"]
+    Repo -->|Accepted Writes| Stream["Version-Fenced Write-Behind"]
+    Stream -->|Batched Durable Flush| SQL[("PostgreSQL / SQL Server / Oracle")]
+    Repo -->|Explicit @SourceRoute| SQL
+```
 
-## 0.19.0 Release And Upgrade Boundary
+> **When to use CacheDB:** High-throughput operational APIs, storefronts, order/customer timelines, stock & catalog read models, and multi-tenant SaaS workloads where hot active data lives in Redis and full durable history lives in SQL.
+>
+> **When not to use CacheDB:** CacheDB is **not** a transparent read-through cache for arbitrary dynamic SQL joins. A Redis miss does not silently scan your SQL database — cold history is queried explicitly through `@SourceRoute`.
 
-0.19.0 covers Java 21/virtual-thread readiness, opt-in point-read coalescing, server-assisted L1,
-async/optional Reactor APIs, tenant aggregates/facets, observations, reproducible performance gates,
-composite range/seek indexes, compile-time Spring Data, encryption/retention/entity-scoped purge,
-and Spring Cache. See the [eleven feature areas and limitations](docs/releases/v0.19.0.md).
+---
 
-Acceptance is determined by CI for the exact release commit and evidence bound to its source,
-SDK and sample artifacts, not by this overview or historical candidate totals.
-`FrameworkPackage != universalGA`: real-application routes, protection onboarding, HA and
-restore require separate qualification. Raw COUNT/FACET T4 is `PASS_BY_ACCEPTANCE_EXCEPTION`;
-the numeric 2x `rawT4target` was not achieved. Historical failures remain unchanged;
-other performance and regression gates still apply.
+## 5-Minute Quick Start
 
-Java 17 applications stay on 0.18.x. Align and regenerate bindings only with matching approved artifacts.
-Do not enable protection over legacy data before verified onboarding, suppress invalidation publication
-in a mixed fleet, infer query causality from context propagation, or treat a 2x benchmark target as a result.
-The [upgrade guide](docs/upgrading-to-0.19.md) explains opt-ins, capacity failures and rollback boundaries.
+CacheDB **0.19.1** requires **Java 21+** (applications still on Java 17 can use the `0.18.1` maintenance line). Packages are served directly from the public Maven repository — **no GitHub token, `settings.xml`, or local framework build is needed.**
 
-## Historical Release 0.18.1 (Java 17 Maintenance Line)
+### 1. Add Maven Coordinates (`pom.xml`)
 
-`0.18.1` remains the latest Java 17-compatible release line and hardens the bulk L1,
-soft-TTL, causal-read and composite-index contracts introduced in 0.18.0. It adds
-composite schema guards, per-slot causal reads, explicit executor context capture,
-runtime-owned refresh pools and JDBC regrouping diagnostics. Existing facets, tenant
-operations, numeric deltas, watchers, schema upcasting and optional compression remain
-available. These are not transparent SQL caching, distributed XA, durable CDC or
-automatic cross-version application compatibility. Existing SQL capacity and
-durable-delete fences remain in force. See the [v0.18.1 release notes](docs/releases/v0.18.1.md)
-and [bounded runtime operations](docs/bounded-runtime-operations.md) for historical
-0.18.1 contracts.
-
-Applications remaining on Java 17 must keep their BOM, annotation processor and provider
-starter aligned on `0.18.1` (while Java 21+ upgrades align all modules on `0.19.1`),
-provision the [durable version metadata](docs/durable-write-fences.md) and drain old
-workers before upgrading. A framework package does not certify an application's
-production routes, Oracle Data Guard or SQL Server Always On topology.
-
-The strict 50 ms test target covers the Jackson-free generated-codec/snapshot
-scenarios, including first use. Legacy mapper compatibility remains tested;
-caller mapper construction and complete JUnit method times are reported separately.
-This is not an environment-independent production latency guarantee.
-
-## Current Quick-Start Coordinates
-
-The quick start below targets 0.19.1. Check the [release page](https://github.com/esasmer-dou/cache-database/releases)
-for actual matching packages and checksums before adoption. Source versions do not establish publication
-or authorize a mixed-version rollout. The preceding 0.18.1 guidance remains historical.
-
-## Product Positioning: What CacheDB Is And Is Not
-
-CacheDB is not a transparent read-through cache that sits between the
-application and SQL. A Redis miss does not mean CacheDB will automatically scan
-the database, fill Redis, and return the result for every query shape.
-
-CacheDB is also not a drop-in Hibernate/JPA replacement for arbitrary dynamic
-queries. It is a Redis-first active-data persistence and read-model layer for
-bounded operational routes.
-
-| Statement | Runtime meaning |
-| --- | --- |
-| Redis is the online read path | Entity and projection repositories read the active Redis data set. They do not automatically scan SQL on every miss. |
-| SQL is the durable source of truth | PostgreSQL, SQL Server, or Oracle Database keeps durable history through write-behind. Archive, export, audit, and full-history reads should use explicit SQL routes. |
-| Hot policy is a contract | If a row is outside the active policy, an entity or projection read may return empty. That is expected behavior, not data loss. |
-| Projection is part of the model | Relation-heavy lists, dashboards, timelines, top-N, and globally sorted screens should use compact read models. |
-| Cold paths must be explicit | Use a bounded SQL endpoint, registered page loader, warm/backfill job, or migration route for data outside the active set. |
-
-| Classification | Use CacheDB this way |
-| --- | --- |
-| BEST | Active-set ORM/read-model layer for high-throughput operational reads and controlled write-behind durability. |
-| ACCEPTABLE | Redis-first persistence with explicit SQL cold paths and route-level guardrails. |
-| ANTI-PATTERN | Put Redis in front of the database and expect every broad ORM query to miss Redis, scan SQL, refill Redis, and stay memory-safe. |
-
-The design burden is intentional: before a route goes live, decide what belongs
-in Redis, what stays only in SQL, which projection serves the screen, and what
-happens when the requested data is outside the active set.
-
-## What It Solves
-
-| Problem | CacheDB approach |
-| --- | --- |
-| Low-latency reads for hot entities | Redis-first entity repositories |
-| Durable writes | SQL write-behind flush |
-| Growing relation fan-out | Relation limits, projections, and summary-first reads |
-| Global top-N dashboards | Ranked projections and route contracts |
-| Migration from existing SQL database/ORM systems | Migration Planner, warm-up, dry-run, side-by-side comparison |
-| Redis memory growth | Hot policies, tenant quotas, payload budgets, admission telemetry |
-| Multi-pod Kubernetes operation | Pod-unique consumers, Redis leader leases, coordination evidence |
-
-## Documentation Map
-
-| Question | Read |
-| --- | --- |
-| "Where is the full documentation map?" | [Documentation Map](DOCUMENTATION_MAP.md) |
-| "Is CacheDB the right fit?" | [ORM Alternative Guide](docs/orm-alternative.md) |
-| "How do I start from zero?" | [Getting Started](docs/getting-started.md) |
-| "How do I declare and operate repositories safely?" | [Declarative Repositories](docs/declarative-repositories.md) |
-| "What changes in 0.19.0?" | [v0.19.0 release notes](docs/releases/v0.19.0.md) |
-| "How do I upgrade and review opt-ins?" | [0.19.0 upgrade guide](docs/upgrading-to-0.19.md) |
-| "Where is a runnable REST API sample?" | [PostgreSQL](sample-cache-database-postgresql/README.md), [SQL Server](sample-cache-database-mssql/README.md), or [Oracle](sample-cache-database-oracle/README.md) |
-| "Which Spring Boot dependency do I need?" | [Spring Boot Starter](docs/spring-boot-starter.md) |
-| "What is the Oracle provider contract?" | [Oracle Provider](docs/oracle-provider.md) |
-| "How do multiple pods refresh and clean a hot set periodically?" | [Scheduled Warm and Hot-Set Reconciliation](docs/scheduled-warm.md) |
-| "How do I serve explicit precomputed COUNT/FACET dashboards?" | [COUNT/FACET Read Models](docs/count-facet-read-model.md) |
-| "What are entity, relation, projection, and route contract?" | [Concepts and Assumptions](docs/concepts-and-assumptions.md) |
-| "How do I model real production cases?" | [Use Case Examples](docs/use-case-examples.md) |
-| "How should I tune Redis memory and performance?" | [Production Tuning Guide](docs/production-tuning-guide.md) |
-| "Where are all properties and defaults?" | [Tuning Parameters](docs/tuning-parameters.md) |
-| "How do I migrate an existing SQL database system?" | [Migration Planner](docs/migration-planner.md) |
-| "How are wide entities and database column limits checked?" | [Database-Aware Column Limits](docs/schema-column-limits.md) |
-| "What must be proven before production?" | [Production Recipes](docs/production-recipes.md) |
-| "How does my application prove cutover readiness?" | [Production Certification](docs/production-certification.md) |
-| "Which checks define a production release?" | [Production Readiness Contract](PRODUCTION_GA_CRITERIA.md) |
-| "How do I decide whether a GA release can ship?" | [Production GA Release Runbook](docs/production-ga-release-runbook.md) |
-
-## Choose Your Starting Path
-
-| Situation | Recommended path | Why |
-| --- | --- | --- |
-| I want to run a complete sample first | [PostgreSQL](sample-cache-database-postgresql/README.md), [SQL Server](sample-cache-database-mssql/README.md), or [Oracle](sample-cache-database-oracle/README.md) | REST API, Docker Compose, schema, seed data, Postman collection |
-| New Spring Boot service | Select the PostgreSQL, MSSQL, or Oracle provider starter | Explicit provider selection and Spring `DataSource` integration |
-| Existing Spring Boot app with JPA | Starter plus existing `DataSource` | JPA usually already creates the `DataSource`; do not duplicate JDBC setup |
-| Plain Java service | `cachedb-starter` | You own bootstrap, shutdown, and connection lifecycle |
-| Existing SQL database + ORM system | Migration Planner | Discover schema, warm Redis, compare the source database vs CacheDB, generate a cutover report |
-| Relation-heavy list screen | Projection/read model | Avoid loading the full object graph on first paint |
-| Internal worker, replay, repair, or batch job | Direct repository | Lower abstraction and more predictable operational behavior |
-
-BEST: choose one hot route, define the Redis hot-set decision, warm it in
-staging, compare it against the source database, and cut over only when parity
-and latency are proven.
-
-ANTI-PATTERN: mark every table as an entity and expect Redis to automatically
-make every dynamic query fast.
-
-## Ten-Minute Learning Path
-
-1. Run the [PostgreSQL](sample-cache-database-postgresql/README.md),
-   [SQL Server](sample-cache-database-mssql/README.md), or
-   [Oracle](sample-cache-database-oracle/README.md) sample with its `demo` profile.
-2. Seed durable rows and wait for the distributed seed job to complete.
-3. Call an archive endpoint to prove the SQL source route.
-4. Run a projection-only warm job and wait for route coverage.
-5. Call the matching Redis active route and compare membership and ordering.
-6. Inspect `/api/tuning`, readiness, and the admin UI before changing any
-   limits.
-
-That sequence teaches the product contract more accurately than beginning with
-unbounded CRUD methods.
-
-## Install In 5 Minutes: Spring Boot
-
-Keep the BOM, processor and provider starter aligned. The example below targets `0.19.1`;
-verify actual package availability and checksums on the release page before using the
-anonymous CacheDB Maven repository or a release bundle.
+Import `cachedb-bom`, select your SQL provider starter, and register `cachedb-processor`:
 
 ```xml
 <properties>
     <cachedb.version>0.19.1</cachedb.version>
-    <jedis.version>5.2.0</jedis.version>
 </properties>
 
 <dependencyManagement>
@@ -233,6 +65,7 @@ anonymous CacheDB Maven repository or a release bundle.
 </dependencyManagement>
 
 <dependencies>
+    <!-- Choose ONE SQL provider starter: postgres, mssql, or oracle -->
     <dependency>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cachedb-spring-boot-starter-postgres</artifactId>
@@ -241,11 +74,14 @@ anonymous CacheDB Maven repository or a release bundle.
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cachedb-annotations</artifactId>
     </dependency>
-    <!-- Optional: operations UI and migration planner -->
+
+    <!-- Optional: Operations Dashboard & Migration Planner UI -->
     <dependency>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cachedb-spring-boot-starter-admin</artifactId>
     </dependency>
+
+    <!-- Add spring-boot-starter-jdbc if your app does not already define a DataSource -->
     <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-jdbc</artifactId>
@@ -273,67 +109,22 @@ anonymous CacheDB Maven repository or a release bundle.
         </plugin>
     </plugins>
 </build>
-```
 
-Add the public repository to the consumer POM when it is not inherited from a
-company parent. It does not require a GitHub account, token, or `settings.xml`:
-
-```xml
 <repositories>
     <repository>
         <id>cachedb-public</id>
         <url>https://esasmer-dou.github.io/cache-database/maven2</url>
     </repository>
 </repositories>
-
-<pluginRepositories>
-    <pluginRepository>
-        <id>cachedb-public</id>
-        <url>https://esasmer-dou.github.io/cache-database/maven2</url>
-        <releases>
-            <enabled>true</enabled>
-        </releases>
-        <snapshots>
-            <enabled>false</enabled>
-        </snapshots>
-    </pluginRepository>
-</pluginRepositories>
 ```
 
-`repositories` resolves CacheDB dependencies and `pluginRepositories` resolves
-`cachedb-maven-plugin`. GitHub Packages may still be used as an authenticated
-mirror, but it is not required for normal public consumption. A consumer build
-does not need the CacheDB source checkout.
+| SQL Database | Starter Artifact | JDBC Driver |
+| :--- | :--- | :--- |
+| **PostgreSQL** | `cachedb-spring-boot-starter-postgres` | `org.postgresql:postgresql` |
+| **SQL Server** | `cachedb-spring-boot-starter-mssql` | `com.microsoft.sqlserver:mssql-jdbc` |
+| **Oracle Database** | `cachedb-spring-boot-starter-oracle` | `com.oracle.database.jdbc:ojdbc17` (transitive) |
 
-JDBC rule:
-
-| SQL provider | Provider starter | JDBC driver | Runnable sample |
-| --- | --- | --- | --- |
-| PostgreSQL | `cachedb-spring-boot-starter-postgres` | `org.postgresql:postgresql` | [PostgreSQL sample](sample-cache-database-postgresql/README.md) |
-| SQL Server | `cachedb-spring-boot-starter-mssql` | `com.microsoft.sqlserver:mssql-jdbc` | [SQL Server sample](sample-cache-database-mssql/README.md) |
-| Oracle Database | `cachedb-spring-boot-starter-oracle` | transitive `com.oracle.database.jdbc:ojdbc17` | [Oracle sample](sample-cache-database-oracle/README.md) |
-
-- Add `spring-boot-starter-jdbc` if your application does not already create a
-  Spring `DataSource`.
-- If your app already uses `spring-boot-starter-data-jpa` or another starter
-  that creates a `DataSource`, do not add JDBC again only for CacheDB.
-- CacheDB needs a working Spring `DataSource` bean.
-- `cachedb-annotations` and the `cachedb-processor` annotation processor are
-  still required.
-- Choose exactly one provider starter. Use
-  `cachedb-spring-boot-starter-postgres` for PostgreSQL or
-  `cachedb-spring-boot-starter-mssql` for SQL Server, or
-  `cachedb-spring-boot-starter-oracle` for Oracle Database.
-- With one provider on the classpath, `cachedb.sql.provider=AUTO` selects it.
-  Multiple providers fail startup instead of being resolved silently.
-- Add `cachedb-spring-boot-starter-admin` only when the operations console is
-  required. It is not part of the core runtime starter.
-- See [Declarative Repositories](docs/declarative-repositories.md) for the
-  preferred application API and [Database Provider SPI](docs/database-provider-spi.md)
-  for provider-specific tuning. Oracle users should also read the
-  [Oracle Provider](docs/oracle-provider.md) contract.
-
-Minimal `application.yml`:
+### 2. Configure `application.yml`
 
 ```yaml
 spring:
@@ -358,24 +149,11 @@ cachedb:
           mode: STATE_WINDOW
           state-column: status
           state-values: [ACTIVE]
-  admin:
-    http-enabled: true
 ```
 
-Admin UI:
+### 3. Define an Entity
 
-- dashboard: `/cachedb-admin`
-- migration planner: `/cachedb-admin/migration-planner`
-- health API: `/cachedb-admin/api/health`
-
-Production rule: do not expose `/cachedb-admin/**` directly to the public
-internet. Put it behind a gateway or reverse proxy, and use gateway auth or
-CacheDB token auth.
-
-## First Entity
-
-CacheDB entities use explicit field metadata. The important rule for new users:
-persisted fields must not be `private` or `final`.
+Persisted fields use explicit annotations and non-`private`, non-`final` visibility so generated codecs read and write them without reflection:
 
 ```java
 @CacheEntity(table = "customers", redisNamespace = "customers")
@@ -392,268 +170,119 @@ public class CustomerEntity {
     @CacheColumn("status")
     public String status;
 
-    public CustomerEntity() {
-    }
+    public CustomerEntity() {}
 }
 ```
 
-After compilation, the annotation processor generates binding classes. CacheDB
-does not rely on runtime reflection to discover persisted fields.
+### 4. Declare a Repository & Use It
 
-## First Read And Write
-
-Declare the repository contract. The processor validates route fields,
-parameters, limits, and return types, then generates the Spring bean and
-reflection-free implementation:
+`cachedb-processor` validates route fields, predicates, and limits at compile time and generates the Spring bean automatically:
 
 ```java
 @CacheRepository(entity = CustomerEntity.class)
 public interface CustomerRepository extends CacheDbRepository<CustomerEntity, Long> {
+
     @CacheLookup(idParameter = "customerId")
     HotLookup<CustomerEntity> detail(Long customerId);
-}
-```
 
-Inject the generated repository into the application service:
-
-```java
-CustomerEntity customer = new CustomerEntity();
-customer.customerId = 42L;
-customer.taxNumber = "1234567890";
-customer.customerType = "RETAIL";
-customer.status = "ACTIVE";
-
-WriteReceipt<CustomerEntity, Long> receipt = customers.save(customer);
-
-CustomerEntity loaded = customers.detail(42L).orElseThrow(status ->
-        new IllegalStateException("Customer is not available in Redis: " + status)
-);
-```
-
-Behavior:
-
-- `save` writes the entity to Redis when its policy admits it.
-- Durable persistence is sent to the selected SQL write-behind path.
-- For a 0.18.1 upgrade, provision the separate [durable version table](docs/durable-write-fences.md) before starting upgraded workers; business tables are unchanged.
-- `detail` is Redis-only; `NOT_CACHED` does not mean the SQL row is absent.
-- If the entity does not satisfy the hot policy, it may be rejected or evicted
-  from Redis.
-- Archive or out-of-window reads must use an explicit bounded `@SourceRoute`.
-- Routes that require preloaded Redis coverage should declare a `@WarmRoute`
-  and use `HotWindow.completeItems()` at application endpoints after cutover.
-
-`GeneratedCacheModule` remains supported for compatibility and low-level jobs.
-New service code should normally use generated repositories. Continue with
-[Declarative Repositories](docs/declarative-repositories.md).
-
-## Relation Model
-
-CacheDB relations are not Hibernate-style transparent lazy loading. Relations
-are loaded only when requested explicitly.
-
-Think about relation in three separate layers:
-
-| Layer | What it does | Required for CacheDB preload? |
-| --- | --- | --- |
-| Source database primary/foreign key | Protects durable data integrity and prevents orphan rows | Recommended, but not enough by itself |
-| `@CacheRelation` metadata | Tells CacheDB that a parent field represents a relation and which target field joins it | Yes |
-| Generated/custom loader + `@CacheLookup` | Executes the bounded batch load when the caller asks for the relation | Yes |
-
-So the rule is precise:
-
-- A database foreign key does not automatically create a CacheDB relation.
-- `@CacheRelation` does not create a database constraint.
-- `kind = ONE_TO_MANY` is relation-shape metadata, not a DDL declaration.
-- `mappedBy` points to the target entity field that carries the parent id.
-- A typed target plus bounded ordering lets the processor generate the standard
-  partitioned loader. Use `@CacheEntity.relationLoader` only for custom loading.
-- The repository contract must request the relation through a bounded
-  `@CacheLookup`.
-
-```java
-@CacheEntity(table = "customers", redisNamespace = "customers")
-public class CustomerEntity {
-    @CacheId(column = "customer_id")
-    public Long customerId;
-
-    @CacheRelation(
-            target = OrderEntity.class,
-            // OrderEntity.customerId, mapped to the order table's customer_id column.
-            mappedBy = "customerId",
-            kind = CacheRelation.RelationKind.ONE_TO_MANY,
-            batchLoadOnly = true,
-            maxRowsPerParent = 100,
-            parentBatchSize = 32,
-            orderBy = {"orderDate DESC", "orderId DESC"}
+    @SourceRoute(value = "customer-archive", maxRows = 100, timeoutSeconds = 10)
+    @CacheRouteQuery(
+            predicates = @CachePredicate(field = "customerType"),
+            orderBy = @CacheOrder(field = "customerId", direction = CacheOrder.Direction.DESC)
     )
-    public List<OrderEntity> orders;
+    List<CustomerEntity> archiveByType(String customerType, int limit);
 }
 ```
 
-Read with a bounded preview:
+Inject `CustomerRepository` directly into your Spring service:
 
 ```java
-@CacheLookup(idParameter = "customerId", relation = "orders",
-        relationLimitParameter = "orderPreview", maxRelationRows = 25)
-HotLookup<CustomerEntity> detail(Long customerId, int orderPreview);
+@Service
+public class CustomerService {
+    private final CustomerRepository customers;
 
-CustomerEntity customer = customers.detail(customerId, 20)
-        .orElseThrow(status -> mapHotLookupFailure(customerId, status));
+    public CustomerService(CustomerRepository customers) {
+        this.customers = customers;
+    }
+
+    public WriteReceipt<CustomerEntity, Long> register(CustomerEntity customer) {
+        // Writes to Redis when admitted by hot policy and enqueues durable SQL flush
+        return customers.save(customer);
+    }
+
+    public CustomerEntity getActive(long id) {
+        // Sub-millisecond Redis lookup; never triggers an implicit SQL scan
+        return customers.detail(id).orElseThrow(status ->
+                new ResponseStatusException(HttpStatus.NOT_FOUND, "Customer not in hot set: " + status));
+    }
+}
 ```
 
-What happens in common cases:
+---
 
-| Database FK | `@CacheRelation` | Generated/custom loader | Result |
-| --- | --- | --- | --- |
-| Yes | No | No | The database is consistent, but CacheDB has no relation path to preload. |
-| No | Yes | Yes | CacheDB can preload if `mappedBy` is queryable, but orphan or inconsistent rows are your risk. Use only for legacy or soft relations. |
-| Yes | Yes | No | A batch-only relation without generated or custom loading information is rejected at compile time. |
-| Yes | Yes | Yes | BEST: durable integrity, explicit metadata, and bounded batch preload. |
+## Core Concepts
 
-BEST: use a bounded `@CacheLookup` for a small detail-page preview.
+| Concept | How It Works in CacheDB |
+| :--- | :--- |
+| **Hot Policy** | Controls which rows live in Redis (`COUNT_WINDOW` for latest $N$ rows, `TIME_WINDOW` for recent days, `STATE_WINDOW` for active states like `OPEN`/`ACTIVE`, or `COMPOSITE` combinations). |
+| **Projections (`@CacheProjectionRecord`)** | Compact, screen-shaped Java `record` read models maintained in Redis for lists, timelines, and ranked top-$N$ dashboards — avoiding full object-graph hydration. |
+| **Bounded Relations (`@CacheRelation`)** | Explicit, batch-loaded child previews (e.g., latest 20 orders on a customer detail page). No transparent lazy-loading proxies or hidden N+1 queries. |
+| **Warm & Scheduled Reconciliation** | `@WarmRoute` and `@CacheScheduledWarm` backfill Redis from SQL with dry-run previews, distributed Redis leader leases, and checkpoint progress. |
+| **Cold / Archive Paths (`@SourceRoute`)** | Explicit, row-bounded, timeout-guarded SQL queries for historical exports, audits, and records outside the active Redis window. |
 
-ANTI-PATTERN: load a customer's full order history as a relation on a list
-screen.
+---
 
-## When Projection Is Required
+## Key Features
 
-A projection stores the small, stable read model required by a screen instead of
-hydrating the full entity payload.
+- **Compile-Time Repositories & Codecs:** `@CacheRepository`, `@HotRoute`, `@WarmRoute`, `@SourceRoute`, and generated streaming JSON codecs with zero reflection overhead.
+- **L1 Near Cache & Read Coalescing:** Process-local L1 cache with server-assisted Redis invalidation, soft-TTL background refresh, and opt-in single-flight point-read coalescing for hot-key stampedes.
+- **Composite Indexes & Keyset Pagination:** Exact 64-bit `Long` + lexical composite indexes, cursor-based seek pagination, and `CountFacetReadModel` for pre-aggregated dashboard counters.
+- **Java 21 Virtual Threads, Async & Reactor:** Carrier-pin-free virtual-thread execution, `AsyncEntityRepository` (`CompletableFuture`), and optional Project Reactor (`Mono`/`Flux`) adapters via `cachedb-reactor`.
+- **Spring Ecosystem Integration:** Compile-time Spring Data (`Repository` / `CrudRepository` / `Page` / `Slice` / keyset `Window`) via `cachedb-spring-data`, plus synchronous Spring `@Cacheable` / `@CachePut` / `@CacheEvict` support.
+- **Multi-Tenant Governance & Data Protection:** `@CacheTenantId` isolation, per-tenant quotas, AES-GCM field encryption (`@CacheEncrypted`), `@CacheRetention` sweepers, and entity-scoped tenant purge.
+- **Operations Console, Migration Planner & Observability:** Built-in `/cachedb-admin` dashboard (protect behind an internal gateway in production), side-by-side SQL-vs-CacheDB Migration Planner, `cachedb:doctor` Maven build verification, and Micrometer / OpenTelemetry instrumentation.
 
-Use projections for:
+---
 
-- customer-level lists such as latest 1,000 orders
-- dashboard top-N cards
-- global business-priority rankings
-- first-paint summary screens
-- flows where full entity details are fetched only after the user opens a row
+## Runnable Samples
 
-Example decision:
+Explore a complete, ready-to-run Spring Boot REST API with Docker Compose, seed/warm jobs, projections, stock dashboards, and Postman collections:
 
-| Screen | Model |
-| --- | --- |
-| Customer card | `CustomerEntity` |
-| Latest customer orders | `CustomerOrderSummaryProjection` |
-| Order detail | `OrderEntity` |
-| Order-line preview | `@CacheLookup` with `linePreview=8` |
-| Global highest-risk orders | Ranked projection |
+| Sample Project | Database & Port | Highlights |
+| :--- | :--- | :--- |
+| [**PostgreSQL Sample**](sample-cache-database-postgresql/README.md) | PostgreSQL 16 (`:8091`) | Full e-commerce & operations API, projections, catalog snapshots, Spring Data, Spring Cache, async/Reactor, Postman collections |
+| [**SQL Server Sample**](sample-cache-database-mssql/README.md) | SQL Server 2022 (`:8092`) | Identical domain & REST API contract tuned for SQL Server lock/isolation settings |
+| [**Oracle Sample**](sample-cache-database-oracle/README.md) | Oracle Database 23ai (`:8093`) | Identical domain & REST API contract tuned for Oracle sequences, timeouts, and JDBC |
+| [**Operations & Load Demo**](cachedb-examples/README.md) | PostgreSQL + Load UI (`:8090`) | Interactive traffic generator (`LOW` / `MEDIUM` / `HIGH`), live `/cachedb-admin` console, and Migration Planner walkthrough |
 
-## Redis Memory Discipline
+### Recommended 10-Minute Walkthrough
 
-CacheDB should not be operated as "set a TTL and hope Redis stays small."
-Production memory control needs four layers:
+1. Start any provider sample above with `docker compose up -d` and `SPRING_PROFILES_ACTIVE=demo mvn spring-boot:run`.
+2. Trigger `POST /api/demo/seed` to populate sample customers, products, and orders.
+3. Call `GET /api/orders/archive?customerId=1&limit=10` to see the bounded SQL archive route.
+4. Trigger `POST /api/warm/orders/customer/1?limit=100&projectionOnly=true` to warm the Redis timeline projection.
+5. Call `GET /api/customers/1/orders?limit=10` to read the hot Redis cursor page, then open `/cachedb-admin` to inspect live metrics and routes.
 
-- entity hot policy: which rows may enter Redis?
-- route contract: how many rows may this endpoint read?
-- tenant quota: can one tenant or customer consume the memory budget?
-- Redis `maxmemory` and eviction policy: what is the infrastructure limit?
+---
 
-Hot policy examples:
+## Documentation
 
-| Need | Approach |
-| --- | --- |
-| Keep latest 100,000 rows hot | `COUNT_WINDOW` |
-| Keep last 90 days of orders hot | `TIME_WINDOW` on `order_date` |
-| Keep only `OPEN/PENDING` work hot | `STATE_WINDOW` |
-| Last 90 days plus open state plus tenant quota | `COMPOSITE` plus tenant quota |
+Full index: [**Documentation Map**](DOCUMENTATION_MAP.md)
 
-Read [Production Tuning Guide](docs/production-tuning-guide.md) together with
-[Tuning Parameters](docs/tuning-parameters.md) for configuration details.
+| Topic | Guide |
+| :--- | :--- |
+| **Getting Started & Fit** | [Getting Started](docs/getting-started.md) · [Concepts & Assumptions](docs/concepts-and-assumptions.md) · [ORM Alternative Guide](docs/orm-alternative.md) · [Architecture](docs/architecture.md) |
+| **Repositories & Read Models** | [Declarative Repositories](docs/declarative-repositories.md) · [Snapshot Projections](docs/snapshot-projections.md) · [Scheduled Warm](docs/scheduled-warm.md) · [Use Case Examples](docs/use-case-examples.md) |
+| **Performance & Indexing** | [Near Cache, Facets & Indexes](docs/near-cache-facets-indexes.md) · [Composite Range Indexes](docs/composite-range-indexes.md) · [COUNT/FACET Read Models](docs/count-facet-read-model.md) · [Redis Read Coalescing](docs/redis-read-coalescing.md) |
+| **Spring, Async & Security** | [Spring Boot Starter](docs/spring-boot-starter.md) · [Spring Data](docs/spring-data-migration.md) · [Spring Cache](docs/spring-cache.md) · [Async & Reactor](docs/async-reactor.md) · [Tenant Data Protection](docs/tenant-data-protection.md) |
+| **Migration & Operations** | [Migration Planner](docs/migration-planner.md) · [Production Tuning Guide](docs/production-tuning-guide.md) · [Tuning Parameters](docs/tuning-parameters.md) · [Production Certification](docs/production-certification.md) · [Observability & Tracing](docs/cache-observation.md) |
+| **Providers & Releases** | [Database Provider SPI](docs/database-provider-spi.md) · [Oracle Provider](docs/oracle-provider.md) · [Upgrading to 0.19](docs/upgrading-to-0.19.md) · [v0.19.1 Release Notes](docs/releases/v0.19.1.md) · [Release History](docs/release-history.md) |
 
-## Existing SQL Database + ORM Migration
+---
 
-The Migration Planner is not a one-click production cutover tool. Its job is to
-prove the route shape before cutover:
+## Community & License
 
-- Should this route use entity, projection, or ranked projection?
-- Which Redis hot window should be warmed?
-- Which data stays in the durable SQL database as full history?
-- How many rows does warm-up read?
-- Does CacheDB return the same IDs and ordering as the source database?
-- Is p95 latency acceptable?
-- What is the rollback plan?
-
-Recommended flow:
-
-1. Open `/cachedb-admin/migration-planner`.
-2. Discover the source database schema.
-3. Select a route candidate and apply it to the form.
-4. Generate the plan.
-5. Generate scaffold.
-6. Run dry-run warm; Redis must not change.
-7. Run staging warm; Redis hot set should be filled.
-8. Run side-by-side comparison.
-9. Download the report.
-10. Repeat for every production screen, API, batch, and report route.
-
-Full conversion coverage comes from a route inventory, not from one selected
-table.
-
-## Production Checklist
-
-- Is Redis HA/failover planned and tested?
-- Does the selected SQL provider remain the durable source of truth?
-- If external systems mutate the source database, is outbox/CDC configured?
-- Does every hot route have a route contract?
-- Can projection-required routes fail fast instead of falling back to entity
-  scans?
-- Do hot policy and tenant quota protect memory?
-- Can warm-up resume from checkpoints?
-- Has side-by-side comparison proven data membership and ordering?
-- Is the admin UI behind a trusted operations network or gateway?
-- Do benchmark thresholds and public API compatibility checks run in CI?
-
-## Quick Comparison
-
-| Topic | CacheDB | Traditional ORM |
-| --- | --- | --- |
-| Primary active-data read path | Redis | Database |
-| Durable source | SQL database | Database |
-| Metadata | Compile-time generated | Usually runtime metadata/reflection |
-| Relation behavior | Explicit `FetchPlan`, loaders, projections | Often lazy/eager object graph behavior |
-| Large list screens | Projection/read-model | Often entity graph or SQL join first |
-| Best fit | Low-latency hot routes | SQL-centric relational workloads |
-| Main risk | Poor hot-set or projection design | N+1, wide joins, runtime ORM cost |
-
-## How To Read Benchmarks
-
-Benchmark results should not be read as "CacheDB is always faster." The right
-reading is:
-
-- generated bindings can stay in a low-overhead band
-- direct repositories give more control on critical hot paths
-- production cost usually comes from query shape, relation hydration, Redis
-  contention, and write-behind pressure
-- relation-heavy screens need projection design before measurement
-
-Re-run the local recipe benchmark with:
-
-```powershell
-mvn -q -f cachedb-production-tests/pom.xml exec:java `
-  "-Dexec.mainClass=com.reactor.cachedb.prodtest.scenario.RepositoryRecipeBenchmarkMain"
-```
-
-## Read Next
-
-- [Getting Started](docs/getting-started.md)
-- [Concepts and Assumptions](docs/concepts-and-assumptions.md)
-- [Spring Boot Starter](docs/spring-boot-starter.md)
-- [Migration Planner](docs/migration-planner.md)
-- [Use Case Examples](docs/use-case-examples.md)
-- [Production Tuning Guide](docs/production-tuning-guide.md)
-- [Tuning Parameters](docs/tuning-parameters.md)
-- [Production Recipes](docs/production-recipes.md)
-- [Production Tests](cachedb-production-tests/README.md)
-- [Examples](cachedb-examples/README.md)
-- [Architecture](docs/architecture.md)
-- [Production GA Criteria](PRODUCTION_GA_CRITERIA.md)
-- [Release Checklist](docs/release-checklist.md)
-
-## Community
-
-- [License](LICENSE)
-- [Contributing](CONTRIBUTING.md)
-- [Security Policy](SECURITY.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Support](SUPPORT.md)
-- [Changelog](CHANGELOG.md)
+- [Changelog](CHANGELOG.md) · [Downloads & Releases](https://github.com/esasmer-dou/cache-database/releases)
+- [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security Policy](SECURITY.md) · [Support](SUPPORT.md)
+- Licensed under the [MIT License](LICENSE).

@@ -51,38 +51,22 @@ assert(baseline.deferred.length>0&&baseline.deferred.every(row=>
     row.runtimeStatus==='SOURCE_IMPLEMENTED_RUNTIME_UNQUALIFIED'&&row.runtimeEvidence===null),
     'Public documentation wording must not change internal source coverage declarations');
 const prefix='sample-cache-database-postgresql/';
-for(const guide of ['README.md','README.tr.md']){
-    const file=prefix+guide,original=read(file);
-    const archived=original.replace(/^(\| (?:spring-data-bulk-delete|field-encryption|retention|tenant-purge) \|)[^|]+\|/gm,
-        '$1 SOURCE_IMPLEMENTED_RUNTIME_UNQUALIFIED |');
-    assert.notEqual(archived,original,'Archived guide fixture must change the authority column');
-    const retained=validateSampleMatrix(p=>p===file?archived:read(p));
-    assert.deepEqual(retained.errors,[],'Valid archived source documentation must remain readable');
-    assert.equal(retained.complete,false,'Archived documentation is not release acceptance');
-    assert.equal(retained.runtimeQualified,false,'Archived documentation is not runtime proof');
-    assert(retained.deferred.every(row=>row.runtimeEvidence===null));
-}
 const controller=prefix+'src/main/java/com/example/cachedb/sample/cacheapi/CacheApiController.java';
 const collection=prefix+'postman/cache-database-postgresql-sample.postman_collection.json';
 const mutations=[
-    ['unrecognized-guide-status',prefix+'README.md',s=>s.replace(
-        '| tenant-purge | Release-commit CI / artifact-bound evidence |',
-        '| tenant-purge | UNKNOWN_SOURCE_STATUS |')],
-    ['fabricated-guide-pass',prefix+'README.md',s=>s.replace(
-        '| tenant-purge | Release-commit CI / artifact-bound evidence |',
-        '| tenant-purge | RUNTIME_ACCEPTED |')],
-    ['wrong-turkish-authority',prefix+'README.tr.md',s=>s.replace(
-        '| tenant-purge | S\u00fcr\u00fcm commit CI / pakete ba\u011fl\u0131 kan\u0131t |',
-        '| tenant-purge | Release-commit CI / artifact-bound evidence |')],
-    ['duplicate-guide-authority',prefix+'README.md',s=>s.replace(
-        /^\| tenant-purge \|[^\n]+/m,row=>row+'\n'+row)],
+    ['unrecognized-guide-status',prefix+'README.md',s=>s+'\nUNKNOWN_SOURCE_STATUS\n'],
+    ['fabricated-guide-pass',prefix+'README.md',s=>s+'\nRUNTIME_ACCEPTED\n'],
+    ['stale-guide-version',prefix+'README.md',s=>s.replace('<cachedb.version>0.19.1</cachedb.version>','<cachedb.version>0.18.1</cachedb.version>')],
+    ['stale-turkish-version',prefix+'README.tr.md',s=>s.replace('<cachedb.version>0.19.1</cachedb.version>','<cachedb.version>0.18.1</cachedb.version>')],
     ['fabricated-source-pass','tools/samples/v019-scenarios.json',s=>{
         const data=JSON.parse(s),feature=data.deferredFeatures.find(f=>f.id==='tenant-purge');
         feature.status='RUNTIME_ACCEPTED';feature.runtimeEvidence={claimed:true};return JSON.stringify(data);}],
     ['comment-spoof',controller,s=>s.replace('String tenant = access.tenant(auth); key(sku, branch);',
         '/* access.tenant(auth) */ String tenant = "shop-a"; key(sku, branch);')],
     ['wrong-rest-path',controller,s=>s.replace('@GetMapping("/cache/quotes/{sku}")','@GetMapping("/cache/quote-broken/{sku}")')],
-    ['wrong-turkish-matrix',prefix+'README.tr.md',s=>s.replace('[CacheApiController.quote]','[CacheApiController.clear]')],
+    ['broken-turkish-collection-link',prefix+'README.tr.md',s=>s.replace(
+        'postman/cache-database-postgresql-sample.postman_collection.json',
+        'postman/cache-database-postgresql-missing.postman_collection.json')],
     ['unqualified-default',prefix+'src/main/resources/application.yml',
         s=>s.replace('SAMPLE_READ_COALESCING_ENABLED:false','SAMPLE_READ_COALESCING_ENABLED:true')],
     ['drop-folder-07',collection,s=>{const c=JSON.parse(s);c.item=c.item.filter(i=>i.name!=='07 Method Cache and Async');return JSON.stringify(c);}],

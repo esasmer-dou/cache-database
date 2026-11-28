@@ -1,155 +1,65 @@
-# CacheDB Examples and Operations Demo
+# CacheDB Interactive Operations & Load Demo
 
-[Türkçe](../tr/cachedb-examples/README.md)
+**Interactive traffic generator, Admin Console (`/cachedb-admin`), and SQL Migration Planner sandbox for CacheDB.**
 
-This module is the maintainer and operator lab. It exercises load profiles,
-operations screens, migration planning, and low-level compatibility surfaces.
-It is not the shortest application onboarding path.
+English | [Türkçe](../tr/cachedb-examples/README.md)
 
-> Application developers should begin with the standalone PostgreSQL, SQL
-> Server, or Oracle REST API sample. Use this module when the goal is to inspect
-> the admin UI, rehearse migration, or qualify runtime behavior under controlled
-> load.
+> **Building a new application?** Start with the standalone [**PostgreSQL**](../sample-cache-database-postgresql/README.md), [**SQL Server**](../sample-cache-database-mssql/README.md), or [**Oracle**](../sample-cache-database-oracle/README.md) Spring Boot sample. Use this module when you want an interactive UI to explore traffic profiles, inspect operational guardrails, or rehearse the Migration Planner.
 
-## Choose the Right Sample
+---
 
-| You want to... | Start here |
-| --- | --- |
-| Build a PostgreSQL application | [PostgreSQL REST API sample](../sample-cache-database-postgresql/README.md) |
-| Build a SQL Server application | [SQL Server REST API sample](../sample-cache-database-mssql/README.md) |
-| Build an Oracle application | [Oracle REST API sample](../sample-cache-database-oracle/README.md) |
-| Learn generated repositories | [Declarative repository guide](../docs/declarative-repositories.md) |
-| Operate the admin UI and load profiles | Continue with this module |
-| Rehearse an existing-system migration | [Migration Planner Demo Flow](#migration-planner-demo-flow) |
-| Inspect legacy/generated binding compatibility | [Low-Level Compatibility Examples](#low-level-compatibility-examples) |
+## Choose the Right Starting Point
 
-Use it for two purposes:
+| Goal | Recommended Entry Point |
+| :--- | :--- |
+| Build a Spring Boot + PostgreSQL service | [PostgreSQL Sample](../sample-cache-database-postgresql/README.md) |
+| Build a Spring Boot + SQL Server service | [SQL Server Sample](../sample-cache-database-mssql/README.md) |
+| Build a Spring Boot + Oracle service | [Oracle Sample](../sample-cache-database-oracle/README.md) |
+| Explore `/cachedb-admin` under live simulated traffic | [Run the Load Demo](#quick-start-spring-boot-load-demo) below |
+| Rehearse migrating an existing SQL schema | [Migration Planner Walkthrough](#migration-planner-walkthrough) below |
 
-- observe Redis-first runtime behavior under demo load
-- rehearse the SQL migration planner flow against a real PostgreSQL demo schema
+---
 
-A successful run gives you local behavioral evidence. It does not establish a
-Kubernetes capacity number or replace staging parity, failover, and rollback
-tests.
+## Quick Start: Spring Boot Load Demo
 
-## Product Positioning For The Demo
-
-The demo is not a transparent database-cache benchmark. It is a bounded
-active-set and projection demo:
-
-- Redis serves the online entity and projection paths.
-- PostgreSQL stays responsible for durable history and migration source data.
-- Relation-heavy screens should be read through projections or limited relation previews.
-- Archive, full-history, export, and repair flows should use explicit SQL routes.
-
-If a demo route returns no Redis data, that does not prove the durable row is
-lost. It usually means the route is outside the active data set, the projection
-was not warmed, or the screen needs an explicit SQL path.
-
-## Spring Boot Demo
-
-Start the recommended demo with:
+Start the local Redis + PostgreSQL topology and the interactive Spring Boot demo application with one command from the repository root:
 
 ```powershell
 ./tools/ops/demo/run-spring-boot-load-demo.ps1
 ```
 
-The script is the supported local entrypoint because it prepares the expected
-Redis/PostgreSQL topology and starts the correct Spring Boot profile. Do not
-reconstruct the topology from individual Maven commands unless you are testing
-the standalone mode deliberately.
+Once started, open in your browser:
 
-Open:
+- **Interactive Load Generator:** `http://127.0.0.1:8090/demo-load`
+- **CacheDB Admin Dashboard:** `http://127.0.0.1:8090/cachedb-admin`
+- **SQL Migration Planner:** `http://127.0.0.1:8090/cachedb-admin/migration-planner`
 
-- demo load UI: `http://127.0.0.1:8090/demo-load`
-- admin dashboard: `http://127.0.0.1:8090/cachedb-admin?lang=tr`
-- migration planner: `http://127.0.0.1:8090/cachedb-admin/migration-planner?lang=tr`
+### Running a Load Session
 
-The load UI and admin dashboard use the same Spring Boot application port. There
-is no second public admin server in this mode.
+The demo preconfigures a retail domain (`1,800` customers, `1,400` products, `4,500` carts, `3,600` orders, and `54,000` order lines — `65,300` rows in total):
 
-## Load Scenario Workspace
+1. Open `http://127.0.0.1:8090/demo-load` and click **Seed Demo Data**.
+2. Start the **`LOW`** traffic profile and observe throughput, L1/Redis hit ratios, and write-behind flush latency in `/cachedb-admin`.
+3. Step up to **`MEDIUM`**, and then **`HIGH`** (campaign-hour traffic spike) to watch automatic runtime profile transitions (`STANDARD` -> `BALANCED` -> `AGGRESSIVE`) and memory guardrails in action.
 
-The load workspace includes:
+---
 
-- a Bootstrap + AJAX control UI for seeding data and starting load profiles
-- CacheDB admin dashboard pages for backlog, incidents, memory, routing, and migration planning
+## Migration Planner Walkthrough
 
-Demo domain:
+To practice migrating routes from an existing SQL database without writing code upfront:
 
-- `DemoCustomerEntity`
-- `DemoProductEntity`
-- `DemoCartEntity`
-- `DemoOrderEntity`
-- `DemoOrderLineEntity`
+1. Open `http://127.0.0.1:8090/cachedb-admin/migration-planner`.
+2. Click **Create and seed the demo schema** to populate demo tables and SQL views.
+3. Run **Schema Discovery** and select a suggested route (such as customer order timeline).
+4. Generate the migration plan and optional Java `@CacheEntity` / `@CacheRepository` scaffold.
+5. Run a **Dry-Run Warm** (leaves Redis untouched), followed by a **Staging Warm**.
+6. Run **Side-by-Side Comparison** to verify that CacheDB matches SQL row membership and ordering, then download the cutover report.
 
-Default seeded volume:
+---
 
-- customers: `1,800`
-- products: `1,400`
-- carts: `4,500`
-- orders: `3,600`
-- order lines: `54,000`
-- total: `65,300`
+## Standalone Java Mode (Without Spring Boot)
 
-The volume is intentionally large enough to show relation-heavy behavior, but
-small enough to keep repeated local demo runs practical.
-
-## First Successful Run
-
-For a normal load demo:
-
-1. Open `http://127.0.0.1:8090/demo-load`.
-2. Click `Seed Demo Data`.
-3. Start `LOW` and watch admin metrics.
-4. Move to `MEDIUM`.
-5. Move to `HIGH` only after the previous profile is stable.
-6. Watch write-behind backlog, Redis memory, incidents, and runtime profile.
-7. Stop when backlog grows continuously, readiness degrades, or Redis reaches
-   its warning threshold; a higher profile is not useful evidence in that state.
-
-If `LOW / MEDIUM / HIGH` fails because data is missing, seed first. The demo no
-longer silently starts seed work behind a load button.
-
-Load profiles:
-
-- `LOW`: daytime traffic with catalog browsing, full-customer sweeps, and light bulk cart/product updates
-- `MEDIUM`: evening shopping traffic with larger reads, top-customer order lookups, and balanced bulk writes
-- `HIGH`: campaign-hour spike with full customer scans, high-line-count order reads, and dense stock/cart/order bursts
-
-## Migration Planner Demo Flow
-
-Use this flow when you want to test the existing SQL-database migration behavior
-with the bundled PostgreSQL demo dataset:
-
-1. Open `http://127.0.0.1:8090/cachedb-admin/migration-planner?lang=tr`.
-2. Click `Create and seed the demo schema`.
-3. Run schema discovery against the PostgreSQL demo dataset.
-4. Pick a suggested route such as customer to orders.
-5. Click `Apply to form`.
-6. Click `Generate plan`.
-7. Generate scaffold if you want Java skeleton output.
-8. Run dry-run warm.
-9. Run real staging warm.
-10. Run side-by-side compare.
-11. Download the migration report.
-
-Prepared demo objects:
-
-- `cachedb_migration_demo_customers`
-- `cachedb_migration_demo_orders`
-- `cachedb_migration_demo_customer_order_timeline_v`
-- `cachedb_migration_demo_customer_metrics_v`
-- `cachedb_migration_demo_ranked_orders_v`
-
-If comparison says the route is not ready, inspect the report before changing
-the route. A fast CacheDB number is not enough; first-page membership and order
-must also match the source-database baseline for the selected route.
-
-## Standalone Demo
-
-Use the standalone mode only when you explicitly want to run outside Spring
-Boot:
+If you want to inspect pure `cachedb-starter` bootstrap outside Spring Boot:
 
 ```powershell
 mvn -q -pl cachedb-examples -am exec:java `
@@ -160,96 +70,14 @@ mvn -q -pl cachedb-examples -am exec:java `
   "-Dcachedb.demo.jdbcPassword=postgresql"
 ```
 
-Default standalone URLs:
+See [`DemoOrderReadModelPatterns.java`](src/main/java/com/cachedb/examples/demo/DemoOrderReadModelPatterns.java) for summary-first projection and bounded relation-preview patterns, and [Tuning Parameters](../docs/tuning-parameters.md) for all configuration properties.
 
-- demo load UI: `http://127.0.0.1:8090`
-- admin dashboard: `http://127.0.0.1:8080/dashboard`
-
-## Preferred Application API
-
-For new application code, follow the repository-first sample projects:
-
-- [PostgreSQL sample](../sample-cache-database-postgresql/README.md)
-- [SQL Server sample](../sample-cache-database-mssql/README.md)
-- [Declarative repository guide](../docs/declarative-repositories.md)
-
-Those applications put mapping on entities, route contracts on
-`@CacheRepository` interfaces, and inject the generated repositories into
-services.
-
-## Low-Level Compatibility Examples
-
-For production-style relation-heavy screens, see:
-
-- [src/main/java/com/cachedb/examples/demo/DemoOrderReadModelPatterns.java](src/main/java/com/cachedb/examples/demo/DemoOrderReadModelPatterns.java)
-
-This example represents the common "customer has many orders" problem:
-
-- query summaries first
-- fetch detail explicitly when the user opens a row
-- limit relation preload when showing previews
-- use projection-specific Redis indexes instead of decoding wide base entities
-- move read-model maintenance out of the foreground write path with `EntityProjection.asyncRefresh()`
-
-This module also keeps the lower-level generated-binding examples below. They
-exist to test compatibility, benchmark wrapper surfaces, and demonstrate
-framework internals; they are not the preferred application API:
-
-- `DemoOrderEntityCacheBinding.orderSummary(orderRepository)`
-- `DemoOrderEntityCacheBinding.topCustomerOrders(orderSummaryRepository, customerId, 24)`
-- `DemoOrderEntityCacheBinding.orderLinesPreviewRepository(orderRepository, 8)`
-- `UserEntityCacheBinding.usersPage(session, 0, 25)`
-- `UserEntityCacheBinding.activateUser(session, 41L, "alice")`
-- `UserEntityCacheBinding.using(session).queries().activeUsers(25)`
-- `com.reactor.cachedb.examples.entity.GeneratedCacheModule.using(session).users().queries().activeUsers(25)`
-
-Important consistency note:
-
-- async projection refresh is Redis Stream-backed and durable
-- refresh events survive process restarts
-- projection reads are eventually consistent by design
-- cutover decisions still need side-by-side parity checks for migrated routes
-
-## Evidence Boundaries
-
-This demo can prove that a route shape, guardrail, migration plan, or operations
-screen behaves correctly in the local topology. It does not establish a
-production capacity number. Production evidence needs the real network path,
-container limits, Redis topology, database connection budget, dataset shape,
-and expected concurrency.
-
-## Runtime Tuning
-
-Common demo knobs:
-
-- demo Redis connection and pool: `cachedb.demo.redis.*`
-- demo PostgreSQL connection: `cachedb.demo.postgres.*`
-- demo-scoped core overrides: `cachedb.demo.config.*`
-- global core overrides: `cachedb.config.*`
-- demo cache policy and seeded row counts: `cachedb.demo.cache.*`, `cachedb.demo.seed.*`
-- demo view and stop/error behavior: `cachedb.demo.view.*`, `cachedb.demo.stop.*`, `cachedb.demo.error.*`
-- demo load profiles: `cachedb.demo.load.low.*`, `cachedb.demo.load.medium.*`, `cachedb.demo.load.high.*`
-- demo UI worker/refresh controls: `cachedb.demo.ui.*`
-
-Examples:
-
-```powershell
--Dcachedb.demo.redis.pool.maxTotal=96
--Dcachedb.demo.postgres.connectTimeoutSeconds=15
--Dcachedb.demo.config.writeBehind.workerThreads=8
--Dcachedb.config.redisGuardrail.usedMemoryWarnBytes=2147483648
-```
-
-Full tuning catalog:
-
-- [../docs/tuning-parameters.md](../docs/tuning-parameters.md)
+---
 
 ## Troubleshooting
 
 | Symptom | Action |
-| --- | --- |
-| A load profile says data is missing | Run `Seed Demo Data` and wait for completion before starting load |
-| The migration planner returns no route candidates | Create/seed the demo schema, then run discovery again |
-| CacheDB is fast but comparison is not ready | Fix membership/order parity; latency alone is not a cutover signal |
-| Backlog keeps growing | Stop increasing load and inspect SQL latency, worker capacity, retries, and Redis pressure |
-| The application port is unavailable | Stop the previous demo process or change the configured demo port |
+| :--- | :--- |
+| Load profile reports missing data | Click **Seed Demo Data** first and wait for completion before starting `LOW` / `MEDIUM` / `HIGH`. |
+| Migration Planner lists no route candidates | Click **Create and seed the demo schema**, then run discovery again. |
+| Port `8090` is already in use | Stop any previous demo process or override the server port. |

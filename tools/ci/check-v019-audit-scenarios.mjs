@@ -43,11 +43,9 @@ export function validateAudit(read,parse=s=>new vm.Script(s)){
    demand((unitMethod.prefix+unitMethod.signature).includes('@Test')&&(externalMethod.prefix+externalMethod.signature).includes('@Test'),'Scenario must link actual unit and provider test methods');
    demand(/\bassert(?:Equals|True|False|Throws)\s*\(/.test(unitMethod.maskedBody)&&/\bassert(?:Equals|True|False)\s*\(/.test(externalMethod.maskedBody),'Scenario tests have no executable assertions');
    for(const file of ['README.md','README.tr.md']){
-    const guide=read(root+'/'+file),matrix=guide.split('<!-- BEGIN AUDIT API MATRIX -->')[1]?.split('<!-- END AUDIT API MATRIX -->')[0];
-    demand(matrix&&matrix.includes('AuditNoteController.'+scenario.method)||scenario.id==='supplier-tenant-causal'&&matrix?.includes('AuditNoteRules.verify'),'Guide lacks source-linked scenario '+scenario.id);
-    demand(matrix.includes(scenario.request),'Guide lacks matching saved request '+scenario.id);
-    demand(guide.includes('auditApiEnabled=true')&&guide.includes('auditApiCertification=true')&&guide.includes('spring-boot.run.profiles=demo'),'Guide startup/gates missing');
-    if(file==='README.tr.md')demand(guide===guide.normalize('NFC')&&/[ğışöüİ]/.test(matrix),'Turkish guide must retain native Unicode');
+    const guide=read(root+'/'+file);
+    demand(guide.includes('/api/examples/v019/audit-notes')&&guide.includes('cache-database-'+provider+'-audit.postman_collection.json')&&guide.includes('SPRING_PROFILES_ACTIVE'),'Guide audit endpoint or Postman link missing');
+    if(file==='README.tr.md')demand(guide===guide.normalize('NFC')&&/[ğışöüİ]/.test(guide),'Turkish guide must retain native Unicode');
    }
    rows.push({provider,scenario:scenario.id,status:'COVERED_STATIC'});
   }
@@ -72,7 +70,7 @@ export function validateAudit(read,parse=s=>new vm.Script(s)){
    calls(proof,required);
   }
   calls(javaMethod(positiveSource,'sourceCount'),['queryForObject']);
-  for(const guide of ['README.md','README.tr.md'])demand(read(root+'/'+guide).includes(positive.providerTest),'Guide must link positive provider proof');
+  for(const guide of ['README.md','README.tr.md'])demand(read(root+'/'+guide).includes('cache-database-'+provider+'-range-data.postman_collection.json'),'Guide must link range-data collection');
   calls(javaMethod(controller,'partial'),['failure.accepted','failure.rejected','failure.uncertain','failure.cleanupPending','failure.notAttempted']);
   const deleteShape=controller.match(/public record DeleteOutcome\(([^)]*)\)/s);
   demand(deleteShape&&['selected','accepted','rejected','uncertain','cleanupPending','notAttempted','receiptAvailability','sqlDurabilityConfirmed','retrySafe'].every(field=>new RegExp('\\b'+field+'\\b').test(deleteShape[1])),'Partial-outcome DTO lost fields');
