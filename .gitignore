@@ -55,9 +55,25 @@ temp/
 *.pid
 *.lock
 
-# Codex / local automation
+# AI assistants, local automation, and local staging artifacts
+.agents/
+.claude/
 .codex/
+.cursor/
+.serena/
 .playwright-cli/
+dist/
+-priv/
+
+# Local-only maintenance, SSH, diagnostics, and ad-hoc probe scripts
+/scripts/
+/tools/data/
+/tools/git/
+/tools/ops/admin/
+/tools/ops/dashboard/
+/tools/ops/demo/*
+!/tools/ops/demo/run-spring-boot-load-demo.ps1
+/tools/ops/projection/verify-projection-refresh-admin-container.ps1
 
 # Local collaboration memory and engineering work logs
 PROJECT_MEMORY.md
