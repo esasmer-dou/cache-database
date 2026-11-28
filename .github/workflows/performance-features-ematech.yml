@@ -55,7 +55,7 @@ on:
         description: Candidate SDK Maven version in the verified source checkout
         required: true
         type: string
-        default: '0.19.2'
+        default: '0.19.3'
 
 permissions:
   contents: read

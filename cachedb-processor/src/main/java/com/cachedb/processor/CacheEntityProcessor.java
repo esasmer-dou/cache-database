@@ -2664,7 +2664,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 .append("        public boolean encryptionBound() { return encryption != null; }\n")
                 .append("        public boolean encryptedMapping() { return true; }\n")
                 .append("        public boolean directColumnAccess() { return true; }\n")
-                .append("        public boolean binaryWireCodec() { return true; }\n");
+                .append("        public boolean binaryWireCodec() { return false; }\n");
         encryptedStart(out, "byte[] toWireBytes(" + entity + " entity)");
         encryptedContext(out, model, "entity");
         out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.writer(")
@@ -2741,19 +2741,20 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedEnd(out);
         encryptedStart(out, "EntityCodec.EncodedWrite encodeWrite(" + entity + " entity)");
         encryptedContext(out, model, "entity");
-        out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringWriter(")
-                .append(fieldCount).append(", ").append(fieldCount * 24).append(");\n")
+        out.append("                StringBuilder payload = new StringBuilder(").append(fieldCount * 32).append(");\n")
                 .append("                Map<String, Object> queued = new LinkedHashMap<>(").append((fieldCount + 2) * 4 / 3 + 2).append(");\n");
         for (int i = 0; i < fieldCount; i++) {
             FieldModel field = model.persistedFields().get(i);
+            String prefixLit = javaStringLiteral(field.columnName().length() + ":" + field.columnName());
             if (field.encryption() != null) {
                 String clear = toStringExpression(accessExpression(model, field), field);
                 out.append("                String enc").append(i).append(" = ")
                         .append(encryptedExpression(model, field, clear, false)).append(";\n")
-                        .append("                writer.writeString(").append(i).append(", enc").append(i).append(");\n")
+                        .append("                LengthPrefixedPayloadCodec.appendField(payload, ").append(prefixLit).append(", enc").append(i).append(");\n")
                         .append("                queued.put(").append(javaStringLiteral(field.columnName())).append(", enc").append(i).append(");\n");
             } else {
-                out.append("                ").append(binaryWriteStatement(model, field, i, "writer")).append('\n')
+                String clear = toStringExpression(accessExpression(model, field), field);
+                out.append("                LengthPrefixedPayloadCodec.appendField(payload, ").append(prefixLit).append(", ").append(clear).append(");\n")
                         .append("                queued.put(").append(javaStringLiteral(field.columnName())).append(", ")
                         .append(toColumnValueExpression(model, field)).append(");\n");
             }
@@ -2763,7 +2764,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             out.append("                queued.put(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_TENANT, \"~T1:\" + ")
                     .append(accessExpression(model, encTenant)).append(");\n");
         }
-        out.append("                String wireText = writer.toString();\n")
+        out.append("                String wireText = payload.toString();\n")
                 .append("                return new EntityCodec.EncodedWrite(null, wireText, queued);\n");
         encryptedEnd(out);
         encryptedStart(out, "String toBinaryRedisValue(" + entity + " entity)");

@@ -1,10 +1,10 @@
 # CacheDB PostgreSQL Örnek Uygulaması
 
-**CacheDB `0.19.2`, Redis 8 ve PostgreSQL 16 kullanan çalıştırılabilir Spring Boot 3 ve Java 21 REST API örneği.**
+**CacheDB `0.19.3`, Redis 8 ve PostgreSQL 16 kullanan çalıştırılabilir Spring Boot 3 ve Java 21 REST API örneği.**
 
 [English](README.md) | Türkçe
 
-[![CacheDB 0.19.2](https://img.shields.io/badge/CacheDB-0.19.2-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.2)
+[![CacheDB 0.19.3](https://img.shields.io/badge/CacheDB-0.19.3-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.3)
 [![Java 21+](https://img.shields.io/badge/Java-21%2B-ed8b00.svg)](https://openjdk.org/projects/jdk/21/)
 
 [Hızlı Başlangıç](#hızlı-başlangıç) · [Maven Kurulumu](#maven-kurulumu) · [Kod Üzerinden Akış](#kod-üzerinden-akış) · [API ve Özellik Örnekleri](#api-ve-özellik-örnekleri) · [Postman Koleksiyonları](#postman-koleksiyonları) · [Ayrık API ve Worker Modu](#ayrık-api-ve-worker-modu) · [Yapılandırma ve Sorun Giderme](#yapılandırma-ve-sorun-giderme)
@@ -28,7 +28,7 @@ Bu bağımsız örnek proje, gerçek bir Spring Boot servisinde **PostgreSQL** k
 - **Maven 3.9+**
 - **Docker ve Docker Compose**
 
-> GitHub token'ı, özel `settings.xml` ayarı veya yerel CacheDB kaynak kodu derlemesi gerekmez; Maven `0.19.2` paketlerini doğrudan herkese açık depodan indirir.
+> GitHub token'ı, özel `settings.xml` ayarı veya yerel CacheDB kaynak kodu derlemesi gerekmez; Maven `0.19.3` paketlerini doğrudan herkese açık depodan indirir.
 
 ---
 
@@ -108,11 +108,11 @@ docker compose down
 
 ## Maven Kurulumu
 
-[`pom.xml`](pom.xml); `cachedb-bom`, PostgreSQL starter'ı, `cachedb-processor` ve `cachedb-maven-plugin` (`cachedb:doctor`) bileşenlerini `0.19.2` sürümünde eşitler:
+[`pom.xml`](pom.xml); `cachedb-bom`, PostgreSQL starter'ı, `cachedb-processor` ve `cachedb-maven-plugin` (`cachedb:doctor`) bileşenlerini `0.19.3` sürümünde eşitler:
 
 ```xml
 <properties>
-    <cachedb.version>0.19.2</cachedb.version>
+    <cachedb.version>0.19.3</cachedb.version>
 </properties>
 
 <dependencyManagement>

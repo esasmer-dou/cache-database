@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.3] - 2026-11-28
+
+Maintenance release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.3.md) · [TR Notlar](tr/docs/releases/v0.19.3.md)).
+
+### Fixed
+- **Custom Jedis subclass `eval` interception (`RedisScriptCache`):** Scoped automatic `EVALSHA` execution to exact `JedisPooled` and `JedisCluster` instances so custom client subclasses overriding `eval(...)` are never bypassed after server script caching.
+- **`@CacheEncrypted` resident envelope visibility (`CacheEntityProcessor`):** Retained single-pass pooled `AES/GCM` encryption in `encodeWrite` while preserving literal `~E1:<keyId>:` envelope prefixes on Redis payloads for online key-rotation scanners and security checks.
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0` through `0.19.2`. `RedisFunctionsConfig` retains `libraryVersion = "0.19.2"` on `cachedb_v019`.
+
+---
+
 ## [0.19.2] - 2026-11-28
 
 Performance and memory efficiency release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.2.md) · [TR Notlar](tr/docs/releases/v0.19.2.md)).

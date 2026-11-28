@@ -34,12 +34,12 @@ final class RedisScriptCache {
     }
 
     static boolean supportsEvalsha(UnifiedJedis client) {
-        if (client instanceof JedisPooled pooled) {
-            var pool = pooled.getPool();
+        if (client != null && client.getClass() == JedisPooled.class) {
+            var pool = ((JedisPooled) client).getPool();
             return pool != null && pool.getClass() == redis.clients.jedis.ConnectionPool.class;
         }
-        if (client instanceof JedisCluster cluster) {
-            var nodes = cluster.getClusterNodes();
+        if (client != null && client.getClass() == JedisCluster.class) {
+            var nodes = ((JedisCluster) client).getClusterNodes();
             return nodes != null && !nodes.isEmpty();
         }
         return false;
