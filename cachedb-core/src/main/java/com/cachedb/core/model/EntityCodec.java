@@ -113,6 +113,21 @@ public interface EntityCodec<T> {
         return columnValue(toColumns(entity), columnName);
     }
 
+    default boolean directResultSetAccess() {
+        return false;
+    }
+
+    /** Resolves 1-based JDBC column ordinals once per ResultSet; missing columns map to -1. */
+    default int[] resolveResultSetOrdinals(String[] columnLabels) {
+        return null;
+    }
+
+    /** Direct typed JDBC ResultSet hydration avoiding per-row Map allocation and boxing. */
+    default T fromResultSet(java.sql.ResultSet resultSet, int[] ordinals) throws java.sql.SQLException {
+        throw new UnsupportedOperationException(
+                getClass().getName() + " does not support direct ResultSet hydration.");
+    }
+
     default T fromColumns(Map<String, Object> columns) {
         throw new UnsupportedOperationException(
                 getClass().getName() + " does not support JDBC row hydration. "

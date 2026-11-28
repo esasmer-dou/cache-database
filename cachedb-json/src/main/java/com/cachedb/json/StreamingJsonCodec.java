@@ -28,7 +28,7 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
     public final V decodeValue(String json) throws IOException {
         Objects.requireNonNull(json, "json");
         if (json.length() > limits.maxDocumentChars()) throw new IOException("JSON document character budget exceeded");
-        try (JsonReader reader = new JsonReader(new StringReader(json))) {
+        try (JsonReader reader = new JsonReader(new UnsynchronizedStringReader(json))) {
             reader.setStrictness(Strictness.STRICT);
             reader.setNestingLimit(limits.maxDepth());
             V result = readValue(reader, limits);
@@ -47,7 +47,7 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
         if (json.length() > limits.maxDocumentChars())
             throw new IOException("JSON document character budget exceeded");
         if (json.equals("[]")) return List.of();
-        try (JsonReader reader = new JsonReader(new StringReader(json))) {
+        try (JsonReader reader = new JsonReader(new UnsynchronizedStringReader(json))) {
             reader.setStrictness(Strictness.STRICT);
             reader.setNestingLimit(limits.maxDepth());
             reader.beginArray();
@@ -66,6 +66,36 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
         } catch (RuntimeException failure) {
             throw new IOException("Invalid JSON array for " + valueType().getName(), failure);
         }
+    }
+
+    /** Lock-free single-thread Reader over a String (avoids java.io.StringReader synchronized overhead). */
+    private static final class UnsynchronizedStringReader extends Reader {
+        private final String source;
+        private final int length;
+        private int next;
+
+        private UnsynchronizedStringReader(String source) {
+            this.source = source;
+            this.length = source.length();
+        }
+
+        @Override
+        public int read(char[] cbuf, int off, int len) {
+            if (len == 0) return 0;
+            if (next >= length) return -1;
+            int n = Math.min(length - next, len);
+            source.getChars(next, next + n, cbuf, off);
+            next += n;
+            return n;
+        }
+
+        @Override
+        public int read() {
+            return next >= length ? -1 : source.charAt(next++);
+        }
+
+        @Override
+        public void close() {}
     }
 
     @Override

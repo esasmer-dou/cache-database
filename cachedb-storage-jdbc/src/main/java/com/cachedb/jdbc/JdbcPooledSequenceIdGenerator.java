@@ -9,12 +9,22 @@ import javax.sql.DataSource;
  * Buffers actual sequence values, so other applications may use the same increment-one sequence.
  */
 public final class JdbcPooledSequenceIdGenerator {
+    private static final SequenceBlock EMPTY_BLOCK = new SequenceBlock(new long[0]);
+
+    private static final class SequenceBlock {
+        final long[] ids;
+        final java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger();
+
+        SequenceBlock(long[] ids) {
+            this.ids = ids;
+        }
+    }
+
     private final DataSource source;
     private final String sequence;
     private final int allocationSize;
     private final int queryTimeoutSeconds;
-    private long[] buffer = new long[0];
-    private int position;
+    private volatile SequenceBlock currentBlock = EMPTY_BLOCK;
     private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
 
     public JdbcPooledSequenceIdGenerator(DataSource source, String sequence, int allocationSize) {
@@ -38,20 +48,29 @@ public final class JdbcPooledSequenceIdGenerator {
     }
 
     public long nextId() {
-        lock.lock();
-        try {
-            if (position == buffer.length) allocate();
-            return buffer[position++];
-        } finally { lock.unlock(); }
+        while (true) {
+            SequenceBlock block = currentBlock;
+            int idx = block.cursor.getAndIncrement();
+            if (idx < block.ids.length) {
+                return block.ids[idx];
+            }
+            lock.lock();
+            try {
+                if (currentBlock == block) {
+                    currentBlock = allocateBlock();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
     }
 
     public int remaining() {
-        lock.lock();
-        try { return buffer.length - position; }
-        finally { lock.unlock(); }
+        SequenceBlock block = currentBlock;
+        return Math.max(0, block.ids.length - block.cursor.get());
     }
 
-    private void allocate() {
+    private SequenceBlock allocateBlock() {
         try (var connection = source.getConnection()) {
             String product = connection.getMetaData().getDatabaseProductName();
             String sql = allocationSql(product, sequence, allocationSize);
@@ -64,14 +83,13 @@ public final class JdbcPooledSequenceIdGenerator {
                     while (result.next()) {
                         if (count >= allocationSize)
                             throw new IllegalStateException("Sequence returned too many IDs");
-                        next[count++] = result.getBigDecimal(1).longValueExact();
+                        next[count++] = result.getLong(1);
                     }
                     if (count != allocationSize)
                         throw new IllegalStateException("Incomplete sequence allocation");
                 }
             }
-            buffer = next;
-            position = 0;
+            return new SequenceBlock(next);
         } catch (SQLException failure) {
             throw new IllegalStateException(
                     "Sequence allocation failed (SQLState=" + failure.getSQLState() + ")", failure);

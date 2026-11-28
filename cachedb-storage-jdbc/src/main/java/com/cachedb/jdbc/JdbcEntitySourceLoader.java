@@ -233,33 +233,59 @@ public final class JdbcEntitySourceLoader<T, ID>
             int queryTimeoutOverrideSeconds
     ) {
         int boundedExpectedLimit = boundedLimit(expectedLimit);
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setQueryTimeout(queryTimeoutOverrideSeconds > 0
-                    ? queryTimeoutOverrideSeconds
-                    : queryTimeoutSeconds);
-            statement.setFetchSize(Math.min(boundedExpectedLimit, maxRows));
-            statement.setMaxRows(boundedExpectedLimit);
-            for (int index = 0; index < parameters.size(); index++) {
-                dialect.bindParameter(statement, index + 1, parameters.get(index));
+        try (Connection connection = dataSource.getConnection()) {
+            boolean streamPg = boundedExpectedLimit > 256 && isRealPostgres(connection) && connection.getAutoCommit();
+            if (streamPg) {
+                connection.setAutoCommit(false);
             }
-            try (ResultSet resultSet = statement.executeQuery()) {
-                ArrayList<VersionedEntity<T>> rows = new ArrayList<>(Math.min(boundedExpectedLimit, 128));
-                String[] columnLabels = null;
-                while (resultSet.next()) {
-                    if (rows.size() >= boundedExpectedLimit) {
-                        throw new IllegalStateException("JDBC source loader exceeded maxRows=" + boundedExpectedLimit
-                                + " for " + metadata.entityName());
-                    }
-                    if (columnLabels == null) {
-                        columnLabels = extractColumnLabels(resultSet.getMetaData());
-                    }
-                    LinkedHashMap<String, Object> columns = rowColumns(resultSet, columnLabels);
-                    T entity = codec.fromColumns(columns);
-                    com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, entity);
-                    rows.add(new VersionedEntity<>(entity, versionFrom(columns)));
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setQueryTimeout(queryTimeoutOverrideSeconds > 0
+                        ? queryTimeoutOverrideSeconds
+                        : queryTimeoutSeconds);
+                statement.setFetchSize(Math.min(boundedExpectedLimit, maxRows));
+                statement.setMaxRows(boundedExpectedLimit);
+                for (int index = 0; index < parameters.size(); index++) {
+                    dialect.bindParameter(statement, index + 1, parameters.get(index));
                 }
-                return List.copyOf(rows);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    ArrayList<VersionedEntity<T>> rows = new ArrayList<>(Math.min(boundedExpectedLimit, 128));
+                    String[] columnLabels = null;
+                    boolean directRs = codec.directResultSetAccess();
+                    int[] ordinals = null;
+                    int versionOrdinal = -1;
+                    RowSchema rowSchema = null;
+                    while (resultSet.next()) {
+                        if (rows.size() >= boundedExpectedLimit) {
+                            throw new IllegalStateException("JDBC source loader exceeded maxRows=" + boundedExpectedLimit
+                                    + " for " + metadata.entityName());
+                        }
+                        if (columnLabels == null) {
+                            columnLabels = extractColumnLabels(resultSet.getMetaData());
+                            if (directRs) {
+                                ordinals = codec.resolveResultSetOrdinals(columnLabels);
+                                versionOrdinal = findVersionOrdinal(columnLabels);
+                            } else {
+                                rowSchema = RowSchema.of(columnLabels);
+                            }
+                        }
+                        if (directRs) {
+                            T entity = codec.fromResultSet(resultSet, ordinals);
+                            com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, entity);
+                            rows.add(new VersionedEntity<>(entity, versionFromResultSet(resultSet, versionOrdinal)));
+                        } else {
+                            Map<String, Object> columns = rowSchema.readRow(resultSet);
+                            T entity = codec.fromColumns(columns);
+                            com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, entity);
+                            rows.add(new VersionedEntity<>(entity, versionFrom(columns)));
+                        }
+                    }
+                    return List.copyOf(rows);
+                }
+            } finally {
+                if (streamPg) {
+                    try { connection.rollback(); } catch (SQLException ignored) { }
+                    try { connection.setAutoCommit(true); } catch (SQLException ignored) { }
+                }
             }
         } catch (SQLException exception) {
             if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata))
@@ -338,6 +364,146 @@ public final class JdbcEntitySourceLoader<T, ID>
             labels[index - 1] = label;
         }
         return labels;
+    }
+
+    private int findVersionOrdinal(String[] columnLabels) {
+        String versionColumn = metadata.versionColumn();
+        if (versionColumn == null || versionColumn.isBlank()) {
+            throw new IllegalStateException("JDBC source loader requires a version column for " + metadata.entityName());
+        }
+        for (int i = 0; i < columnLabels.length; i++) {
+            if (columnLabels[i] != null && columnLabels[i].equalsIgnoreCase(versionColumn)) {
+                return i + 1;
+            }
+        }
+        throw new IllegalStateException(
+                "JDBC source row does not contain version column " + versionColumn
+                        + " for " + metadata.entityName());
+    }
+
+    private long versionFromResultSet(ResultSet resultSet, int versionOrdinal) throws SQLException {
+        Object value = resultSet.getObject(versionOrdinal);
+        if (value == null) {
+            return 1L;
+        }
+        long version;
+        if (value instanceof Number number) {
+            version = number.longValue();
+        } else {
+            try {
+                version = Long.parseLong(String.valueOf(value));
+            } catch (NumberFormatException ignored) {
+                throw invalidVersion(metadata.versionColumn(), value);
+            }
+        }
+        if (version < 0L) {
+            throw invalidVersion(metadata.versionColumn(), value);
+        }
+        return Math.max(1L, version);
+    }
+
+    private static boolean isRealPostgres(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            String product = md == null ? null : md.getDatabaseProductName();
+            return product != null && product.toLowerCase(java.util.Locale.ROOT).contains("postgresql");
+        } catch (SQLException ignored) {
+            return false;
+        }
+    }
+
+    /** O(1) case-insensitive row view sharing one column index per ResultSet (avoids Oracle O(R*C^2)). */
+    static final class RowSchema {
+        private final String[] labels;
+        private final Map<String, Integer> exactIndex;
+        private final Map<String, Integer> lowerIndex;
+
+        private RowSchema(String[] labels, Map<String, Integer> exactIndex, Map<String, Integer> lowerIndex) {
+            this.labels = labels;
+            this.exactIndex = exactIndex;
+            this.lowerIndex = lowerIndex;
+        }
+
+        static RowSchema of(String[] labels) {
+            var exact = java.util.HashMap.<String, Integer>newHashMap(labels.length);
+            var lower = java.util.HashMap.<String, Integer>newHashMap(labels.length);
+            for (int i = 0; i < labels.length; i++) {
+                String label = labels[i];
+                if (label != null) {
+                    exact.put(label, i);
+                    lower.putIfAbsent(label.toLowerCase(java.util.Locale.ROOT), i);
+                }
+            }
+            return new RowSchema(labels, exact, lower);
+        }
+
+        Map<String, Object> readRow(ResultSet rs) throws SQLException {
+            Object[] values = new Object[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                values[i] = rs.getObject(i + 1);
+            }
+            return new IndexedRowMap(this, values);
+        }
+
+        private static final class IndexedRowMap extends java.util.AbstractMap<String, Object> {
+            private final RowSchema schema;
+            private final Object[] values;
+
+            private IndexedRowMap(RowSchema schema, Object[] values) {
+                this.schema = schema;
+                this.values = values;
+            }
+
+            @Override
+            public int size() {
+                return values.length;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                if (!(key instanceof String name)) return false;
+                return schema.exactIndex.containsKey(name)
+                        || schema.lowerIndex.containsKey(name.toLowerCase(java.util.Locale.ROOT));
+            }
+
+            @Override
+            public Object get(Object key) {
+                if (!(key instanceof String name)) return null;
+                Integer idx = schema.exactIndex.get(name);
+                if (idx == null) {
+                    idx = schema.lowerIndex.get(name.toLowerCase(java.util.Locale.ROOT));
+                }
+                return idx == null ? null : values[idx];
+            }
+
+            @Override
+            public java.util.Set<Entry<String, Object>> entrySet() {
+                return new java.util.AbstractSet<>() {
+                    @Override
+                    public int size() {
+                        return values.length;
+                    }
+
+                    @Override
+                    public java.util.Iterator<Entry<String, Object>> iterator() {
+                        return new java.util.Iterator<>() {
+                            private int cursor;
+
+                            @Override
+                            public boolean hasNext() {
+                                return cursor < values.length;
+                            }
+
+                            @Override
+                            public Entry<String, Object> next() {
+                                int i = cursor++;
+                                return new SimpleImmutableEntry<>(schema.labels[i], values[i]);
+                            }
+                        };
+                    }
+                };
+            }
+        }
     }
 
     private LinkedHashMap<String, Object> rowColumns(ResultSet resultSet, String[] labels) throws SQLException {

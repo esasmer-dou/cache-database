@@ -90,9 +90,11 @@ public final class JsonTokenWriter implements AutoCloseable {
         int scope = top();
         if (scope != OBJECT_EMPTY && scope != OBJECT)
             throw new IOException("JSON field name is not allowed in this scope");
-        JsonStrings.validate(name, limits);
+        if (name.length() > limits.maxDocumentChars())
+            throw new IOException("JSON string budget exceeded");
+        int firstSpecial = scanAndValidateString(name);
         if (scope == OBJECT) target.write(',');
-        quoted(name);
+        writeScannedString(name, firstSpecial);
         scopes[size - 1] = NAME;
     }
 
@@ -128,9 +130,11 @@ public final class JsonTokenWriter implements AutoCloseable {
             nullValue();
             return;
         }
-        JsonStrings.validate(value, limits);
+        if (value.length() > limits.maxDocumentChars())
+            throw new IOException("JSON string budget exceeded");
+        int firstSpecial = scanAndValidateString(value);
         beforeValue();
-        quoted(value);
+        writeScannedString(value, firstSpecial);
     }
 
     public void value(Number value) throws IOException {
@@ -140,6 +144,10 @@ public final class JsonTokenWriter implements AutoCloseable {
     void value(Number value, JsonCodecLimits numberLimits) throws IOException {
         if (value == null) {
             nullValue();
+            return;
+        }
+        if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+            value(value.longValue());
             return;
         }
         number(JsonValues.numberToken(value, numberLimits));
@@ -211,35 +219,59 @@ public final class JsonTokenWriter implements AutoCloseable {
         return value >= '0' && value <= '9';
     }
 
-    private void quoted(String value) throws IOException {
-        target.write('"');
-        int plain = 0;
-        for (int i = 0; i < value.length(); i++) {
+    private static int scanAndValidateString(String value) throws IOException {
+        int len = value.length();
+        // Fast single-pass scan: validate surrogates while detecting whether escaping is needed.
+        int firstSpecial = -1;
+        for (int i = 0; i < len; i++) {
             char c = value.charAt(i);
-            String escape =
-                    switch (c) {
-                        case '"' -> "\\\"";
-                        case '\\' -> "\\\\";
-                        case '\b' -> "\\b";
-                        case '\f' -> "\\f";
-                        case '\n' -> "\\n";
-                        case '\r' -> "\\r";
-                        case '\t' -> "\\t";
-                        case '\u2028' -> "\\u2028";
-                        case '\u2029' -> "\\u2029";
-                        default -> null;
-                    };
-            if (escape == null && c >= 32) continue;
-            target.write(value, plain, i - plain);
-            if (escape != null) target.write(escape);
-            else {
-                target.write("\\u00");
-                target.write(HEX.charAt(c >>> 4));
-                target.write(HEX.charAt(c & 15));
+            if (c < 0x20 || c == '"' || c == '\\' || c == '\u2028' || c == '\u2029') {
+                if (firstSpecial < 0) firstSpecial = i;
+            } else if (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE) {
+                if (Character.isHighSurrogate(c)) {
+                    if (++i >= len || !Character.isLowSurrogate(value.charAt(i))) {
+                        throw new IOException("Unpaired Unicode surrogate in JSON string");
+                    }
+                } else {
+                    throw new IOException("Unpaired Unicode surrogate in JSON string");
+                }
+            }
+        }
+        return firstSpecial;
+    }
+
+    private void writeScannedString(String value, int firstSpecial) throws IOException {
+        int len = value.length();
+        target.write('"');
+        if (firstSpecial < 0) {
+            target.write(value);
+            target.write('"');
+            return;
+        }
+        int plain = 0;
+        for (int i = firstSpecial; i < len; i++) {
+            char c = value.charAt(i);
+            if (c >= 32 && c != '"' && c != '\\' && c != '\u2028' && c != '\u2029') continue;
+            if (i > plain) target.write(value, plain, i - plain);
+            switch (c) {
+                case '"' -> target.write("\\\"");
+                case '\\' -> target.write("\\\\");
+                case '\b' -> target.write("\\b");
+                case '\f' -> target.write("\\f");
+                case '\n' -> target.write("\\n");
+                case '\r' -> target.write("\\r");
+                case '\t' -> target.write("\\t");
+                case '\u2028' -> target.write("\\u2028");
+                case '\u2029' -> target.write("\\u2029");
+                default -> {
+                    target.write("\\u00");
+                    target.write(HEX.charAt(c >>> 4));
+                    target.write(HEX.charAt(c & 15));
+                }
             }
             plain = i + 1;
         }
-        target.write(value, plain, value.length() - plain);
+        if (len > plain) target.write(value, plain, len - plain);
         target.write('"');
     }
 

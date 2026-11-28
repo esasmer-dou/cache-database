@@ -26,9 +26,50 @@ import java.util.UUID;
 public final class BinaryPayloadCodec {
     public static final byte MAGIC_0 = (byte) 0xCB;
     public static final byte VERSION_2 = (byte) 0x02;
+    public static final byte VERSION_3_ENVELOPE = (byte) 0x03;
     public static final String STRING_HEADER = "~B2:";
     public static final int MAX_FIELDS = 4096;
     public static final int MAX_WIRE_BYTES = PayloadCompressionCodec.MAX_PAYLOAD_BYTES;
+
+    private static final int POOLED_BYTE_BUF_SIZE = 4096;
+    private static final int POOLED_CHAR_BUF_SIZE = 4096;
+
+    private static final class ScratchHolder {
+        byte[] byteBuf;
+        boolean byteInUse;
+        char[] charBuf;
+        boolean charInUse;
+    }
+
+    private static final ThreadLocal<ScratchHolder> SCRATCH = ThreadLocal.withInitial(ScratchHolder::new);
+
+    private static ScratchHolder tryClaimByteScratch(int minSize) {
+        if (minSize <= POOLED_BYTE_BUF_SIZE && !Thread.currentThread().isVirtual()) {
+            ScratchHolder holder = SCRATCH.get();
+            if (!holder.byteInUse) {
+                holder.byteInUse = true;
+                if (holder.byteBuf == null) {
+                    holder.byteBuf = new byte[POOLED_BYTE_BUF_SIZE];
+                }
+                return holder;
+            }
+        }
+        return null;
+    }
+
+    private static ScratchHolder tryClaimCharScratch(int minSize) {
+        if (minSize <= POOLED_CHAR_BUF_SIZE && !Thread.currentThread().isVirtual()) {
+            ScratchHolder holder = SCRATCH.get();
+            if (!holder.charInUse) {
+                holder.charInUse = true;
+                if (holder.charBuf == null) {
+                    holder.charBuf = new char[POOLED_CHAR_BUF_SIZE];
+                }
+                return holder;
+            }
+        }
+        return null;
+    }
 
     private static final VarHandle INT_LE =
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
@@ -41,7 +82,9 @@ public final class BinaryPayloadCodec {
         return wire != null
                 && wire.length >= 3
                 && wire[0] == MAGIC_0
-                && (wire[1] == VERSION_2 || wire[1] == PayloadCompressionCodec.BINARY_COMPRESSED_MAGIC_1);
+                && (wire[1] == VERSION_2
+                        || wire[1] == VERSION_3_ENVELOPE
+                        || wire[1] == PayloadCompressionCodec.BINARY_COMPRESSED_MAGIC_1);
     }
 
     public static boolean isBinaryString(String encoded) {
@@ -73,6 +116,7 @@ public final class BinaryPayloadCodec {
         private final int fieldCount;
         private final int bitsetOffset;
         private final int bitsetBytes;
+        private ScratchHolder scratchOwner;
         private byte[] buf;
         private int pos;
 
@@ -83,13 +127,15 @@ public final class BinaryPayloadCodec {
             this.fieldCount = fieldCount;
             this.bitsetBytes = (fieldCount + 7) >>> 3;
             int initial = Math.max(32, 4 + bitsetBytes + Math.max(16, estimatedPayloadBytes));
-            this.buf = new byte[Math.min(initial, 65_536)];
+            this.scratchOwner = tryClaimByteScratch(initial);
+            this.buf = scratchOwner != null ? scratchOwner.byteBuf : new byte[Math.min(initial, 65_536)];
             buf[0] = MAGIC_0;
             buf[1] = VERSION_2;
             this.pos = 2;
             writeUnsignedVarInt(fieldCount);
             this.bitsetOffset = this.pos;
             ensureCapacity(bitsetBytes);
+            Arrays.fill(buf, pos, pos + bitsetBytes, (byte) 0);
             this.pos += bitsetBytes;
         }
 
@@ -219,9 +265,8 @@ public final class BinaryPayloadCodec {
         public void writeOffsetDateTime(int ordinal, OffsetDateTime value) {
             if (value == null) return;
             markPresent(ordinal);
-            Instant instant = value.toInstant();
-            writeZigZagLong(instant.getEpochSecond());
-            writeUnsignedVarInt(instant.getNano());
+            writeZigZagLong(value.toEpochSecond());
+            writeUnsignedVarInt(value.getNano());
             writeZigZagInt(value.getOffset().getTotalSeconds());
         }
 
@@ -253,6 +298,64 @@ public final class BinaryPayloadCodec {
         public void writeString(int ordinal, String value) {
             if (value == null) return;
             markPresent(ordinal);
+            int charLen = value.length();
+            if (charLen < 128) {
+                ensureCapacity(1 + charLen);
+                int lenPos = pos;
+                int p = pos + 1;
+                for (int i = 0; i < charLen; i++) {
+                    char c = value.charAt(i);
+                    if (c >= 0x80) {
+                        writeStringUtf8Slow(value, lenPos, p, i, charLen);
+                        return;
+                    }
+                    buf[p++] = (byte) c;
+                }
+                buf[lenPos] = (byte) charLen;
+                pos = p;
+                return;
+            }
+            writeStringLong(value, charLen);
+        }
+
+        private void writeStringUtf8Slow(String value, int lenPos, int p, int i, int charLen) {
+            int start = lenPos + 1;
+            int remaining = charLen - i;
+            // Ensure room for worst-case 3 bytes per remaining char + up to 2 extra varint header bytes.
+            ensureCapacity((p - pos) + remaining * 3 + 2);
+            for (; i < charLen; i++) {
+                char c = value.charAt(i);
+                if (c < 0x80) {
+                    buf[p++] = (byte) c;
+                } else if (c < 0x800) {
+                    buf[p++] = (byte) (0xC0 | (c >>> 6));
+                    buf[p++] = (byte) (0x80 | (c & 0x3F));
+                } else if (Character.isHighSurrogate(c) && i + 1 < charLen) {
+                    int cp = Character.toCodePoint(c, value.charAt(++i));
+                    buf[p++] = (byte) (0xF0 | (cp >>> 18));
+                    buf[p++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
+                    buf[p++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
+                    buf[p++] = (byte) (0x80 | (cp & 0x3F));
+                } else {
+                    buf[p++] = (byte) (0xE0 | (c >>> 12));
+                    buf[p++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+                    buf[p++] = (byte) (0x80 | (c & 0x3F));
+                }
+            }
+            int byteLen = p - start;
+            if (byteLen < 128) {
+                buf[lenPos] = (byte) byteLen;
+                pos = p;
+            } else {
+                int varLen = byteLen < 16_384 ? 2 : 3;
+                System.arraycopy(buf, start, buf, lenPos + varLen, byteLen);
+                pos = lenPos;
+                writeUnsignedVarInt(byteLen);
+                pos += byteLen;
+            }
+        }
+
+        private void writeStringLong(String value, int charLen) {
             long utf8Len = Utf8Length.of(value);
             if (utf8Len > MAX_WIRE_BYTES) {
                 throw new CacheCodecException("String field exceeds wire limit");
@@ -260,14 +363,14 @@ public final class BinaryPayloadCodec {
             int byteLen = (int) utf8Len;
             writeUnsignedVarInt(byteLen);
             ensureCapacity(byteLen);
-            if (byteLen == value.length()) {
+            if (byteLen == charLen) {
                 for (int i = 0; i < byteLen; i++) {
                     buf[pos + i] = (byte) value.charAt(i);
                 }
                 pos += byteLen;
                 return;
             }
-            for (int i = 0; i < value.length(); i++) {
+            for (int i = 0; i < charLen; i++) {
                 char c = value.charAt(i);
                 if (c < 0x80) {
                     buf[pos++] = (byte) c;
@@ -317,7 +420,14 @@ public final class BinaryPayloadCodec {
         }
 
         public byte[] toByteArray() {
-            return pos == buf.length ? buf : Arrays.copyOf(buf, pos);
+            byte[] out = Arrays.copyOf(buf, pos);
+            if (scratchOwner != null) {
+                scratchOwner.byteInUse = false;
+                scratchOwner = null;
+                this.buf = out;
+                this.pos = out.length;
+            }
+            return out;
         }
     }
 
@@ -326,6 +436,7 @@ public final class BinaryPayloadCodec {
         private final int expectedFields;
         private final int wireFieldCount;
         private final int bitsetOffset;
+        private final long lowPresenceMask;
         private int pos;
 
         public Reader(byte[] wire, int expectedFields) {
@@ -350,6 +461,12 @@ public final class BinaryPayloadCodec {
                 throw new CacheCodecException("Truncated BINARY_V2 presence bitset");
             }
             this.bitsetOffset = pos;
+            long mask = 0L;
+            int lowBytes = Math.min(8, bitsetBytes);
+            for (int i = 0; i < lowBytes; i++) {
+                mask |= (buf[pos + i] & 0xFFL) << (i << 3);
+            }
+            this.lowPresenceMask = mask;
             this.pos += bitsetBytes;
         }
 
@@ -365,7 +482,33 @@ public final class BinaryPayloadCodec {
 
         public boolean isPresent(int ordinal) {
             if (ordinal >= wireFieldCount) return false;
+            if (ordinal < 64) return (lowPresenceMask & (1L << ordinal)) != 0L;
             return (buf[bitsetOffset + (ordinal >>> 3)] & (1 << (ordinal & 7))) != 0;
+        }
+
+        public <E extends Enum<E>> E readEnum(int ordinal, E[] constants) {
+            if (!isPresent(ordinal)) return null;
+            int len = readUnsignedVarInt();
+            if (len < 0 || pos + len > buf.length) {
+                throw new CacheCodecException("Truncated enum in BINARY_V2 payload");
+            }
+            int start = pos;
+            pos += len;
+            for (E constant : constants) {
+                String name = constant.name();
+                if (name.length() == len) {
+                    boolean match = true;
+                    for (int i = 0; i < len; i++) {
+                        if ((buf[start + i] & 0xFF) != name.charAt(i)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) return constant;
+                }
+            }
+            String text = new String(buf, start, len, StandardCharsets.UTF_8);
+            throw new CacheCodecException("Unknown enum constant: " + text);
         }
 
         public boolean readPrimitiveBoolean(int ordinal) {
@@ -566,6 +709,7 @@ public final class BinaryPayloadCodec {
      */
     public static final class StringWriter {
         private final int bitsetOffset;
+        private ScratchHolder scratchOwner;
         private char[] buf;
         private int pos;
 
@@ -575,7 +719,8 @@ public final class BinaryPayloadCodec {
             }
             int bitsetChars = (fieldCount + 5) / 6;
             int initial = Math.max(32, 8 + bitsetChars + Math.max(16, estimatedPayloadChars));
-            this.buf = new char[Math.min(initial, 65_536)];
+            this.scratchOwner = tryClaimCharScratch(initial);
+            this.buf = scratchOwner != null ? scratchOwner.charBuf : new char[Math.min(initial, 65_536)];
             buf[0] = '~';
             buf[1] = 'B';
             buf[2] = '2';
@@ -708,9 +853,8 @@ public final class BinaryPayloadCodec {
         public void writeOffsetDateTime(int ordinal, OffsetDateTime value) {
             if (value == null) return;
             markPresent(ordinal);
-            Instant instant = value.toInstant();
-            writeZigZagLong(instant.getEpochSecond());
-            writeUnsignedVarInt(instant.getNano());
+            writeZigZagLong(value.toEpochSecond());
+            writeUnsignedVarInt(value.getNano());
             writeZigZagInt(value.getOffset().getTotalSeconds());
         }
 
@@ -824,9 +968,21 @@ public final class BinaryPayloadCodec {
             buf[pos++] = (char) ('0' + (int) v);
         }
 
+        private String cachedString;
+
         @Override
         public String toString() {
-            return new String(buf, 0, pos);
+            if (cachedString != null) {
+                return cachedString;
+            }
+            String out = new String(buf, 0, pos);
+            cachedString = out;
+            if (scratchOwner != null) {
+                scratchOwner.charInUse = false;
+                scratchOwner = null;
+            }
+            this.buf = null;
+            return out;
         }
     }
 
@@ -840,6 +996,7 @@ public final class BinaryPayloadCodec {
         private final int expectedFields;
         private final int wireFieldCount;
         private final int bitsetOffset;
+        private final long lowPresenceMask;
         private int pos;
 
         public StringReader(String encoded, int expectedFields) {
@@ -861,9 +1018,15 @@ public final class BinaryPayloadCodec {
             if (pos + bitsetChars > length) {
                 throw new CacheCodecException("Truncated ~B2: presence bitset");
             }
+            long mask = 0L;
             for (int i = 0; i < bitsetChars; i++) {
-                decode6(encoded.charAt(pos + i));
+                int bits = decode6(encoded.charAt(pos + i));
+                int shift = i * 6;
+                if (shift < 64) {
+                    mask |= ((long) bits) << shift;
+                }
             }
+            this.lowPresenceMask = mask;
             this.bitsetOffset = pos;
             this.pos += bitsetChars;
         }
@@ -880,8 +1043,24 @@ public final class BinaryPayloadCodec {
 
         public boolean isPresent(int ordinal) {
             if (ordinal >= wireFieldCount) return false;
+            if (ordinal < 60) return (lowPresenceMask & (1L << ordinal)) != 0L;
             int bits = encoded.charAt(bitsetOffset + (ordinal / 6)) - '0';
             return (bits & (1 << (ordinal % 6))) != 0;
+        }
+
+        public <E extends Enum<E>> E readEnum(int ordinal, E[] constants) {
+            if (!isPresent(ordinal)) return null;
+            int charLen = readUnsignedVarInt();
+            requireChars(charLen);
+            int start = pos;
+            pos += charLen;
+            for (E constant : constants) {
+                String name = constant.name();
+                if (name.length() == charLen && encoded.regionMatches(start, name, 0, charLen)) {
+                    return constant;
+                }
+            }
+            throw new CacheCodecException("Unknown enum constant: " + encoded.substring(start, start + charLen));
         }
 
         public boolean readPrimitiveBoolean(int ordinal) {

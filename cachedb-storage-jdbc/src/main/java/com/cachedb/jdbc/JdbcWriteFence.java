@@ -48,9 +48,13 @@ public final class JdbcWriteFence {
     private final Provider provider;
     private final int timeout;
     private final Map<String, String> tableScopes = new ConcurrentHashMap<>();
+    private final Map<Connection, VerifiedConnectionContext> verifiedPhysicalContexts =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     private final ReentrantLock initializationLock = new ReentrantLock();
     private volatile boolean initialized;
     private String initializedContext;
+
+    private record VerifiedConnectionContext(String catalog, String context) {}
 
     public JdbcWriteFence(
             DataSource source, EntityRegistry registry, Provider provider, int timeout) {
@@ -187,7 +191,7 @@ public final class JdbcWriteFence {
             boolean coalesce) throws SQLException {
         if (connection.getAutoCommit())
             throw new SQLException("Write fence requires the business transaction", "CDB03");
-        if (!initialized || !Objects.equals(initializedContext, context(connection)))
+        if (!initialized || !Objects.equals(initializedContext, resolvedContext(connection)))
             throw new SQLException(
                     "Initialize the write fence for this datasource's fixed catalog/schema before"
                             + " writing",
@@ -217,10 +221,17 @@ public final class JdbcWriteFence {
                 entry.candidate = operation;
         }
         ArrayList<Entry> sorted = new ArrayList<>(entries.values());
-        if (!hasPatch && provider == Provider.POSTGRES && coalesce) {
-            for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE)
-                claimPostgres(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size())));
-            return identities.values().stream().filter(entry -> entry.changed).map(entry -> entry.candidate).toList();
+        if (!hasPatch && coalesce) {
+            if (provider == Provider.POSTGRES) {
+                for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE)
+                    claimPostgres(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size())));
+                return identities.values().stream().filter(entry -> entry.changed).map(entry -> entry.candidate).toList();
+            }
+            if (provider == Provider.MSSQL && isRealSqlServer(connection)) {
+                for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE)
+                    claimMssqlOpenJson(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size())));
+                return identities.values().stream().filter(entry -> entry.changed).map(entry -> entry.candidate).toList();
+            }
         }
         for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE) {
             List<Entry> chunk = sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size()));
@@ -276,6 +287,10 @@ public final class JdbcWriteFence {
 
     private void seed(Connection connection, List<Entry> entries) throws SQLException {
         if (provider == Provider.ORACLE) {
+            if (entries.size() > 1 && isRealOracle(connection)) {
+                seedOracleJsonTable(connection, entries);
+                return;
+            }
             // Catch only a duplicate seed, not a business-table constraint violation.
             String item =
                     "BEGIN INSERT INTO "
@@ -320,7 +335,78 @@ public final class JdbcWriteFence {
         }
     }
 
+    private static final String CLAIM_POSTGRES_UNNEST_SQL =
+            "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) "
+                    + "SELECT CAST(v.k AS CHAR(64)), v.i, v.v, v.d FROM UNNEST(?::text[], ?::text[], ?::bigint[], ?::smallint[]) AS v(k,i,v,d) "
+                    + "ON CONFLICT (fence_key) DO UPDATE SET "
+                    + "entity_version=CASE WHEN " + TABLE + ".identity_value=EXCLUDED.identity_value "
+                    + "THEN EXCLUDED.entity_version ELSE " + TABLE + ".entity_version END, "
+                    + "deleted=CASE WHEN " + TABLE + ".identity_value=EXCLUDED.identity_value "
+                    + "THEN EXCLUDED.deleted ELSE " + TABLE + ".deleted END "
+                    + "WHERE NOT (" + TABLE + ".identity_value=EXCLUDED.identity_value) OR "
+                    + TABLE + ".entity_version IS NULL OR EXCLUDED.entity_version>" + TABLE + ".entity_version OR "
+                    + "(EXCLUDED.entity_version=" + TABLE + ".entity_version AND EXCLUDED.deleted>" + TABLE + ".deleted) "
+                    + "RETURNING fence_key,identity_value";
+
+    private static final String CLAIM_MSSQL_OPENJSON_SQL =
+            "MERGE " + TABLE + " WITH (HOLDLOCK) AS t "
+                    + "USING (SELECT k, i, v, d FROM OPENJSON(?) WITH ("
+                    + "k CHAR(64) '$.k', i NVARCHAR(MAX) '$.i', v BIGINT '$.v', d SMALLINT '$.d')) AS s "
+                    + "ON t.fence_key = s.k "
+                    + "WHEN NOT MATCHED THEN INSERT (fence_key,identity_value,entity_version,deleted) VALUES (s.k,s.i,s.v,s.d) "
+                    + "WHEN MATCHED AND (t.identity_value <> s.i OR t.entity_version IS NULL OR s.v > t.entity_version "
+                    + "OR (s.v = t.entity_version AND s.d > t.deleted)) THEN UPDATE SET "
+                    + "entity_version = CASE WHEN t.identity_value = s.i THEN s.v ELSE t.entity_version END, "
+                    + "deleted = CASE WHEN t.identity_value = s.i THEN s.d ELSE t.deleted END "
+                    + "OUTPUT inserted.fence_key, inserted.identity_value;";
+
+    private static final String SEED_ORACLE_JSON_TABLE_SQL =
+            "MERGE INTO " + TABLE + " t "
+                    + "USING (SELECT k, i FROM JSON_TABLE(?, '$[*]' COLUMNS ("
+                    + "k VARCHAR2(64) PATH '$.k', i CLOB PATH '$.i'))) s "
+                    + "ON (t.fence_key = s.k) "
+                    + "WHEN NOT MATCHED THEN INSERT (fence_key,identity_value,entity_version,deleted) VALUES (s.k,s.i,NULL,0)";
+
     private void claimPostgres(Connection connection, List<Entry> entries) throws SQLException {
+        if (entries.size() > 1 && isRealPostgres(connection)) {
+            int n = entries.size();
+            String[] keys = new String[n];
+            String[] idents = new String[n];
+            Long[] versions = new Long[n];
+            Short[] deleted = new Short[n];
+            Map<String, Entry> byKey = HashMap.newHashMap(n);
+            for (int i = 0; i < n; i++) {
+                Entry entry = entries.get(i);
+                byKey.put(entry.key, entry);
+                keys[i] = entry.key;
+                idents[i] = entry.identity;
+                versions[i] = entry.candidate.version();
+                deleted[i] = (short) (entry.candidate.type() == OperationType.DELETE ? 1 : 0);
+            }
+            java.sql.Array kArr = connection.createArrayOf("text", keys);
+            java.sql.Array iArr = connection.createArrayOf("text", idents);
+            java.sql.Array vArr = connection.createArrayOf("int8", versions);
+            java.sql.Array dArr = connection.createArrayOf("int2", deleted);
+            try (PreparedStatement statement = prepare(connection, CLAIM_POSTGRES_UNNEST_SQL)) {
+                statement.setArray(1, kArr);
+                statement.setArray(2, iArr);
+                statement.setArray(3, vArr);
+                statement.setArray(4, dArr);
+                try (ResultSet result = statement.executeQuery()) {
+                    while (result.next()) {
+                        Entry entry = byKey.get(result.getString(1));
+                        if (entry == null || !entry.identity.equals(result.getString(2))) throw collision();
+                        entry.changed = true;
+                    }
+                }
+            } finally {
+                freeQuietly(kArr);
+                freeQuietly(iArr);
+                freeQuietly(vArr);
+                freeQuietly(dArr);
+            }
+            return;
+        }
         String rows = String.join(",", java.util.Collections.nCopies(entries.size(), "(?,?,?,?)"));
         String equal = TABLE + ".identity_value=EXCLUDED.identity_value";
         String sql = "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) VALUES " + rows
@@ -330,7 +416,7 @@ public final class JdbcWriteFence {
                 + TABLE + ".entity_version IS NULL OR EXCLUDED.entity_version>" + TABLE + ".entity_version OR "
                 + "(EXCLUDED.entity_version=" + TABLE + ".entity_version AND EXCLUDED.deleted>" + TABLE + ".deleted)"
                 + " RETURNING fence_key,identity_value";
-        Map<String, Entry> byKey = new HashMap<>();
+        Map<String, Entry> byKey = HashMap.newHashMap(entries.size());
         try (PreparedStatement statement = prepare(connection, sql)) {
             int parameter = 1;
             for (Entry entry : entries) {
@@ -347,6 +433,83 @@ public final class JdbcWriteFence {
                     entry.changed = true;
                 }
             }
+        }
+    }
+
+    private void claimMssqlOpenJson(Connection connection, List<Entry> entries) throws SQLException {
+        StringBuilder json = new StringBuilder(entries.size() * 128 + 2);
+        json.append('[');
+        Map<String, Entry> byKey = HashMap.newHashMap(entries.size());
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            byKey.put(entry.key, entry);
+            if (i > 0) json.append(',');
+            json.append("{\"k\":");
+            appendJsonString(json, entry.key);
+            json.append(",\"i\":");
+            appendJsonString(json, entry.identity);
+            json.append(",\"v\":").append(entry.candidate.version())
+                    .append(",\"d\":").append(entry.candidate.type() == OperationType.DELETE ? 1 : 0).append('}');
+        }
+        json.append(']');
+        try (PreparedStatement statement = prepare(connection, CLAIM_MSSQL_OPENJSON_SQL)) {
+            statement.setString(1, json.toString());
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    Entry entry = byKey.get(result.getString(1));
+                    if (entry == null || !entry.identity.equals(result.getString(2))) throw collision();
+                    entry.changed = true;
+                }
+            }
+        }
+    }
+
+    private void seedOracleJsonTable(Connection connection, List<Entry> entries) throws SQLException {
+        StringBuilder json = new StringBuilder(entries.size() * 112 + 2);
+        json.append('[');
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            if (i > 0) json.append(',');
+            json.append("{\"k\":");
+            appendJsonString(json, entry.key);
+            json.append(",\"i\":");
+            appendJsonString(json, entry.identity);
+            json.append('}');
+        }
+        json.append(']');
+        try (PreparedStatement statement = prepare(connection, SEED_ORACLE_JSON_TABLE_SQL)) {
+            statement.setString(1, json.toString());
+            statement.executeUpdate();
+        }
+    }
+
+    private static void appendJsonString(StringBuilder out, String value) {
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        out.append('"');
+    }
+
+    private static void freeQuietly(java.sql.Array array) {
+        if (array != null) {
+            try { array.free(); } catch (SQLException | UnsupportedOperationException ignored) { }
         }
     }
 
@@ -445,6 +608,52 @@ public final class JdbcWriteFence {
         return value.startsWith("\"") && value.endsWith("\"")
                 ? value.substring(1, value.length() - 1).replace("\"\"", "\"")
                 : value.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private String resolvedContext(Connection connection) throws SQLException {
+        Connection physical = physicalConnection(connection);
+        if (physical != null && isRealDriverConnection(physical)) {
+            String catalog = Objects.toString(connection.getCatalog(), "");
+            VerifiedConnectionContext cached = verifiedPhysicalContexts.get(physical);
+            if (cached != null && catalog.equals(cached.catalog())) {
+                return cached.context();
+            }
+            String live = catalog + '\u001f' + Objects.toString(connection.getSchema(), "");
+            verifiedPhysicalContexts.put(physical, new VerifiedConnectionContext(catalog, live));
+            return live;
+        }
+        return context(connection);
+    }
+
+    private static Connection physicalConnection(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            return md == null ? null : md.getConnection();
+        } catch (SQLException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isRealDriverConnection(Connection physical) {
+        String name = physical.getClass().getName();
+        return name.startsWith("org.postgresql.")
+                || name.startsWith("com.microsoft.sqlserver.")
+                || name.startsWith("oracle.jdbc.");
+    }
+
+    private static boolean isRealPostgres(Connection connection) {
+        Connection physical = physicalConnection(connection);
+        return physical != null && physical.getClass().getName().startsWith("org.postgresql.");
+    }
+
+    private static boolean isRealSqlServer(Connection connection) {
+        Connection physical = physicalConnection(connection);
+        return physical != null && physical.getClass().getName().startsWith("com.microsoft.sqlserver.");
+    }
+
+    private static boolean isRealOracle(Connection connection) {
+        Connection physical = physicalConnection(connection);
+        return physical != null && physical.getClass().getName().startsWith("oracle.jdbc.");
     }
 
     private static String context(Connection connection) throws SQLException {

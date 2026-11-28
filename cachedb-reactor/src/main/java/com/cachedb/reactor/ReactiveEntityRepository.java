@@ -28,7 +28,11 @@ public final class ReactiveEntityRepository<T, ID> {
     }
 
     public Mono<T> findById(ID id) {
-        return call(() -> delegate.findByIdAsync(id)).flatMap(Mono::justOrEmpty);
+        return call(() -> delegate.findByIdAsync(id)).handle((optional, sink) -> {
+            if (optional.isPresent()) {
+                sink.next(optional.get());
+            }
+        });
     }
     public Mono<HotLookup<T>> findHotById(ID id) {
         return call(() -> delegate.findHotByIdAsync(id));
@@ -38,7 +42,7 @@ public final class ReactiveEntityRepository<T, ID> {
         var copy = AsyncRepositoryBounds.copy(ids, QuerySpec.MAX_LIMIT);
         return call(() -> delegate.findAllAsync(copy)).flatMapMany(rows -> {
             if (rows.size() > copy.size()) return Flux.error(new IllegalStateException("Async bulk result limit exceeded"));
-            return Flux.fromIterable(rows);
+            return rows.isEmpty() ? Flux.empty() : Flux.fromIterable(rows);
         });
     }
     public Mono<T> save(T entity) { return call(() -> delegate.saveAsync(entity)); }
@@ -47,7 +51,7 @@ public final class ReactiveEntityRepository<T, ID> {
         Objects.requireNonNull(spec, "spec");
         return call(() -> delegate.queryAsync(spec)).flatMapMany(rows -> {
             if (rows.size() > spec.limit()) return Flux.error(new IllegalStateException("Async query result limit exceeded"));
-            return Flux.fromIterable(rows);
+            return rows.isEmpty() ? Flux.empty() : Flux.fromIterable(rows);
         });
     }
     public Mono<AggregateResult> aggregate(AggregateSpec spec) {

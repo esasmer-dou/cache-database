@@ -38,14 +38,17 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
 
     @Override
     public boolean binaryWireCodec() {
-        return version == 1 && delegate.binaryWireCodec();
+        return delegate.binaryWireCodec();
     }
 
     @Override
     public byte[] toWireBytes(T entity) {
-        if (binaryWireCodec()) {
+        if (delegate.binaryWireCodec()) {
             byte[] raw = delegate.toWireBytes(entity);
             if (raw == null) return null;
+            if (version > 1) {
+                raw = wrapBinaryVersionEnvelope(version, raw);
+            }
             return PayloadCompressionCodec.compressBytesIfBeneficial(raw, threshold);
         }
         String text = toRedisValue(entity);
@@ -55,11 +58,54 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
     @Override
     public T fromWireBytes(byte[] wire) {
         if (wire == null) throw new CacheCodecException("Null entity payload");
-        if (binaryWireCodec() && BinaryPayloadCodec.isBinaryFrame(wire)) {
+        if (delegate.binaryWireCodec() && BinaryPayloadCodec.isBinaryFrame(wire)) {
             byte[] raw = PayloadCompressionCodec.decompressBytesIfNeeded(wire, PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
-            return delegate.fromWireBytes(raw);
+            if (raw.length >= 4 && raw[0] == BinaryPayloadCodec.MAGIC_0
+                    && raw[1] == BinaryPayloadCodec.VERSION_3_ENVELOPE) {
+                int idx = 2;
+                int from = 0;
+                int shift = 0;
+                while (true) {
+                    if (idx >= raw.length || shift > 28) {
+                        throw new CacheCodecException("Malformed binary schema version header");
+                    }
+                    int b = raw[idx++] & 0xFF;
+                    from |= (b & 0x7F) << shift;
+                    if ((b & 0x80) == 0) break;
+                    shift += 7;
+                }
+                if (from < 1) throw new CacheCodecException("Invalid schema version");
+                if (from > version) throw new CacheCodecException("Future payload schema is not supported by this reader");
+                byte[] inner = java.util.Arrays.copyOfRange(raw, idx, raw.length);
+                if (from == version) {
+                    return delegate.fromWireBytes(inner);
+                }
+                return fromRedisValue("~v" + from + ':' + new String(inner, StandardCharsets.UTF_8));
+            }
+            if (version == 1) {
+                return delegate.fromWireBytes(raw);
+            }
+            throw new CacheCodecException("Unversioned binary payload cannot bypass schema upcaster for v" + version);
         }
         return fromRedisValue(new String(wire, StandardCharsets.UTF_8));
+    }
+
+    private static byte[] wrapBinaryVersionEnvelope(int schemaVersion, byte[] inner) {
+        int v = schemaVersion;
+        int varLen = 1;
+        while ((v >>>= 7) != 0) varLen++;
+        byte[] framed = new byte[2 + varLen + inner.length];
+        framed[0] = BinaryPayloadCodec.MAGIC_0;
+        framed[1] = BinaryPayloadCodec.VERSION_3_ENVELOPE;
+        int pos = 2;
+        v = schemaVersion;
+        while ((v & ~0x7F) != 0) {
+            framed[pos++] = (byte) ((v & 0x7F) | 0x80);
+            v >>>= 7;
+        }
+        framed[pos++] = (byte) v;
+        System.arraycopy(inner, 0, framed, pos, inner.length);
+        return framed;
     }
 
     @Override
@@ -139,6 +185,11 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
         return delegate.sourceColumnsFromQueued(id, queued);
     }
     public T fromColumns(Map<String, Object> columns) { return delegate.fromColumns(columns); }
+    @Override public boolean directResultSetAccess() { return !encryptedMapping() && delegate.directResultSetAccess(); }
+    @Override public int[] resolveResultSetOrdinals(String[] columnLabels) { return delegate.resolveResultSetOrdinals(columnLabels); }
+    @Override public T fromResultSet(java.sql.ResultSet resultSet, int[] ordinals) throws java.sql.SQLException {
+        return delegate.fromResultSet(resultSet, ordinals);
+    }
     public boolean directColumnAccess() { return delegate.directColumnAccess(); }
     public Object entityColumnValue(T entity, String column) { return delegate.entityColumnValue(entity, column); }
     public Object columnValue(Map<String, Object> columns, String column) { return delegate.columnValue(columns, column); }

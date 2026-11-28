@@ -4,13 +4,14 @@
 
 Yayımlanan tüm CacheDB paketlerine kimlik doğrulaması gerektirmeyen genel Maven deposundan (`https://esasmer-dou.github.io/cache-database/maven2`) ve [GitHub Sürümleri](https://github.com/esasmer-dou/cache-database/releases) sayfasındaki dağıtım arşivlerinden ulaşabilirsiniz.
 
-- **Java 21+ uygulamaları:** **`0.19.x`** sürüm hattını kullanın (güncel sürüm: **[0.19.3](releases/v0.19.3.md)**). Ayrıntılar için [0.19 Geçiş Rehberi](upgrading-to-0.19.md) sayfasına bakın.
+- **Java 21+ uygulamaları:** **`0.19.x`** sürüm hattını kullanın (güncel sürüm: **[0.19.4](releases/v0.19.4.md)**). Ayrıntılar için [0.19 Geçiş Rehberi](upgrading-to-0.19.md) sayfasına bakın.
 - **Java 17 uygulamaları:** `0.18.x` bakım hattındaki **[0.18.1](releases/v0.18.1.md)** sürümünü kullanın.
 
 ## Sürümler
 
 | Sürüm | Tarih | Java | Öne Çıkanlar |
 | --- | --- | --- | --- |
+| **[0.19.4](releases/v0.19.4.md)** | 2026-11-28 | 21+ | Kilitsiz Copy-On-Write registry, doğrudan JDBC `fromResultSet` okuması, 3× daha yoğun decoded-only L1 yakın önbellek, sıfır-CAS `BinaryPayloadCodec`, sorgu kapsamlı indeks planlama (-%81 RTT), toplu çok-kiracılı guard ve SQL yazıcıları, pipeline write-behind onayları, ikili `SnapshotSpool` ve `ProjectionSchema` null-alan düzeltmesi |
 | **[0.19.3](releases/v0.19.3.md)** | 2026-11-28 | 21+ | Özel `JedisPooled`/`JedisCluster` alt sınıf `eval` sarmalayıcıları için `EVALSHA` uyumu ve tek geçişli `@CacheEncrypted` `~E1:` zarf başlığı korunumu |
 | **[0.19.2](releases/v0.19.2.md)** | 2026-11-28 | 21+ | Kompakt `BINARY_V2` ikili codec'ler, sıfır tahsisli kolon erişimi, kilitsiz L1 yakın önbellek ve telemetri, havuzlu sıkıştırma ve tek geçişli `@CacheEncrypted` yazmaları, tembel `Window<T>` imleçleri, Redis `EVALSHA`/pipeline ve toplu JDBC/PostgreSQL yazma çitleri |
 | **[0.19.1](releases/v0.19.1.md)** | 2026-11-28 | 21+ | Dilsel yerel ayarlarda Oracle `NLSSORT=BINARY` keyset sayfalama düzeltmesi, çoklu JDK 21 JFR taşınabilirliği (HotSpot/OpenJ9) ve üç sağlayıcıda `StockDashboard` okuma modeli örnekleri |

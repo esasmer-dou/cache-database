@@ -1,6 +1,6 @@
 {
   "info": {
-    "name": "CacheDB 0.19.3 postgresql stock dashboard",
+    "name": "CacheDB 0.19.4 postgresql stock dashboard",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "description": "Explicit SQL refresh and tenant-isolated Redis COUNT/FACET inspection. Disposable demo only. Run refresh then fresh immediately; no automatic retries."
   },

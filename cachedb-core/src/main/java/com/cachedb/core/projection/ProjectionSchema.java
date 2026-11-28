@@ -69,10 +69,10 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
         BinaryPayloadCodec.Reader reader = BinaryPayloadCodec.reader(wire, count);
         String[] values = new String[count];
         boolean[] present = new boolean[count];
+        java.util.Arrays.fill(present, true);
         for (int i = 0; i < count; i++) {
             if (reader.isPresent(i)) {
                 values[i] = reader.readString(i);
-                present[i] = true;
             }
         }
         reader.finish();
@@ -99,10 +99,10 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
         BinaryPayloadCodec.StringReader reader = BinaryPayloadCodec.stringReader(encoded, count);
         String[] values = new String[count];
         boolean[] present = new boolean[count];
+        java.util.Arrays.fill(present, true);
         for (int i = 0; i < count; i++) {
             if (reader.isPresent(i)) {
                 values[i] = reader.readString(i);
-                present[i] = true;
             }
         }
         reader.finish();

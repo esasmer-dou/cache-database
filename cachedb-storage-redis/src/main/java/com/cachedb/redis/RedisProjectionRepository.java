@@ -219,32 +219,41 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                 cacheHotQuery(hotQueryCacheKey, result);
                 return result;
             }
-            boolean sortedIndexScan =
-                    readRuntime.queryIndexManager().supportsSortedIndexScan(querySpec);
-            boolean primarySortedScan =
-                    !sortedIndexScan
-                            && readRuntime
-                                    .queryIndexManager()
-                                    .shouldUsePrimarySortedScan(querySpec);
-            List<String> candidateIds =
-                    sortedIndexScan
-                            ? readRuntime.queryIndexManager().resolveSortedIds(querySpec)
-                            : (primarySortedScan
-                                    ? readRuntime
-                                            .queryIndexManager()
-                                            .resolvePrimarySortedIds(querySpec)
-                                    : readRuntime
-                                            .queryIndexManager()
-                                            .resolveCandidateIds(querySpec));
-            boolean completeSortOrderResolved =
-                    primarySortedScan
-                            && readRuntime
-                                    .queryIndexManager()
-                                    .resolvesCompleteSortOrder(querySpec, candidateIds.size());
-            boolean requiresResidualEvaluation =
-                    !readRuntime.queryIndexManager().fullyIndexed(querySpec.rootGroup());
-            boolean requiresInMemorySort =
-                    !querySpec.sorts().isEmpty() && !sortedIndexScan && !completeSortOrderResolved;
+            boolean sortedIndexScan;
+            boolean primarySortedScan;
+            List<String> candidateIds;
+            boolean completeSortOrderResolved;
+            boolean requiresResidualEvaluation;
+            boolean requiresInMemorySort;
+            try (var indexScope = readRuntime.queryIndexManager().openQueryScope()) {
+                sortedIndexScan = readRuntime.queryIndexManager().supportsSortedIndexScan(querySpec);
+                primarySortedScan =
+                        !sortedIndexScan
+                                && readRuntime.queryIndexManager().shouldUsePrimarySortedScan(querySpec);
+                candidateIds =
+                        sortedIndexScan
+                                ? readRuntime.queryIndexManager().resolveSortedIds(querySpec)
+                                : (primarySortedScan
+                                        ? readRuntime
+                                                .queryIndexManager()
+                                                .resolvePrimarySortedIds(querySpec)
+                                        : readRuntime
+                                                .queryIndexManager()
+                                                .resolveCandidateIds(querySpec));
+                completeSortOrderResolved =
+                        primarySortedScan
+                                && readRuntime
+                                        .queryIndexManager()
+                                        .resolvesCompleteSortOrder(querySpec, candidateIds.size());
+                requiresResidualEvaluation =
+                        !readRuntime.queryIndexManager().fullyIndexed(querySpec.rootGroup());
+                requiresInMemorySort =
+                        !querySpec.sorts().isEmpty() && !sortedIndexScan && !completeSortOrderResolved;
+            } catch (RuntimeException exception) {
+                throw exception;
+            } catch (Exception impossible) {
+                throw new IllegalStateException(impossible);
+            }
 
             if (candidateIds.isEmpty()) {
                 List<P> warmed =
@@ -528,6 +537,7 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                 new IdentityHashMap<>(Math.max(16, resolved.size()));
         boolean requiresResidualEvaluation =
                 !readRuntime.queryIndexManager().fullyIndexed(querySpec.rootGroup());
+        boolean directAccess = readRuntime.codec().directColumnAccess();
         for (String candidateId : candidateIds) {
             P projection = resolved.get(candidateId);
             if (projection == null) {
@@ -535,9 +545,13 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             }
             boolean matches = true;
             if (requiresResidualEvaluation) {
-                Map<String, Object> columns = readRuntime.codec().toColumns(projection);
-                resolvedColumns.put(projection, columns);
-                matches = queryEvaluator.matches(columns, querySpec.rootGroup());
+                if (directAccess) {
+                    matches = queryEvaluator.matches(projection, readRuntime.codec(), querySpec.rootGroup());
+                } else {
+                    Map<String, Object> columns = readRuntime.codec().toColumns(projection);
+                    resolvedColumns.put(projection, columns);
+                    matches = queryEvaluator.matches(columns, querySpec.rootGroup());
+                }
             }
             if (matches) {
                 projections.add(projection);
@@ -547,18 +561,24 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         readRuntime.queryIndexManager().observe(querySpec, projections.size());
 
         if (!querySpec.sorts().isEmpty() && !sortedIndexScan) {
-            Map<P, Map<String, Object>> sortColumns =
-                    new IdentityHashMap<>(Math.max(projections.size(), resolvedColumns.size()));
-            sortColumns.putAll(resolvedColumns);
-            for (P projection : projections) {
-                sortColumns.computeIfAbsent(projection, readRuntime.codec()::toColumns);
+            if (directAccess) {
+                java.util.Comparator<P>[] comparators = buildDirectComparators(querySpec.sorts());
+                projections.sort((left, right) -> compareWithComparators(left, right, comparators));
+            } else {
+                Map<P, Map<String, Object>> sortColumns =
+                        new IdentityHashMap<>(Math.max(projections.size(), resolvedColumns.size()));
+                sortColumns.putAll(resolvedColumns);
+                for (P projection : projections) {
+                    sortColumns.computeIfAbsent(projection, readRuntime.codec()::toColumns);
+                }
+                java.util.Comparator<Map<String, Object>>[] comparators = buildMapComparators(querySpec.sorts());
+                projections.sort(
+                        (left, right) ->
+                                compareWithComparators(
+                                        sortColumns.get(left),
+                                        sortColumns.get(right),
+                                        comparators));
             }
-            projections.sort(
-                    (left, right) ->
-                            compareBySorts(
-                                    sortColumns.get(left),
-                                    sortColumns.get(right),
-                                    querySpec.sorts()));
         }
 
         if (sortedIndexScan) {
@@ -659,13 +679,45 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         if (projections == null || projections.isEmpty()) {
             return;
         }
-        if (refreshRuntime.binding().projection().refreshMode().isAsync()) {
-            try { refreshRuntime.upsertBatch(projections); } catch (RuntimeException ignored) { }
-            return;
+        try {
+            refreshRuntime.upsertBatch(projections);
+        } catch (RuntimeException ignored) {
+            if (!refreshRuntime.binding().projection().refreshMode().isAsync()) {
+                for (P projection : projections) {
+                    warmProjection(projection);
+                }
+            }
         }
-        for (P projection : projections) {
-            warmProjection(projection);
+    }
+
+    @SuppressWarnings("unchecked")
+    private java.util.Comparator<P>[] buildDirectComparators(List<QuerySort> sorts) {
+        java.util.Comparator<P>[] comparators = new java.util.Comparator[sorts.size()];
+        var codec = readRuntime.codec();
+        for (int i = 0; i < sorts.size(); i++) {
+            QuerySort sort = sorts.get(i);
+            comparators[i] = (left, right) -> queryEvaluator.compareColumns(left, right, codec, sort);
         }
+        return comparators;
+    }
+
+    @SuppressWarnings("unchecked")
+    private java.util.Comparator<Map<String, Object>>[] buildMapComparators(List<QuerySort> sorts) {
+        java.util.Comparator<Map<String, Object>>[] comparators = new java.util.Comparator[sorts.size()];
+        for (int i = 0; i < sorts.size(); i++) {
+            comparators[i] = queryEvaluator.comparator(sorts.get(i));
+        }
+        return comparators;
+    }
+
+    private static <X> int compareWithComparators(X left, X right, java.util.Comparator<X>[] comparators) {
+        for (java.util.Comparator<X> comparator : comparators) {
+            int result = comparator.compare(left, right);
+            if (result != 0) {
+                return result;
+            }
+        }
+        return 0;
     }
 
     private int compareBySorts(

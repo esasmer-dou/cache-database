@@ -308,13 +308,20 @@ public final class RedisPageCacheManager<T, ID> {
     }
 
     public void removeEntity(ID id) {
-        if (!queryIndexManager.hasCompositeSortIndexes()) { removeEntityUnfenced(id); return; }
-        queryIndexManager.withCompositeMutation(() -> { removeEntityUnfenced(id); return null; });
+        if (!queryIndexManager.hasCompositeSortIndexes()) { removeEntityUnfenced(id, true); return; }
+        queryIndexManager.withCompositeMutation(() -> { removeEntityUnfenced(id, true); return null; });
     }
 
-    private void removeEntityUnfenced(ID id) {
+    void removeEntityAfterKeyDeleted(ID id) {
+        if (!queryIndexManager.hasCompositeSortIndexes()) { removeEntityUnfenced(id, false); return; }
+        queryIndexManager.withCompositeMutation(() -> { removeEntityUnfenced(id, false); return null; });
+    }
+
+    private void removeEntityUnfenced(ID id, boolean deleteEntityKey) {
         recentTouches.forget(id);
-        jedis.commands().del(keyStrategy.entityKey(metadata.redisNamespace(), id));
+        if (deleteEntityKey) {
+            jedis.commands().del(keyStrategy.entityKey(metadata.redisNamespace(), id));
+        }
         hotSetManager.remove(metadata.redisNamespace(), id);
         removeTenantMembership(id);
         queryIndexManager.removeById(id);

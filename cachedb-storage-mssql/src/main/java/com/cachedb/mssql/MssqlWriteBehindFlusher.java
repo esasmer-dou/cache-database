@@ -158,6 +158,11 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             @Override
             public void apply(Connection connection) throws SQLException {
                 if (options.restoreLockTimeoutAfterTransaction()) {
+                    if (isRealSqlServer(connection)) {
+                        previousTimeout = swapLockTimeout(connection, options.lockTimeoutMillis());
+                        restore = true;
+                        return;
+                    }
                     previousTimeout = currentLockTimeout(connection);
                     restore = true;
                 }
@@ -205,6 +210,8 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         QueuedWriteOperation template = operations.get(startIndex);
         String sql = dialect.deleteSql(template);
         PreparedStatement statement = statements.get(sql);
+        String idType = JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn());
+        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType);
         int index = startIndex;
         while (index < operations.size()) {
             QueuedWriteOperation operation = operations.get(index);
@@ -213,7 +220,8 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 break;
             }
             statement.clearParameters();
-            bindDelete(statement, operation);
+            JdbcWriteBehindSupport.bindTypedValue(statement, 1, operation.id(), idKind);
+            statement.setLong(2, operation.version());
             statement.addBatch();
             index++;
         }
@@ -246,13 +254,9 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         List<Map.Entry<String, String>> templateEntries = entries(template);
         String updateSql = dialect.updateSql(template, templateEntries);
         String insertSql = dialect.insertSql(template, templateEntries);
-        int paramsPerRow = Math.max(2, templateEntries.size() + 1);
+        // currentVersionsSql binds only 2 parameters per unresolved row (ordinal, id).
         int maxProbeRows =
-                Math.max(
-                        1,
-                        Math.min(
-                                MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT / 2,
-                                (MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT - 10) / paramsPerRow));
+                Math.max(1, (MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT - 10) / 2);
         ArrayList<QueuedWriteOperation> batch = new ArrayList<>();
         Set<String> identities = new HashSet<>();
 
@@ -262,9 +266,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             if (candidate.type() != OperationType.UPSERT) {
                 break;
             }
-            List<Map.Entry<String, String>> candidateEntries = entries(candidate);
-            if (!dialect.updateSql(candidate, candidateEntries).equals(updateSql)
-                    || !dialect.insertSql(candidate, candidateEntries).equals(insertSql)) {
+            if (!sameWriteShape(template, candidate)) {
                 break;
             }
             String identity = candidate.entityName() + '\u001F' + candidate.id();
@@ -275,10 +277,28 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             index++;
         }
 
+        ArrayList<String> updateColNames = new ArrayList<>(templateEntries.size());
+        for (Map.Entry<String, String> entry : templateEntries) {
+            if (!entry.getKey().equals(template.idColumn())) {
+                updateColNames.add(entry.getKey());
+            }
+        }
+        JdbcWriteBehindSupport.ColumnKind[] updateKinds =
+                JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, updateColNames);
+        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(
+                JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn()));
+
         PreparedStatement updateStatement = statements.get(updateSql);
         for (QueuedWriteOperation operation : batch) {
             updateStatement.clearParameters();
-            bindUpdate(updateStatement, operation, entries(operation));
+            int parameterIndex = 1;
+            Map<String, String> cols = operation.columns();
+            for (int c = 0; c < updateColNames.size(); c++) {
+                JdbcWriteBehindSupport.bindTypedValue(
+                        updateStatement, parameterIndex++, cols.get(updateColNames.get(c)), updateKinds[c]);
+            }
+            JdbcWriteBehindSupport.bindTypedValue(updateStatement, parameterIndex++, operation.id(), idKind);
+            updateStatement.setLong(parameterIndex, operation.version());
             updateStatement.addBatch();
         }
         int[] updateOutcomes = updateStatement.executeBatch();
@@ -373,15 +393,12 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 statements.get(dialect.currentVersionsSql(template, operations.size()));
         statement.clearParameters();
         int parameterIndex = 1;
+        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(
+                JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn()));
         for (int index = 0; index < operations.size(); index++) {
             QueuedWriteOperation operation = operations.get(index);
             statement.setInt(parameterIndex++, index);
-            statement.setObject(
-                    parameterIndex++,
-                    JdbcWriteBehindSupport.convertValue(
-                            operation.id(),
-                            JdbcWriteBehindSupport.columnType(
-                                    entityRegistry, operation, operation.idColumn())));
+            JdbcWriteBehindSupport.bindTypedValue(statement, parameterIndex++, operation.id(), idKind);
         }
         LinkedHashMap<Integer, Long> versions = new LinkedHashMap<>();
         try (ResultSet resultSet = statement.executeQuery()) {
@@ -400,11 +417,17 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         if (operations.isEmpty()) {
             return;
         }
+        QueuedWriteOperation template = operations.get(0);
+        ArrayList<String> colNames = new ArrayList<>(template.columns().keySet());
+        JdbcWriteBehindSupport.ColumnKind[] kinds =
+                JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
         PreparedStatement statement = statements.get(insertSql);
         for (QueuedWriteOperation operation : operations) {
             statement.clearParameters();
-            JdbcWriteBehindSupport.bindUpsert(
-                    statement, operation, entityRegistry, entries(operation));
+            Map<String, String> cols = operation.columns();
+            for (int i = 0; i < colNames.size(); i++) {
+                JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+            }
             statement.addBatch();
         }
         int[] outcomes = statement.executeBatch();
@@ -468,6 +491,30 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 throw closeFailure;
             }
         }
+    }
+
+    private boolean isRealSqlServer(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            String product = md == null ? null : md.getDatabaseProductName();
+            return product != null && product.toLowerCase(java.util.Locale.ROOT).contains("sql server")
+                    && connection.getClass().getName().contains("sqlserver");
+        } catch (SQLException ignored) {
+            return false;
+        }
+    }
+
+    private int swapLockTimeout(Connection connection, int lockTimeoutMillis) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            applyQueryTimeout(statement);
+            try (ResultSet resultSet = statement.executeQuery(
+                    "DECLARE @prev INT = @@LOCK_TIMEOUT; SET LOCK_TIMEOUT " + lockTimeoutMillis + "; SELECT @prev")) {
+                if (resultSet.next()) {
+                    return resultSet.getInt(1);
+                }
+            }
+        }
+        return MssqlWriteBehindOptions.LOCK_TIMEOUT_WAIT_FOREVER;
     }
 
     private int currentLockTimeout(Connection connection) throws SQLException {

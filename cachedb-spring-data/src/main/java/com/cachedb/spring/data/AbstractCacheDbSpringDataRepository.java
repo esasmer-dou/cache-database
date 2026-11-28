@@ -164,7 +164,16 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         var selection = select(query, pageable, sort, limit, top, false);
         var rows = fetch(selection);
         requireComplete(selection, rows);
-        long total = countMatching(query);
+        long total;
+        if (pageable.isPaged()
+                && (limit == null || limit.isUnlimited())
+                && top == 0
+                && rows.size() < selection.size()
+                && (pageable.getOffset() == 0 || !rows.isEmpty())) {
+            total = pageable.getOffset() + rows.size();
+        } else {
+            total = countMatching(query);
+        }
         if (top > 0) total = Math.min(total, top);
         return new PageImpl<>(rows, pageable, total);
     }

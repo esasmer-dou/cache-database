@@ -11,15 +11,81 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class MicrometerCacheObservationRecorder implements CacheObservationRecorder {
     private static final RuntimeException SANITIZED_FAILURE =
             new ObservationFailure();
+    private static final KeyValue DB_SYSTEM_REDIS = KeyValue.of("db.system", "redis");
+    private static final KeyValue ENTITY_UNKNOWN = KeyValue.of("cachedb.entity", "unknown");
+    private static final KeyValue[] OPERATION_TAGS = buildOperationTags();
+    private static final KeyValue[] TIER_TAGS = buildTierTags();
+    private static final KeyValue[] OUTCOME_TAGS = buildOutcomeTags();
+
+    private static KeyValue[] buildOperationTags() {
+        CacheOperation[] values = CacheOperation.values();
+        KeyValue[] result = new KeyValue[values.length];
+        for (int i = 0; i < values.length; i++) {
+            result[i] = KeyValue.of("cachedb.operation", values[i].tag());
+        }
+        return result;
+    }
+
+    private static KeyValue[] buildTierTags() {
+        Tier[] values = Tier.values();
+        KeyValue[] result = new KeyValue[values.length];
+        for (int i = 0; i < values.length; i++) {
+            result[i] = KeyValue.of("cachedb.tier", values[i].name());
+        }
+        return result;
+    }
+
+    private static KeyValue[] buildOutcomeTags() {
+        Outcome[] values = Outcome.values();
+        KeyValue[] result = new KeyValue[values.length];
+        for (int i = 0; i < values.length; i++) {
+            result[i] = KeyValue.of("cachedb.outcome", values[i].tag());
+        }
+        return result;
+    }
+
     private final ObservationRegistry registry;
     private final CacheObservationTagPolicy tags;
     private final LongAdder instrumentationFailures = new LongAdder();
+    private final Map<String, KeyValue> entityTagMap;
+    private final Map<String, KeyValue> routeTagMap;
+
+    private KeyValue entityKeyValue(String entity) {
+        if (entity == null || entity.length() > 128) return ENTITY_UNKNOWN;
+        return entityTagMap.getOrDefault(entity, ENTITY_UNKNOWN);
+    }
+
+    private KeyValue routeKeyValue(String route) {
+        if (route == null || route.length() > 128) return null;
+        return routeTagMap.get(route);
+    }
 
     public MicrometerCacheObservationRecorder(ObservationRegistry registry) {
         this(registry, CacheObservationTagPolicy.defaults());
     }
     public MicrometerCacheObservationRecorder(ObservationRegistry registry, CacheObservationTagPolicy tags) {
-        this.registry = Objects.requireNonNull(registry, "registry"); this.tags = Objects.requireNonNull(tags, "tags");
+        this.registry = Objects.requireNonNull(registry, "registry");
+        this.tags = Objects.requireNonNull(tags, "tags");
+        Set<String> allowedEntities = tags.allowedEntities();
+        if (allowedEntities.isEmpty()) {
+            this.entityTagMap = Map.of();
+        } else {
+            HashMap<String, KeyValue> map = HashMap.newHashMap(allowedEntities.size());
+            for (String entity : allowedEntities) {
+                map.put(entity, KeyValue.of("cachedb.entity", entity));
+            }
+            this.entityTagMap = Map.copyOf(map);
+        }
+        Set<String> allowedRoutes = tags.allowedRoutes();
+        if (allowedRoutes.isEmpty()) {
+            this.routeTagMap = Map.of();
+        } else {
+            HashMap<String, KeyValue> map = HashMap.newHashMap(allowedRoutes.size());
+            for (String route : allowedRoutes) {
+                map.put(route, KeyValue.of("cachedb.route", route));
+            }
+            this.routeTagMap = Map.copyOf(map);
+        }
     }
     @Override public boolean enabled() { return !registry.isNoop(); }
     public long instrumentationFailures() { return instrumentationFailures.sum(); }
@@ -34,54 +100,79 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
         private final CacheMicrometerObservationContext context;
         private Observation observation;
         private boolean started, closed;
+        private KeyValue dbSystemTag = DB_SYSTEM_REDIS;
+        private KeyValue entityTag = ENTITY_UNKNOWN;
+        private KeyValue routeTag;
         private Outcome outcome;
         private Tier deepestTier;
 
         MicrometerScope(CacheOperation operation) {
             context = new CacheMicrometerObservationContext(operation);
-            tag("db.system", "redis"); tag("cachedb.entity", "unknown"); tag("cachedb.operation", operation.tag());
         }
-        private void tag(String key, String value) { context.addLowCardinalityKeyValue(KeyValue.of(key, value)); }
         @Override public void entity(String entity) {
-            lock.lock(); try { if (!closed && !started) tag("cachedb.entity", tags.entity(entity)); } finally { lock.unlock(); }
+            lock.lock(); try { if (!closed && !started) entityTag = entityKeyValue(entity); } finally { lock.unlock(); }
         }
         @Override public void route(String route) {
             lock.lock();
             try {
-                String allowed = tags.route(route);
-                if (!closed && !started && allowed != null) tag("cachedb.route", allowed);
+                if (!closed && !started) {
+                    KeyValue kv = routeKeyValue(route);
+                    if (kv != null) routeTag = kv;
+                }
             } finally { lock.unlock(); }
         }
         @Override public void databaseSystem(String system) {
-            lock.lock(); try { if (!closed) tag("db.system", CacheObservationTagPolicy.databaseSystem(system)); } finally { lock.unlock(); }
+            lock.lock();
+            try {
+                if (!closed) {
+                    String normalized = CacheObservationTagPolicy.databaseSystem(system);
+                    dbSystemTag = "redis".equals(normalized) ? DB_SYSTEM_REDIS : KeyValue.of("db.system", normalized);
+                    if (started) context.addLowCardinalityKeyValue(dbSystemTag);
+                }
+            } finally { lock.unlock(); }
         }
         @Override public void tier(Tier tier) {
             Objects.requireNonNull(tier, "tier");
             lock.lock();
             try {
                 if (!closed && (deepestTier == null || tier.ordinal() > deepestTier.ordinal())) {
-                    deepestTier = tier; tag("cachedb.tier", tier.name());
+                    deepestTier = tier;
+                    if (started) context.addLowCardinalityKeyValue(TIER_TAGS[tier.ordinal()]);
                 }
             } finally { lock.unlock(); }
         }
         @Override public void outcome(Outcome value) {
             Objects.requireNonNull(value, "outcome");
-            lock.lock(); try { if (!closed && outcome != Outcome.ERROR) { outcome = value; tag("cachedb.outcome", value.tag()); } }
-            finally { lock.unlock(); }
+            lock.lock();
+            try {
+                if (!closed && outcome != Outcome.ERROR) {
+                    outcome = value;
+                    if (started) context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
+                }
+            } finally { lock.unlock(); }
         }
         @Override public void outcomeIfAbsent(Outcome value) {
             Objects.requireNonNull(value, "outcome");
-            lock.lock(); try { if (!closed && outcome == null) { outcome = value; tag("cachedb.outcome", value.tag()); } }
-            finally { lock.unlock(); }
+            lock.lock();
+            try {
+                if (!closed && outcome == null) {
+                    outcome = value;
+                    if (started) context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
+                }
+            } finally { lock.unlock(); }
         }
         @Override public void error(Throwable failure) {
             Objects.requireNonNull(failure, "failure");
             lock.lock();
             try {
                 if (closed || outcome == Outcome.ERROR) return;
-                outcome = Outcome.ERROR; tag("cachedb.outcome", Outcome.ERROR.tag());
-                // Native handlers must not export ID/payload-bearing exception messages or causes.
-                if (started) observation.error(SANITIZED_FAILURE); else context.setError(SANITIZED_FAILURE);
+                outcome = Outcome.ERROR;
+                if (started) {
+                    context.addLowCardinalityKeyValue(OUTCOME_TAGS[Outcome.ERROR.ordinal()]);
+                    observation.error(SANITIZED_FAILURE);
+                } else {
+                    context.setError(SANITIZED_FAILURE);
+                }
             } catch (RuntimeException instrumentationFailure) { instrumentationFailures.increment(); }
             finally { lock.unlock(); }
         }
@@ -101,8 +192,17 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                 context.originLinks(bounded);
             } finally { lock.unlock(); }
         }
+        private void flushInitialTags() {
+            context.addLowCardinalityKeyValue(dbSystemTag);
+            context.addLowCardinalityKeyValue(entityTag);
+            context.addLowCardinalityKeyValue(OPERATION_TAGS[context.operation().ordinal()]);
+            if (routeTag != null) context.addLowCardinalityKeyValue(routeTag);
+            if (deepestTier != null) context.addLowCardinalityKeyValue(TIER_TAGS[deepestTier.ordinal()]);
+            if (outcome != null) context.addLowCardinalityKeyValue(OUTCOME_TAGS[outcome.ordinal()]);
+        }
         private void ensureStarted() {
             if (started || closed) return;
+            flushInitialTags();
             observation = Observation.createNotStarted("cachedb.operation", () -> context, registry);
             if (context.operation() == CacheOperation.FLUSH_BATCH) observation.parentObservation(null);
             started = true;
@@ -151,7 +251,10 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
             lock.lock();
             try {
                 if (closed) return;
-                if (outcome == null) { outcome = Outcome.HIT; tag("cachedb.outcome", Outcome.HIT.tag()); }
+                if (outcome == null) {
+                    outcome = Outcome.HIT;
+                    if (started) context.addLowCardinalityKeyValue(OUTCOME_TAGS[Outcome.HIT.ordinal()]);
+                }
                 try { ensureStarted(); } finally { closed = true; }
                 observation.stop();
             } catch (RuntimeException instrumentationFailure) { instrumentationFailures.increment(); }

@@ -86,13 +86,61 @@ public final class JdbcTenantPurgeGuard implements Store {
     /** At most one lock per tenant in deterministic order; the caller preserves atomic envelopes. */
     public void authorizeWrites(Connection connection, Collection<Generation> generations) throws SQLException {
         if (generations.size() > 128) throw new SQLException("Tenant guard batch exceeds 128", "CDBGP");
+        if (generations.isEmpty()) return;
         var ordered = new TreeMap<ProtectionKey, Long>();
         for (Generation generation : generations) {
             Long previous = ordered.putIfAbsent(generation.key(), generation.value());
             if (previous != null && previous != generation.value())
                 throw new SQLException("Mixed tenant generations in transaction", "CDBGG");
         }
-        for (var entry : ordered.entrySet()) authorizeWrite(connection, new Generation(entry.getKey(), entry.getValue()));
+        if (ordered.size() == 1) {
+            var single = ordered.firstEntry();
+            authorizeWrite(connection, new Generation(single.getKey(), single.getValue()));
+            return;
+        }
+        if (connection.getAutoCommit()) throw new SQLException("Generation guard requires the business transaction", "CDBGP");
+        StringBuilder sql = new StringBuilder(
+                "SELECT scope_token,tenant_token,generation,gate_state,lease_epoch FROM cachedb_tenant_guard");
+        if (dialect == JdbcTenantPurgeDialect.MSSQL) {
+            sql.append(" WITH (UPDLOCK,HOLDLOCK)");
+        }
+        sql.append(" WHERE ");
+        int count = ordered.size();
+        for (int i = 0; i < count; i++) {
+            if (i > 0) sql.append(" OR ");
+            sql.append("(scope_token=? AND tenant_token=?)");
+        }
+        sql.append(" ORDER BY scope_token, tenant_token");
+        if (dialect != JdbcTenantPurgeDialect.MSSQL) {
+            sql.append(" FOR UPDATE");
+        }
+        HashMap<ProtectionKey, Row> locked = HashMap.newHashMap(count);
+        try (var statement = prepare(connection, sql.toString())) {
+            int param = 1;
+            for (ProtectionKey key : ordered.keySet()) {
+                key(statement, param, key);
+                param += 2;
+            }
+            try (var result = statement.executeQuery()) {
+                while (result.next()) {
+                    String scope = result.getString(1);
+                    String tenant = result.getString(2);
+                    long generation = result.getLong(3);
+                    String state = result.getString(4);
+                    long epoch = result.getLong(5);
+                    if (generation <= 0 || epoch < 0 || !Set.of("OPEN", "CLOSED").contains(state)) {
+                        throw new SQLException("Invalid tenant guard", "CDBGP");
+                    }
+                    locked.put(new ProtectionKey(scope, tenant), new Row(generation, state, null, epoch, null, false));
+                }
+            }
+        }
+        for (var entry : ordered.entrySet()) {
+            Row row = locked.get(entry.getKey());
+            if (row == null) throw new SQLException("Missing provisioned tenant generation guard", "CDBGM");
+            if (row.generation != entry.getValue()) throw new SQLException("Tenant generation rejected", "CDBGG");
+            if (!row.state.equals("OPEN")) throw new SQLException("Tenant admission closed", "CDBGC");
+        }
     }
 
     /** Validates the request-local exact confirmation; no foreground write code calls this admin API. */

@@ -49,7 +49,10 @@ local function cachedb_delete(keys, args, allocatorRunId)
             return redis.error_reply('CacheDB generation closed or changed')
         end
     end
-    local currentVersion = tonumber(redis.call('GET', versionKey) or '0')
+    local currentVersion = 0
+    if generation ~= nil or (expectedVersion ~= nil and expectedVersion >= 0) then
+        currentVersion = tonumber(redis.call('GET', versionKey) or '0')
+    end
     if args[30]~=nil then
         local ri=tonumber(args[31] or '')
         if not generation or args[30]~='cachedb:runtime:v1' or not ri or ri%1~=0
@@ -82,8 +85,8 @@ local function cachedb_delete(keys, args, allocatorRunId)
             generation,redis.call('GET',versionKey) or '0',allocatorRunId)
         redis.call('SET',versionKey,versionText)
     else
-        redis.call('INCR',versionKey)
-        versionText=redis.call('GET',versionKey)
+        local nextVer = redis.call('INCR',versionKey)
+        versionText = nextVer < 100000000000000 and tostring(nextVer) or redis.call('GET',versionKey)
     end
     local version=tonumber(versionText)
     if generation == nil and versionKeyTtl ~= nil and versionKeyTtl > 0 then

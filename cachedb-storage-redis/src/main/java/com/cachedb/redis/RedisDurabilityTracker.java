@@ -34,6 +34,18 @@ public final class RedisDurabilityTracker {
             return current
             """;
 
+    private static final String ADVANCE_BATCH_SCRIPT =
+            """
+            for i = 1, #KEYS do
+                local current = tonumber(redis.call('GET', KEYS[i]) or '0')
+                local candidate = tonumber(ARGV[i])
+                if candidate > current then
+                    redis.call('SET', KEYS[i], tostring(candidate))
+                end
+            end
+            return #KEYS
+            """;
+
     private final RedisClientOperations jedis;
     private final RedisKeyStrategy keyStrategy;
 
@@ -82,24 +94,29 @@ public final class RedisDurabilityTracker {
         }
         if (jedis.clustered()) {
             // Each marker is monotonic independently; a pipeline is safe across Cluster slots.
+            boolean useEvalsha = RedisScriptCache.supportsEvalsha(jedis.commands());
+            String sha1 = useEvalsha ? RedisScriptCache.sha1Hex(ADVANCE_SCRIPT) : null;
+            ArrayList<redis.clients.jedis.Response<Object>> responses = new ArrayList<>(keys.size());
             try (var pipeline = jedis.pipeline()) {
-                for (int i = 0; i < keys.size(); i++)
-                    pipeline.eval(ADVANCE_SCRIPT, List.of(keys.get(i)), List.of(args.get(i)));
+                for (int i = 0; i < keys.size(); i++) {
+                    responses.add(
+                            useEvalsha
+                                    ? pipeline.evalsha(sha1, List.of(keys.get(i)), List.of(args.get(i)))
+                                    : pipeline.eval(ADVANCE_SCRIPT, List.of(keys.get(i)), List.of(args.get(i))));
+                }
                 pipeline.sync();
             }
-        } else jedis.eval(
-                """
-                for i = 1, #KEYS do
-                    local current = tonumber(redis.call('GET', KEYS[i]) or '0')
-                    local candidate = tonumber(ARGV[i])
-                    if candidate > current then
-                        redis.call('SET', KEYS[i], tostring(candidate))
-                    end
-                end
-                return #KEYS
-                """,
-                keys,
-                args);
+            if (useEvalsha) {
+                for (int i = 0; i < responses.size(); i++) {
+                    try {
+                        responses.get(i).get();
+                    } catch (redis.clients.jedis.exceptions.JedisNoScriptException
+                            | redis.clients.jedis.exceptions.JedisAccessControlException fallback) {
+                        jedis.eval(ADVANCE_SCRIPT, List.of(keys.get(i)), List.of(args.get(i)));
+                    }
+                }
+            }
+        } else jedis.eval(ADVANCE_BATCH_SCRIPT, keys, args);
         for (int index = 0; index < keys.size(); index++)
             LocalDurabilitySignals.advance(jedis.commands(), keys.get(index), versions.get(index));
     }

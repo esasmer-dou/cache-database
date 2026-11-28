@@ -509,11 +509,18 @@ final class RedisStandaloneIndexSnapshot {
         try (Lease lease = Lease.open(pool)) {
             if (!lease.supported()) return new CountEvalResult(CountEvalState.UNSUPPORTED, 0, null);
             try {
-                if (lease.connection.getClass() != Connection.class) {
+                List<Object> replies;
+                if (lease.connection.getClass() == Connection.class) {
+                    Phase shaPhase = toEvalshaPhase(phase);
+                    replies = lease.exchange(shaPhase);
+                    if (needsEvalFallback(replies)) {
+                        replies = lease.exchange(phase);
+                    }
+                } else {
                     if (binary == null) phase.independentIndexEvalScripts();
                     else binary.independentScripts(phase.commands);
+                    replies = lease.exchange(phase);
                 }
-                List<Object> replies = lease.exchange(phase);
                 for (int i = 0; i < replies.size(); i++) {
                     if (Thread.currentThread().isInterrupted()) throw new CancellationException("Native snapshot interrupted");
                     Object reply = replies.get(i);
@@ -615,11 +622,18 @@ final class RedisStandaloneIndexSnapshot {
             if (!lease.supported())
                 return RedisClientOperations.FacetPhaseResult.declined(RedisClientOperations.FacetPhaseDecline.UNSUPPORTED);
             try {
-                if (lease.connection.getClass() != Connection.class) {
+                List<Object> replies;
+                if (lease.connection.getClass() == Connection.class) {
+                    Phase shaPhase = toEvalshaPhase(phase);
+                    replies = lease.exchange(shaPhase);
+                    if (needsEvalFallback(replies)) {
+                        replies = lease.exchange(phase);
+                    }
+                } else {
                     if (binary == null) phase.independentIndexEvalScripts();
                     else binary.independentScripts(phase.commands);
+                    replies = lease.exchange(phase);
                 }
-                List<Object> replies = lease.exchange(phase);
                 for (int i = 0; i < replies.size(); i++) {
                     if (Thread.currentThread().isInterrupted()) throw new CancellationException("Native snapshot interrupted");
                     Object reply = replies.get(i);
@@ -665,7 +679,17 @@ final class RedisStandaloneIndexSnapshot {
         try (Lease lease = Lease.open(client.getPool())) {
             if (!lease.supported()) legacy = true;
             else {
-                Object reply = lease.exchange(phase).getFirst();
+                Object reply;
+                if (lease.connection.getClass() == Connection.class) {
+                    Phase shaPhase = toEvalshaPhase(phase);
+                    reply = lease.exchange(shaPhase).getFirst();
+                    if (reply instanceof redis.clients.jedis.exceptions.JedisNoScriptException
+                            || commandDenied(reply, Command.EVALSHA)) {
+                        reply = lease.exchange(phase).getFirst();
+                    }
+                } else {
+                    reply = lease.exchange(phase).getFirst();
+                }
                 if (commandDenied(reply, Command.EVAL)) {
                     lease.discardAfterVerifiedRejection();
                     denied = (JedisAccessControlException) reply;
@@ -676,6 +700,76 @@ final class RedisStandaloneIndexSnapshot {
         // Construct the marker only after close: a failed pool return must propagate instead.
         if (denied != null) throw new EvalPermissionUnavailable(denied);
         return value;
+    }
+
+    private static Phase toEvalshaPhase(Phase evalPhase) {
+        Phase shaPhase = new Phase();
+        byte[] lastScript = null;
+        byte[] lastSha = null;
+        for (CommandArguments cmd : evalPhase.commands) {
+            var it = cmd.iterator();
+            if (!it.hasNext()) {
+                shaPhase.commands.add(cmd);
+                continue;
+            }
+            Rawable first = it.next();
+            if (!Arrays.equals(first.getRaw(), Command.EVAL.getRaw()) || !it.hasNext()) {
+                shaPhase.commands.add(cmd);
+                continue;
+            }
+            byte[] scriptRaw = it.next().getRaw();
+            byte[] shaBytes;
+            if (lastScript != null && (scriptRaw == lastScript || Arrays.equals(scriptRaw, lastScript))) {
+                shaBytes = lastSha;
+            } else {
+                lastScript = scriptRaw.clone();
+                shaBytes = RedisScriptCache.sha1Hex(new String(lastScript, StandardCharsets.UTF_8))
+                        .getBytes(StandardCharsets.US_ASCII);
+                lastSha = shaBytes;
+            }
+            shaPhase.commands.add(new EvalshaCommand(cmd, shaBytes));
+        }
+        return shaPhase;
+    }
+
+    private static final class EvalshaCommand extends CommandArguments {
+        private final CommandArguments delegate;
+        private final Rawable sha1;
+
+        private EvalshaCommand(CommandArguments delegate, byte[] sha1) {
+            super(Command.EVALSHA);
+            this.delegate = delegate;
+            this.sha1 = () -> sha1;
+        }
+
+        @Override public int size() { return delegate.size(); }
+
+        @Override public java.util.Iterator<Rawable> iterator() {
+            var it = delegate.iterator();
+            return new java.util.Iterator<>() {
+                private int index;
+
+                @Override public boolean hasNext() { return it.hasNext(); }
+
+                @Override public Rawable next() {
+                    Rawable raw = it.next();
+                    int current = index++;
+                    if (current == 0) return Command.EVALSHA;
+                    if (current == 1) return sha1;
+                    return raw;
+                }
+            };
+        }
+    }
+
+    private static boolean needsEvalFallback(List<Object> replies) {
+        for (Object reply : replies) {
+            if (reply instanceof redis.clients.jedis.exceptions.JedisNoScriptException
+                    || commandDenied(reply, Command.EVALSHA)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static CommandArguments evalCommand(String script, List<String> keys, List<String> arguments) {
@@ -716,6 +810,7 @@ final class RedisStandaloneIndexSnapshot {
             case EXEC -> "exec";
             case GETRANGE -> "getrange";
             case EVAL -> "eval";
+            case EVALSHA -> "evalsha";
             default -> null;
         };
         if (name == null) return false;

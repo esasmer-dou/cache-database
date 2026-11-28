@@ -42,7 +42,9 @@ final class RedisIndexMutationPlanner {
                 String old = plan.prior().get(column);
                 if (config.exactIndexEnabled()) pipeline.srem(keys.indexExactKey(namespace,column,RedisIndexKeySpace.encodeKeyPart(old)),id);
                 stringValue(pipeline,keys,namespace,config,id,column,RedisIndexKeySpace.decodeValue(old),false);
-                pipeline.zrem(keys.indexSortKey(namespace,column),id);
+                if (config.rangeIndexEnabled() && RedisScoreSupport.mayHaveScoreIndex(metadata.columnTypes(), column)) {
+                    pipeline.zrem(keys.indexSortKey(namespace,column),id);
+                }
             }
             if (plan.next().containsKey(column)) {
                 Object value = columns.get(column);
@@ -68,8 +70,31 @@ final class RedisIndexMutationPlanner {
         }
         pipeline.sadd(keys.indexAllKey(namespace),id);
         String meta = keys.indexMetaKey(namespace,id);
-        pipeline.del(meta);
-        if (!plan.next().isEmpty()) pipeline.hset(meta,plan.next());
+        if (plan.prior().isEmpty()) {
+            if (!plan.next().isEmpty()) {
+                pipeline.hset(meta, plan.next());
+            }
+        } else if (plan.next().isEmpty()) {
+            pipeline.del(meta);
+        } else {
+            ArrayList<String> removedFields = null;
+            LinkedHashMap<String, String> updatedFields = null;
+            for (String col : plan.changed()) {
+                if (plan.next().containsKey(col)) {
+                    if (updatedFields == null) updatedFields = LinkedHashMap.newLinkedHashMap(plan.changed().size());
+                    updatedFields.put(col, plan.next().get(col));
+                } else if (plan.prior().containsKey(col)) {
+                    if (removedFields == null) removedFields = new ArrayList<>();
+                    removedFields.add(col);
+                }
+            }
+            if (removedFields != null) {
+                pipeline.hdel(meta, removedFields.toArray(String[]::new));
+            }
+            if (updatedFields != null) {
+                pipeline.hset(meta, updatedFields);
+            }
+        }
     }
 
     static void stringValue(AbstractPipeline pipeline, RedisKeyStrategy keys, String namespace,

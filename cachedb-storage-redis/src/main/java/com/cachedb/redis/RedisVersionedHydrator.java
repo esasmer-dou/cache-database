@@ -86,24 +86,45 @@ final class RedisVersionedHydrator {
         if (operations.isEmpty()) {
             return List.of();
         }
+        boolean useEvalsha = RedisScriptCache.supportsEvalsha(jedis.commands());
+        String sha1 = useEvalsha ? RedisScriptCache.sha1Hex(UPSERT_SCRIPT) : null;
         ArrayList<Response<Object>> responses = new ArrayList<>(operations.size());
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (Upsert operation : operations) {
+                List<String> keys = List.of(
+                        operation.entityKey(),
+                        operation.versionKey(),
+                        operation.tombstoneKey());
+                List<String> args = List.of(
+                        String.valueOf(operation.version()),
+                        operation.payload(),
+                        String.valueOf(Math.max(0, operation.ttlSeconds())));
                 responses.add(
-                        pipeline.eval(
-                                UPSERT_SCRIPT,
-                                List.of(
-                                        operation.entityKey(),
-                                        operation.versionKey(),
-                                        operation.tombstoneKey()),
-                                List.of(
-                                        String.valueOf(operation.version()),
-                                        operation.payload(),
-                                        String.valueOf(Math.max(0, operation.ttlSeconds())))));
+                        useEvalsha
+                                ? pipeline.evalsha(sha1, keys, args)
+                                : pipeline.eval(UPSERT_SCRIPT, keys, args));
             }
             pipeline.sync();
         }
-        return responses.stream().map(Response::get).map(RedisVersionedHydrator::accepted).toList();
+        ArrayList<Boolean> results = new ArrayList<>(responses.size());
+        for (int i = 0; i < responses.size(); i++) {
+            Object raw;
+            try {
+                raw = responses.get(i).get();
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException
+                    | redis.clients.jedis.exceptions.JedisAccessControlException fallback) {
+                Upsert op = operations.get(i);
+                raw = jedis.eval(
+                        UPSERT_SCRIPT,
+                        List.of(op.entityKey(), op.versionKey(), op.tombstoneKey()),
+                        List.of(
+                                String.valueOf(op.version()),
+                                op.payload(),
+                                String.valueOf(Math.max(0, op.ttlSeconds()))));
+            }
+            results.add(accepted(raw));
+        }
+        return List.copyOf(results);
     }
 
     boolean delete(

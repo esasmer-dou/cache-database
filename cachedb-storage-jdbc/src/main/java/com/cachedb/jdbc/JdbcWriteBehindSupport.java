@@ -34,18 +34,134 @@ public final class JdbcWriteBehindSupport {
         return values;
     }
 
+    public enum ColumnKind {
+        STRING(java.sql.Types.VARCHAR),
+        INT(java.sql.Types.INTEGER),
+        LONG(java.sql.Types.BIGINT),
+        BOOLEAN(java.sql.Types.BOOLEAN),
+        DOUBLE(java.sql.Types.DOUBLE),
+        BIG_DECIMAL(java.sql.Types.DECIMAL),
+        FLOAT(java.sql.Types.REAL),
+        SHORT(java.sql.Types.SMALLINT),
+        BYTE(java.sql.Types.TINYINT),
+        INSTANT(java.sql.Types.TIMESTAMP),
+        LOCAL_DATE(java.sql.Types.DATE),
+        LOCAL_DATE_TIME(java.sql.Types.TIMESTAMP),
+        OFFSET_DATE_TIME(java.sql.Types.TIMESTAMP_WITH_TIMEZONE);
+
+        private final int sqlType;
+
+        ColumnKind(int sqlType) {
+            this.sqlType = sqlType;
+        }
+
+        public int sqlType() {
+            return sqlType;
+        }
+
+        public static ColumnKind fromTypeName(String typeName) {
+            if (typeName == null) {
+                return STRING;
+            }
+            return switch (typeName) {
+                case "java.lang.String" -> STRING;
+                case "int", "java.lang.Integer" -> INT;
+                case "long", "java.lang.Long" -> LONG;
+                case "boolean", "java.lang.Boolean" -> BOOLEAN;
+                case "double", "java.lang.Double" -> DOUBLE;
+                case "java.math.BigDecimal" -> BIG_DECIMAL;
+                case "float", "java.lang.Float" -> FLOAT;
+                case "short", "java.lang.Short" -> SHORT;
+                case "byte", "java.lang.Byte" -> BYTE;
+                case "java.time.Instant" -> INSTANT;
+                case "java.time.LocalDate" -> LOCAL_DATE;
+                case "java.time.LocalDateTime" -> LOCAL_DATE_TIME;
+                case "java.time.OffsetDateTime" -> OFFSET_DATE_TIME;
+                default -> STRING;
+            };
+        }
+    }
+
+    public static ColumnKind[] resolveColumnKinds(
+            EntityRegistry entityRegistry,
+            QueuedWriteOperation template,
+            List<String> columnNames) {
+        Map<String, String> types =
+                entityRegistry == null
+                        ? Map.of()
+                        : entityRegistry
+                                .find(template.entityName())
+                                .map(binding -> binding.metadata().columnTypes())
+                                .orElse(Map.of());
+        String versionColumn = template.versionColumn();
+        ColumnKind[] kinds = new ColumnKind[columnNames.size()];
+        for (int i = 0; i < columnNames.size(); i++) {
+            String columnName = columnNames.get(i);
+            if (versionColumn != null && versionColumn.equals(columnName)) {
+                kinds[i] = ColumnKind.LONG;
+            } else {
+                kinds[i] = ColumnKind.fromTypeName(types.get(columnName));
+            }
+        }
+        return kinds;
+    }
+
+    public static void bindTypedValue(
+            PreparedStatement statement,
+            int parameterIndex,
+            String value,
+            ColumnKind kind) throws SQLException {
+        if (value == null) {
+            statement.setNull(parameterIndex, kind.sqlType());
+            return;
+        }
+        switch (kind) {
+            case STRING -> statement.setString(parameterIndex, value);
+            case INT -> statement.setInt(parameterIndex, Integer.parseInt(value));
+            case LONG -> statement.setLong(parameterIndex, Long.parseLong(value));
+            case BOOLEAN -> statement.setBoolean(parameterIndex, Boolean.parseBoolean(value));
+            case DOUBLE -> statement.setDouble(parameterIndex, Double.parseDouble(value));
+            case BIG_DECIMAL -> statement.setBigDecimal(parameterIndex, new BigDecimal(value));
+            case FLOAT -> statement.setFloat(parameterIndex, Float.parseFloat(value));
+            case SHORT -> statement.setShort(parameterIndex, Short.parseShort(value));
+            case BYTE -> statement.setByte(parameterIndex, Byte.parseByte(value));
+            case INSTANT -> statement.setTimestamp(parameterIndex, java.sql.Timestamp.from(Instant.parse(value)));
+            case LOCAL_DATE -> statement.setDate(parameterIndex, java.sql.Date.valueOf(LocalDate.parse(value)));
+            case LOCAL_DATE_TIME -> statement.setTimestamp(parameterIndex, java.sql.Timestamp.valueOf(LocalDateTime.parse(value)));
+            case OFFSET_DATE_TIME -> statement.setObject(parameterIndex, OffsetDateTime.parse(value));
+        }
+    }
+
     public static void bindUpsert(
             PreparedStatement statement,
             QueuedWriteOperation operation,
             EntityRegistry entityRegistry,
             List<Map.Entry<String, String>> entries
     ) throws SQLException {
-        List<String> values = orderedColumnValues(operation, entries);
-        for (int i = 0; i < values.size(); i++) {
-            statement.setObject(
-                    i + 1,
-                    convertValue(values.get(i), columnType(entityRegistry, operation, entries.get(i).getKey()))
-            );
+        Map<String, String> types =
+                entityRegistry == null
+                        ? Map.of()
+                        : entityRegistry
+                                .find(operation.entityName())
+                                .map(binding -> binding.metadata().columnTypes())
+                                .orElse(Map.of());
+        String versionColumn = operation.versionColumn();
+        for (int i = 0; i < entries.size(); i++) {
+            String key = entries.get(i).getKey();
+            String value = operation.columns().get(key);
+            ColumnKind kind =
+                    versionColumn != null && versionColumn.equals(key)
+                            ? ColumnKind.LONG
+                            : ColumnKind.fromTypeName(types.get(key));
+            if (kind == ColumnKind.INSTANT || kind == ColumnKind.LOCAL_DATE || kind == ColumnKind.LOCAL_DATE_TIME) {
+                if (value == null) {
+                    statement.setNull(i + 1, kind.sqlType());
+                } else {
+                    statement.setObject(i + 1, convertValue(value, types.getOrDefault(key, "java.lang.String")));
+                }
+            } else {
+                bindTypedValue(statement, i + 1, value, kind);
+            }
         }
     }
 

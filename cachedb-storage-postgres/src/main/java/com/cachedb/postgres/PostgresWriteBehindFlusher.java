@@ -101,10 +101,28 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             initializeWriteFence(prepared);
             try (Connection connection = dataSource.getConnection()) {
                 inTransaction(connection, prepared, null, null, accepted -> {
-                    for (var operation : accepted) {
-                        if (operation.type() == OperationType.DELETE) delete(connection, operation);
-                        else if (operation.type() == OperationType.PATCH) patch(connection, operation);
-                        else upsert(connection, operation);
+                    int index = 0;
+                    while (index < accepted.size()) {
+                        var operation = accepted.get(index);
+                        if (operation.type() == OperationType.PATCH) {
+                            index = patchConsecutiveBatch(connection, accepted, index);
+                            continue;
+                        }
+                        int end = index + 1;
+                        var policy = resolveFlushExecutionPolicy(operation);
+                        while (end < accepted.size() && sameWriteShape(operation, accepted.get(end))
+                                && policy.equals(resolveFlushExecutionPolicy(accepted.get(end)))) {
+                            end++;
+                        }
+                        if (end - index == 1) {
+                            if (operation.type() == OperationType.DELETE) delete(connection, operation);
+                            else upsert(connection, operation);
+                        } else {
+                            var group = accepted.subList(index, end);
+                            if (operation.type() == OperationType.DELETE) flushDeleteBatch(connection, group, policy);
+                            else flushUpsertBatch(connection, group, policy);
+                        }
+                        index = end;
                     }
                 });
             }
@@ -242,12 +260,11 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             }
             QueuedWriteOperation template = chunk.get(0);
             String sql = dialect.deleteSql(template);
+            JdbcWriteBehindSupport.ColumnKind idKind =
+                    JdbcWriteBehindSupport.ColumnKind.fromTypeName(columnType(template, template.idColumn()));
             try (PreparedStatement statement = prepareStatement(connection, sql)) {
                 for (QueuedWriteOperation operation : chunk) {
-                    statement.setObject(
-                            1,
-                            JdbcWriteBehindSupport.convertValue(
-                                    operation.id(), columnType(operation, operation.idColumn())));
+                    JdbcWriteBehindSupport.bindTypedValue(statement, 1, operation.id(), idKind);
                     statement.setLong(2, operation.version());
                     statement.addBatch();
                 }
@@ -306,10 +323,19 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
         QueuedWriteOperation template = operations.get(0);
         List<Map.Entry<String, String>> entries = new ArrayList<>(template.columns().entrySet());
+        ArrayList<String> colNames = new ArrayList<>(entries.size());
+        for (Map.Entry<String, String> entry : entries) {
+            colNames.add(entry.getKey());
+        }
+        JdbcWriteBehindSupport.ColumnKind[] kinds =
+                JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
         String sql = upsertSql(template, entries);
         try (PreparedStatement statement = prepareStatement(connection, sql)) {
             for (QueuedWriteOperation operation : operations) {
-                bindUpsert(statement, operation, entries);
+                Map<String, String> cols = operation.columns();
+                for (int i = 0; i < colNames.size(); i++) {
+                    JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+                }
                 statement.addBatch();
             }
             VersionGuardedWriteSupport.verifyBatchOutcome(
@@ -325,18 +351,23 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             Connection connection, List<QueuedWriteOperation> operations, int rowLimitOverride)
             throws SQLException {
         int rowLimit = Math.max(1, rowLimitOverride);
+        boolean pg = isRealPostgres(connection);
         for (int start = 0; start < operations.size(); start += rowLimit) {
             int end = Math.min(operations.size(), start + rowLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             QueuedWriteOperation template = chunk.get(0);
+            String idTypeName = columnType(template, template.idColumn());
+            JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(idTypeName);
+            String pgIdArrayType = pg ? pgArrayTypeName(idKind) : null;
+            if (pgIdArrayType != null && chunk.size() > 1) {
+                flushDeleteUnnest(connection, template, chunk, idKind, pgIdArrayType);
+                continue;
+            }
             String sql = dialect.deleteMultiRowSql(template, chunk.size());
             try (PreparedStatement statement = prepareStatement(connection, sql)) {
                 int parameterIndex = 1;
                 for (QueuedWriteOperation operation : chunk) {
-                    statement.setObject(
-                            parameterIndex++,
-                            JdbcWriteBehindSupport.convertValue(
-                                    operation.id(), columnType(operation, operation.idColumn())));
+                    JdbcWriteBehindSupport.bindTypedValue(statement, parameterIndex++, operation.id(), idKind);
                     statement.setLong(parameterIndex++, operation.version());
                 }
                 VersionGuardedWriteSupport.verifyAggregateOutcome(
@@ -349,27 +380,67 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         }
     }
 
+    private void flushDeleteUnnest(
+            Connection connection,
+            QueuedWriteOperation template,
+            List<QueuedWriteOperation> chunk,
+            JdbcWriteBehindSupport.ColumnKind idKind,
+            String pgIdArrayType) throws SQLException {
+        int n = chunk.size();
+        Object[] ids = new Object[n];
+        Long[] versions = new Long[n];
+        for (int i = 0; i < n; i++) {
+            QueuedWriteOperation op = chunk.get(i);
+            ids[i] = convertForPgArray(op.id(), idKind);
+            versions[i] = op.version();
+        }
+        String sql = "DELETE FROM " + template.tableName() + " target USING "
+                + "UNNEST(?::" + pgIdArrayType + "[], ?::int8[]) AS staged(id_val, ver_val) "
+                + "WHERE target." + template.idColumn() + " = staged.id_val "
+                + "AND (target." + template.versionColumn() + " IS NULL OR target."
+                + template.versionColumn() + " <= staged.ver_val)";
+        java.sql.Array idArr = connection.createArrayOf(pgIdArrayType, ids);
+        java.sql.Array verArr = connection.createArrayOf("int8", versions);
+        try (PreparedStatement statement = prepareStatement(connection, sql)) {
+            statement.setArray(1, idArr);
+            statement.setArray(2, verArr);
+            VersionGuardedWriteSupport.verifyAggregateOutcome(
+                    connection, entityRegistry, chunk, statement.executeUpdate(), config.statementTimeoutSeconds());
+        } finally {
+            freeArrayQuietly(idArr);
+            freeArrayQuietly(verArr);
+        }
+    }
+
     private void flushUpsertMultiRow(
             Connection connection, List<QueuedWriteOperation> operations, int rowLimitOverride)
             throws SQLException {
         int rowLimit = Math.max(1, rowLimitOverride);
+        boolean pg = isRealPostgres(connection);
         for (int start = 0; start < operations.size(); start += rowLimit) {
             int end = Math.min(operations.size(), start + rowLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             QueuedWriteOperation template = chunk.get(0);
             List<Map.Entry<String, String>> entries =
                     new ArrayList<>(template.columns().entrySet());
+            ArrayList<String> colNames = new ArrayList<>(entries.size());
+            for (Map.Entry<String, String> entry : entries) {
+                colNames.add(entry.getKey());
+            }
+            JdbcWriteBehindSupport.ColumnKind[] kinds =
+                    JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
+            if (pg && chunk.size() > 1 && supportsUnnestUpsert(kinds)) {
+                flushUpsertUnnest(connection, template, chunk, colNames, kinds);
+                continue;
+            }
             String sql = upsertMultiRowSql(template, entries, chunk.size());
             try (PreparedStatement statement = prepareStatement(connection, sql)) {
                 int parameterIndex = 1;
                 for (QueuedWriteOperation operation : chunk) {
-                    List<String> values = orderedColumnValues(operation, entries);
-                    for (int valueIndex = 0; valueIndex < values.size(); valueIndex++) {
-                        statement.setObject(
-                                parameterIndex++,
-                                JdbcWriteBehindSupport.convertValue(
-                                        values.get(valueIndex),
-                                        columnType(operation, entries.get(valueIndex).getKey())));
+                    Map<String, String> cols = operation.columns();
+                    for (int valueIndex = 0; valueIndex < colNames.size(); valueIndex++) {
+                        JdbcWriteBehindSupport.bindTypedValue(
+                                statement, parameterIndex++, cols.get(colNames.get(valueIndex)), kinds[valueIndex]);
                     }
                 }
                 VersionGuardedWriteSupport.verifyAggregateOutcome(
@@ -379,6 +450,118 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                         statement.executeUpdate(),
                         config.statementTimeoutSeconds());
             }
+        }
+    }
+
+    private void flushUpsertUnnest(
+            Connection connection,
+            QueuedWriteOperation template,
+            List<QueuedWriteOperation> chunk,
+            List<String> colNames,
+            JdbcWriteBehindSupport.ColumnKind[] kinds) throws SQLException {
+        int colCount = colNames.size();
+        int rowCount = chunk.size();
+        StringJoiner colList = new StringJoiner(", ");
+        StringJoiner unnestParams = new StringJoiner(", ");
+        StringJoiner updateSet = new StringJoiner(", ");
+        String[] pgTypes = new String[colCount];
+        for (int c = 0; c < colCount; c++) {
+            String col = colNames.get(c);
+            pgTypes[c] = pgArrayTypeName(kinds[c]);
+            colList.add(col);
+            unnestParams.add("?::" + pgTypes[c] + "[]");
+            if (!col.equals(template.idColumn())) {
+                updateSet.add(col + " = EXCLUDED." + col);
+            }
+        }
+        String sql = "INSERT INTO " + template.tableName() + " (" + colList + ") "
+                + "SELECT * FROM UNNEST(" + unnestParams + ") AS v(" + colList + ") "
+                + "ON CONFLICT (" + template.idColumn() + ") DO UPDATE SET " + updateSet
+                + " WHERE " + template.tableName() + "." + template.versionColumn()
+                + " IS NULL OR EXCLUDED." + template.versionColumn() + " > "
+                + template.tableName() + "." + template.versionColumn();
+        java.sql.Array[] arrays = new java.sql.Array[colCount];
+        try {
+            for (int c = 0; c < colCount; c++) {
+                String col = colNames.get(c);
+                JdbcWriteBehindSupport.ColumnKind kind = kinds[c];
+                Object[] colValues = new Object[rowCount];
+                for (int r = 0; r < rowCount; r++) {
+                    colValues[r] = convertForPgArray(chunk.get(r).columns().get(col), kind);
+                }
+                arrays[c] = connection.createArrayOf(pgTypes[c], colValues);
+            }
+            try (PreparedStatement statement = prepareStatement(connection, sql)) {
+                for (int c = 0; c < colCount; c++) {
+                    statement.setArray(c + 1, arrays[c]);
+                }
+                VersionGuardedWriteSupport.verifyAggregateOutcome(
+                        connection, entityRegistry, chunk, statement.executeUpdate(), config.statementTimeoutSeconds());
+            }
+        } finally {
+            for (java.sql.Array arr : arrays) {
+                freeArrayQuietly(arr);
+            }
+        }
+    }
+
+    private static boolean isRealPostgres(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            var physical = md == null ? null : md.getConnection();
+            return physical != null && physical.getClass().getName().startsWith("org.postgresql.");
+        } catch (SQLException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean supportsUnnestUpsert(JdbcWriteBehindSupport.ColumnKind[] kinds) {
+        for (JdbcWriteBehindSupport.ColumnKind kind : kinds) {
+            if (pgArrayTypeName(kind) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String pgArrayTypeName(JdbcWriteBehindSupport.ColumnKind kind) {
+        return switch (kind) {
+            case STRING -> "text";
+            case INT -> "int4";
+            case LONG -> "int8";
+            case SHORT, BYTE -> "int2";
+            case BOOLEAN -> "bool";
+            case DOUBLE -> "float8";
+            case FLOAT -> "float4";
+            case BIG_DECIMAL -> "numeric";
+            case LOCAL_DATE -> "date";
+            case LOCAL_DATE_TIME -> "timestamp";
+            case INSTANT, OFFSET_DATE_TIME -> "timestamptz";
+        };
+    }
+
+    private static Object convertForPgArray(String value, JdbcWriteBehindSupport.ColumnKind kind) {
+        if (value == null) return null;
+        return switch (kind) {
+            case STRING -> value;
+            case INT -> Integer.valueOf(value);
+            case LONG -> Long.valueOf(value);
+            case SHORT -> Short.valueOf(value);
+            case BYTE -> Short.valueOf(Byte.parseByte(value));
+            case BOOLEAN -> Boolean.valueOf(value);
+            case DOUBLE -> Double.valueOf(value);
+            case FLOAT -> Float.valueOf(value);
+            case BIG_DECIMAL -> new java.math.BigDecimal(value);
+            case LOCAL_DATE -> java.sql.Date.valueOf(java.time.LocalDate.parse(value));
+            case LOCAL_DATE_TIME -> java.sql.Timestamp.valueOf(java.time.LocalDateTime.parse(value));
+            case INSTANT -> java.sql.Timestamp.from(java.time.Instant.parse(value));
+            case OFFSET_DATE_TIME -> java.sql.Timestamp.from(java.time.OffsetDateTime.parse(value).toInstant());
+        };
+    }
+
+    private static void freeArrayQuietly(java.sql.Array array) {
+        if (array != null) {
+            try { array.free(); } catch (SQLException | UnsupportedOperationException ignored) { }
         }
     }
 

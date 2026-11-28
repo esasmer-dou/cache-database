@@ -891,14 +891,16 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 functionExecutor != null && functionExecutor.enabled()
                         ? functionExecutor.compactionCompleteFunctionName()
                         : null;
-        boolean canPipelineAck = !jedis.clustered() && compactionFnName != null;
+        boolean canPipelineCompaction = !jedis.clustered() && compactionFnName != null;
+        boolean hasGlobalStamps = com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps();
         for (PendingEntry pendingEntry : pendingEntries) {
             if (pendingEntry.ackIds().isEmpty()) {
                 continue;
             }
             if (pendingEntry.compacted()) {
-                if (canPipelineAck && pendingEntry.generationEnvelope() == null
-                        && !com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps()) {
+                var envelope = pendingEntry.generationEnvelope();
+                boolean unprotectedEnvelope = envelope == null || !envelope.protectedEnvelope();
+                if (canPipelineCompaction && unprotectedEnvelope && !hasGlobalStamps) {
                     if (pipelineableCompactions == null) {
                         pipelineableCompactions = new ArrayList<>(pendingEntries.size());
                     }
@@ -914,7 +916,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                     .computeIfAbsent(pendingEntry.sourceStreamKey(), ignored -> new ArrayList<>())
                     .addAll(pendingEntry.ackIds());
         }
-        if (canPipelineAck && (pipelineableCompactions != null || ackIdsByStream.size() > 1)) {
+        if (pipelineableCompactions != null || !ackIdsByStream.isEmpty()) {
             var pipe = jedis.pipeline();
             if (pipe != null) {
                 try (pipe) {
@@ -1108,20 +1110,37 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
 
     private void drainDeferredAcknowledgements() {
         int budget = Math.max(1, config.batchSize());
+        ArrayList<PendingEntry> batch = null;
         for (int processed = 0; processed < budget; processed++) {
             PendingEntry pendingEntry = deferredAcknowledgements.poll();
             if (pendingEntry == null) {
-                return;
+                break;
             }
-            try {
-                ackPendingEntry(pendingEntry);
-            } catch (RuntimeException exception) {
-                deferredAcknowledgements.offer(pendingEntry);
-                if (!isTransientRedisTimeout(exception)) {
-                    captureError(exception);
+            if (batch == null) {
+                batch = new ArrayList<>(Math.min(budget, 64));
+            }
+            batch.add(pendingEntry);
+        }
+        if (batch == null || batch.isEmpty()) {
+            return;
+        }
+        try {
+            ackPendingEntries(batch);
+        } catch (RuntimeException batchFailure) {
+            for (int index = 0; index < batch.size(); index++) {
+                PendingEntry pendingEntry = batch.get(index);
+                try {
+                    ackPendingEntry(pendingEntry);
+                } catch (RuntimeException exception) {
+                    for (int remaining = index; remaining < batch.size(); remaining++) {
+                        deferredAcknowledgements.offer(batch.get(remaining));
+                    }
+                    if (!isTransientRedisTimeout(exception)) {
+                        captureError(exception);
+                    }
+                    sleepQuietly(Math.max(50L, config.retryBackoffMillis()));
+                    return;
                 }
-                sleepQuietly(Math.max(50L, config.retryBackoffMillis()));
-                return;
             }
         }
     }

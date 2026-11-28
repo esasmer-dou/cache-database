@@ -194,21 +194,17 @@ final class SnapshotSpool implements AutoCloseable {
             if (compressBuffer != null) {
                 counted.flush();
                 byte[] rawBytes = compressBuffer.toByteArray();
-                ByteBuffer toWrite;
+                byte[] payloadToWrite = rawBytes;
                 if (length >= plan.spoolCompressionThresholdBytes()
                         && length <= com.reactor.cachedb.core.codec.PayloadCompressionCodec.MAX_PAYLOAD_BYTES) {
-                    String raw = new String(rawBytes, StandardCharsets.UTF_8);
-                    String compressed = com.reactor.cachedb.core.codec.PayloadCompressionCodec.compressIfBeneficial(
-                            raw, plan.spoolCompressionThresholdBytes());
-                    if (compressed != raw) {
-                        toWrite = StandardCharsets.UTF_8.encode(compressed);
-                        storedBytes = toWrite.remaining();
-                    } else {
-                        toWrite = ByteBuffer.wrap(rawBytes);
+                    byte[] compressed = com.reactor.cachedb.core.codec.PayloadCompressionCodec
+                            .compressBytesIfBeneficial(rawBytes, plan.spoolCompressionThresholdBytes());
+                    if (compressed != rawBytes) {
+                        payloadToWrite = compressed;
+                        storedBytes = compressed.length;
                     }
-                } else {
-                    toWrite = ByteBuffer.wrap(rawBytes);
                 }
+                ByteBuffer toWrite = ByteBuffer.wrap(payloadToWrite);
                 while (toWrite.hasRemaining()) {
                     check.run();
                     if (channel.write(toWrite) <= 0) throw new IOException("Snapshot spool write made no progress");
@@ -243,13 +239,21 @@ final class SnapshotSpool implements AutoCloseable {
     }
 
     String read(Entry entry, Runnable check) throws IOException {
-        String stored = readBytes(entry.offset(), entry.storedBytes(), check);
-        return entry.storedBytes() == entry.bytes() ? stored
-                : com.reactor.cachedb.core.codec.PayloadCompressionCodec.decompressIfNeeded(
-                        stored, com.reactor.cachedb.core.codec.PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
+        byte[] raw = readRawBytes(entry.offset(), entry.storedBytes(), check);
+        if (entry.storedBytes() == entry.bytes()) {
+            return new String(raw, StandardCharsets.UTF_8);
+        }
+        if (com.reactor.cachedb.core.codec.PayloadCompressionCodec.isBinaryCompressed(raw)) {
+            byte[] plain = com.reactor.cachedb.core.codec.PayloadCompressionCodec.decompressBytesIfNeeded(
+                    raw, com.reactor.cachedb.core.codec.PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
+            return new String(plain, StandardCharsets.UTF_8);
+        }
+        return com.reactor.cachedb.core.codec.PayloadCompressionCodec.decompressIfNeeded(
+                new String(raw, StandardCharsets.UTF_8),
+                com.reactor.cachedb.core.codec.PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
     }
 
-    private String readBytes(long offset, int length, Runnable check) throws IOException {
+    private byte[] readRawBytes(long offset, int length, Runnable check) throws IOException {
         check.run();
         ByteBuffer buffer = ByteBuffer.allocate(length);
         while (buffer.hasRemaining()) {
@@ -257,7 +261,7 @@ final class SnapshotSpool implements AutoCloseable {
             if (channel.read(buffer, offset + buffer.position()) <= 0)
                 throw new EOFException("Incomplete snapshot spool");
         }
-        return new String(buffer.array(), StandardCharsets.UTF_8);
+        return buffer.array();
     }
 
     @Override

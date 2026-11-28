@@ -25,6 +25,8 @@ public final class CacheObservationTagPolicy {
     }
     public String entity(String name) { return name != null && name.length() <= 128 && entities.contains(name) ? name : "unknown"; }
     public String route(String name) { return name != null && name.length() <= 128 && routes.contains(name) ? name : null; }
+    Set<String> allowedEntities() { return entities; }
+    Set<String> allowedRoutes() { return routes; }
     static String databaseSystem(String name) {
         if (name == null || name.length() > 32) return "other";
         return switch (name) {

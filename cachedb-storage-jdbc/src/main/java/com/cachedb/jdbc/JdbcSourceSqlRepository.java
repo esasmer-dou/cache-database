@@ -35,6 +35,10 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
         String sql = validateReadOnlySql(query.sql());
         int probeLimit = Math.min(10_001, query.maxRows() + 1);
         try (Connection connection = dataSource.getConnection()) {
+            boolean pgStream = isRealPostgres(connection) && connection.getAutoCommit();
+            if (pgStream) {
+                connection.setAutoCommit(false);
+            }
             connection.setReadOnly(true);
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setQueryTimeout(query.queryTimeoutSeconds());
@@ -46,16 +50,32 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
                 try (ResultSet resultSet = statement.executeQuery()) {
                     ArrayList<T> rows = new ArrayList<>(Math.min(query.maxRows(), 128));
                     String[] labels = null;
+                    boolean directRs = codec.directResultSetAccess();
+                    int[] ordinals = null;
+                    JdbcEntitySourceLoader.RowSchema rowSchema = null;
                     while (resultSet.next()) {
                         if (rows.size() >= query.maxRows()) {
                             throw new IllegalStateException("Source SQL exceeded maxRows=" + query.maxRows());
                         }
                         if (labels == null) {
                             labels = extractLabels(resultSet.getMetaData());
+                            if (directRs) {
+                                ordinals = codec.resolveResultSetOrdinals(labels);
+                            } else {
+                                rowSchema = JdbcEntitySourceLoader.RowSchema.of(labels);
+                            }
                         }
-                        rows.add(codec.fromColumns(readColumns(resultSet, labels)));
+                        rows.add(directRs
+                                ? codec.fromResultSet(resultSet, ordinals)
+                                : codec.fromColumns(rowSchema.readRow(resultSet)));
                     }
                     return List.copyOf(rows);
+                }
+            } finally {
+                if (pgStream) {
+                    try { connection.rollback(); } catch (SQLException ignored) { }
+                    try { connection.setReadOnly(false); } catch (SQLException ignored) { }
+                    try { connection.setAutoCommit(true); } catch (SQLException ignored) { }
                 }
             }
         } catch (SQLException exception) {
@@ -81,6 +101,16 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
             labels[index - 1] = label == null || label.isBlank() ? metadata.getColumnName(index) : label;
         }
         return labels;
+    }
+
+    private static boolean isRealPostgres(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            String product = md == null ? null : md.getDatabaseProductName();
+            return product != null && product.toLowerCase(java.util.Locale.ROOT).contains("postgresql");
+        } catch (SQLException ignored) {
+            return false;
+        }
     }
 
     private LinkedHashMap<String, Object> readColumns(ResultSet resultSet, String[] labels) throws SQLException {

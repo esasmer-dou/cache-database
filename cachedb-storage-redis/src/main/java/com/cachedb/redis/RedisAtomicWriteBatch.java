@@ -257,6 +257,30 @@ return result
         this(JedisPooledOperations.of(redis), registry, keys, config, guardrail, producer, batchId);
     }
 
+    private static final java.util.regex.Pattern BATCH_ID_PATTERN =
+            java.util.regex.Pattern.compile("[A-Za-z0-9_-]{1,100}");
+    private static final MessageDigest SHA_256_PROTOTYPE = createSha256Prototype();
+
+    private static MessageDigest createSha256Prototype() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException failure) {
+            throw new ExceptionInInitializerError(failure);
+        }
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return (MessageDigest) SHA_256_PROTOTYPE.clone();
+        } catch (CloneNotSupportedException fallback) {
+            try {
+                return MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+    }
+
     public RedisAtomicWriteBatch(
             RedisClientOperations redis,
             EntityRegistry registry,
@@ -265,7 +289,7 @@ return result
             RedisGuardrailConfig guardrail,
             RedisProducerGuard producer,
             String batchId) {
-        if (batchId == null || !batchId.matches("[A-Za-z0-9_-]{1,100}"))
+        if (batchId == null || !BATCH_ID_PATTERN.matcher(batchId).matches())
             throw new IllegalArgumentException("Invalid batch id");
         this.redis = redis;
         this.registry = registry;
@@ -280,13 +304,14 @@ return result
     private EntityBinding<Object, Object> binding(Class<?> type) {
         if (encryptionRejected) throw new com.reactor.cachedb.core.crypto.CacheEncryptionException(
                 com.reactor.cachedb.core.crypto.CacheEncryptionException.Code.INTENT_KEY_UNAVAILABLE);
-        for (var binding : registry.all())
-            if (binding.metadata().entityType() == type) {
-                com.reactor.cachedb.core.protection.TenantProtectionGate.requireLegacy(binding.metadata());
-                com.reactor.cachedb.core.crypto.EncryptedStorageChecks.requireBound(binding.metadata(), binding.codec());
-                requireTenant(binding.metadata());
-                return (EntityBinding<Object, Object>) binding;
-            }
+        var found = registry.findByType(type);
+        if (found.isPresent()) {
+            var binding = found.get();
+            com.reactor.cachedb.core.protection.TenantProtectionGate.requireLegacy(binding.metadata());
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.requireBound(binding.metadata(), binding.codec());
+            requireTenant(binding.metadata());
+            return (EntityBinding<Object, Object>) binding;
+        }
         throw new IllegalArgumentException("Unregistered entity type: " + type.getName());
     }
 
@@ -477,8 +502,12 @@ return result
     @SuppressWarnings("unchecked")
     private Map<String, String> projectionPayloads(
             EntityBinding<Object, Object> binding, Object entity, Object id) {
-        Map<String, String> result = new LinkedHashMap<>();
-        for (var view : registry.projections(binding.metadata().entityName())) {
+        var projections = registry.projections(binding.metadata().entityName());
+        if (projections.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> result = LinkedHashMap.newLinkedHashMap(projections.size());
+        for (var view : projections) {
             var projection =
                     (com.reactor.cachedb.core.projection.EntityProjection<Object, Object, Object>)
                             view.projection();
@@ -487,7 +516,12 @@ return result
                             projection.projector().apply(entity), "Null batch projection");
             if (!id.equals(projection.idAccessor().apply(value)))
                 throw new IllegalArgumentException("Batch projection must retain entity identity");
-            result.put(projection.name(), projection.codec().toRedisValue(value));
+            var projCodec = projection.codec();
+            result.put(
+                    projection.name(),
+                    projCodec.binaryWireCodec()
+                            ? projCodec.toBinaryRedisValue(value)
+                            : projCodec.toRedisValue(value));
         }
         return result;
     }
@@ -654,7 +688,7 @@ return result
             arguments.add(field.getValue());
         }
         long bytes = 0;
-        for (String argument : arguments) bytes += argument.getBytes(StandardCharsets.UTF_8).length;
+        for (String argument : arguments) bytes += com.reactor.cachedb.core.codec.Utf8Length.of(argument);
         if (bytes > MAX_BYTES) throw new IllegalArgumentException("Atomic batch exceeds 4 MiB");
         if (protectedBatch) arguments.set(0, protectedFingerprint(redisKeys));
         else {
@@ -662,7 +696,7 @@ return result
             String legacy = fingerprint(redisKeys, arguments, streamFieldsStart);
             arguments.set(0, "~L2:" + legacy + ":" + logicalFingerprint(redisKeys));
         }
-        if (bytes > MAX_BYTES - arguments.get(0).getBytes(StandardCharsets.UTF_8).length)
+        if (bytes > MAX_BYTES - com.reactor.cachedb.core.codec.Utf8Length.of(arguments.get(0)))
             throw new IllegalArgumentException("Atomic batch exceeds 4 MiB");
         if (protectedBatch) {
             verifyTenantItems();
@@ -789,40 +823,36 @@ return result
     }
 
     private String logicalFingerprint(List<String> redisKeys) {
-        try {
-            var hash = MessageDigest.getInstance("SHA-256");
-            frame(hash, "cachedb-batch-logical-v2");
-            frame(hash, redisKeys.get(0)); frame(hash, redisKeys.get(1));
-            frame(hash, Integer.toString(items.size()));
-            int member = 0, projectionOffset = 2 + items.size() * 7;
-            for (Item item : items) {
-                var metadata = item.binding.metadata();
-                frame(hash, "member");
-                for (int k = 0; k < 7; k++) frame(hash, redisKeys.get(2 + member * 7 + k));
-                member++;
-                frame(hash, metadata.entityName()); frame(hash, metadata.tableName());
-                frame(hash, metadata.redisNamespace()); frame(hash, metadata.idColumn());
-                frame(hash, metadata.versionColumn()); frame(hash, metadata.deletedColumn());
-                frame(hash, metadata.activeMarkerValue()); frame(hash, metadata.deletedMarkerValue());
-                frame(hash, item.id.toString()); frame(hash, item.tenant); frame(hash, item.type.name());
-                frame(hash, item.type == OperationType.PATCH ? "hot-patch" : Long.toString(item.expected));
-                if (item.type == OperationType.UPSERT) frame(hash, item.payload);
-                var columns = new TreeMap<>(item.columns);
-                frame(hash, Integer.toString(columns.size()));
-                for (var column : columns.entrySet()) { frame(hash, column.getKey()); frame(hash, column.getValue()); }
-                var projections = new TreeMap<String, Integer>();
-                for (String name : item.projections.keySet()) { projections.put(name, projectionOffset); projectionOffset += 4; }
-                frame(hash, Integer.toString(projections.size()));
-                for (var projection : projections.entrySet()) {
-                    frame(hash, projection.getKey());
-                    if (item.type == OperationType.UPSERT) frame(hash, item.projections.get(projection.getKey()));
-                    for (int k = 0; k < 4; k++) frame(hash, redisKeys.get(projection.getValue() + k));
-                }
+        var hash = newSha256();
+        frame(hash, "cachedb-batch-logical-v2");
+        frame(hash, redisKeys.get(0)); frame(hash, redisKeys.get(1));
+        frame(hash, Integer.toString(items.size()));
+        int member = 0, projectionOffset = 2 + items.size() * 7;
+        for (Item item : items) {
+            var metadata = item.binding.metadata();
+            frame(hash, "member");
+            for (int k = 0; k < 7; k++) frame(hash, redisKeys.get(2 + member * 7 + k));
+            member++;
+            frame(hash, metadata.entityName()); frame(hash, metadata.tableName());
+            frame(hash, metadata.redisNamespace()); frame(hash, metadata.idColumn());
+            frame(hash, metadata.versionColumn()); frame(hash, metadata.deletedColumn());
+            frame(hash, metadata.activeMarkerValue()); frame(hash, metadata.deletedMarkerValue());
+            frame(hash, item.id.toString()); frame(hash, item.tenant); frame(hash, item.type.name());
+            frame(hash, item.type == OperationType.PATCH ? "hot-patch" : Long.toString(item.expected));
+            if (item.type == OperationType.UPSERT) frame(hash, item.payload);
+            var columns = new TreeMap<>(item.columns);
+            frame(hash, Integer.toString(columns.size()));
+            for (var column : columns.entrySet()) { frame(hash, column.getKey()); frame(hash, column.getValue()); }
+            var projections = new TreeMap<String, Integer>();
+            for (String name : item.projections.keySet()) { projections.put(name, projectionOffset); projectionOffset += 4; }
+            frame(hash, Integer.toString(projections.size()));
+            for (var projection : projections.entrySet()) {
+                frame(hash, projection.getKey());
+                if (item.type == OperationType.UPSERT) frame(hash, item.projections.get(projection.getKey()));
+                for (int k = 0; k < 4; k++) frame(hash, redisKeys.get(projection.getValue() + k));
             }
-            return HexFormat.of().formatHex(hash.digest());
-        } catch (NoSuchAlgorithmException failure) {
-            throw new IllegalStateException(failure);
         }
+        return HexFormat.of().formatHex(hash.digest());
     }
 
     /** A negative length represents null; embedded NULs cannot alias field boundaries. */
@@ -835,24 +865,20 @@ return result
     }
 
     private static String fingerprint(List<String> keys, List<String> args, int streamFieldsStart) {
-        try {
-            var hash = MessageDigest.getInstance("SHA-256");
-            for (String key : keys) {
-                hash.update(key.getBytes(StandardCharsets.UTF_8));
-                hash.update((byte) 0);
-            }
-            for (int i = 1; i < args.size(); i++) {
-                if (i >= streamFieldsStart && (i - streamFieldsStart) % 2 == 0
-                        && (args.get(i).equals("traceMetadata") || args.get(i).endsWith(":traceMetadata")
-                            || args.get(i).equals("nearInvalidationChannel") || args.get(i).endsWith(":nearInvalidation"))) { i++; continue; }
-                if (i == 3) continue; // Acceptance clock is not part of the retry identity.
-                if (i > 0 && args.get(i - 1).endsWith("createdAt")) continue;
-                hash.update(args.get(i).getBytes(StandardCharsets.UTF_8));
-                hash.update((byte) 0);
-            }
-            return HexFormat.of().formatHex(hash.digest());
-        } catch (NoSuchAlgorithmException failure) {
-            throw new IllegalStateException(failure);
+        var hash = newSha256();
+        for (String key : keys) {
+            hash.update(key.getBytes(StandardCharsets.UTF_8));
+            hash.update((byte) 0);
         }
+        for (int i = 1; i < args.size(); i++) {
+            if (i >= streamFieldsStart && (i - streamFieldsStart) % 2 == 0
+                    && (args.get(i).equals("traceMetadata") || args.get(i).endsWith(":traceMetadata")
+                        || args.get(i).equals("nearInvalidationChannel") || args.get(i).endsWith(":nearInvalidation"))) { i++; continue; }
+            if (i == 3) continue; // Acceptance clock is not part of the retry identity.
+            if (i > 0 && args.get(i - 1).endsWith("createdAt")) continue;
+            hash.update(args.get(i).getBytes(StandardCharsets.UTF_8));
+            hash.update((byte) 0);
+        }
+        return HexFormat.of().formatHex(hash.digest());
     }
 }

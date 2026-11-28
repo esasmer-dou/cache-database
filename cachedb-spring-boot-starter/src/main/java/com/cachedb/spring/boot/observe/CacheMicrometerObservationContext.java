@@ -8,11 +8,28 @@ import java.util.List;
 public final class CacheMicrometerObservationContext extends Observation.Context {
     public static final String ORIGIN_LINKS_KEY = "cachedb.origin.links";
     private final CacheOperation operation;
+    private List<CacheSpanLink> links = List.of();
     CacheMicrometerObservationContext(CacheOperation operation) {
         this.operation = operation;
-        put(ORIGIN_LINKS_KEY, List.<CacheSpanLink>of());
     }
     public CacheOperation operation() { return operation; }
-    public List<CacheSpanLink> originLinks() { return getRequired(ORIGIN_LINKS_KEY); }
-    void originLinks(List<CacheSpanLink> links) { put(ORIGIN_LINKS_KEY, List.copyOf(links)); }
+    public List<CacheSpanLink> originLinks() { return links; }
+    void originLinks(List<CacheSpanLink> links) {
+        this.links = List.copyOf(links);
+        if (!this.links.isEmpty()) {
+            put(ORIGIN_LINKS_KEY, this.links);
+        }
+    }
+    @Override
+    @SuppressWarnings("unchecked")
+    public <T> T get(Object key) {
+        if (ORIGIN_LINKS_KEY.equals(key)) {
+            return (T) links;
+        }
+        return super.get(key);
+    }
+    @Override
+    public boolean containsKey(Object key) {
+        return ORIGIN_LINKS_KEY.equals(key) || super.containsKey(key);
+    }
 }

@@ -548,6 +548,7 @@ final class RedisReadCoalescer implements AutoCloseable {
     }
 
     private void releaseQueueReservationAfterIo(Request request) {
+        if (!request.queueReserved) return;
         lock.lock();
         try { releaseQueueReservation(request); }
         finally { lock.unlock(); }
@@ -663,7 +664,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         volatile ScheduledFuture<?> alarm;
         volatile boolean hasAdmission;
         boolean queued; // Actual deque membership, guarded by lock.
-        boolean queueReserved; // Held through definite physical completion, including debatching.
+        volatile boolean queueReserved; // Held through definite physical completion, including debatching.
         boolean individual; // A budget-only retry must not be merged again.
 
         Request(String entity, String tombstone, boolean needTtl, boolean async) {

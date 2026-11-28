@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.4] - 2026-11-28
+
+Deep performance, memory, and round-trip optimization release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.4.md) · [TR Notlar](tr/docs/releases/v0.19.4.md)).
+
+### Added
+- **Direct generated JDBC `ResultSet` hydration (`EntityCodec.fromResultSet`, `CacheEntityProcessor`):** Compile-time generated ordinal-indexed `ResultSet` decoders for unencrypted entities plus O(1) case-insensitive `RowSchema`/`IndexedRowMap` fallback, cutting JDBC hydration heap allocation by ~76% and accelerating row loading by ~56%.
+- **Request-scoped query index planning & single-RTT Lua helpers (`RedisQueryIndexManager`):** Added `IndexQueryScope` request memoization and `EVALSHA` Lua scripts for histograms (`51 → 1 RTT`) and bounded `SMEMBERS`/`ZRANGEBYSCORE` (`2 → 1 RTT`), cutting combined index planning RTTs by ~81%.
+- **Lock-free entity registry & O(1) type lookup (`DefaultEntityRegistry`, `EntityRegistry.findByType`):** Replaced read-locked registry snapshots with a Copy-On-Write `RegistrySnapshot` (**31.6× faster** under 8-thread contention, **-91% allocation**).
+- **Decoded-only L1 near-cache storage (`RedisNearCacheCoordinator.Store.putDecoded`):** Eliminated duplicate raw payload retention for deeply-immutable entities (**3× more entries** in the same byte budget) with intrusive doubly-linked LRU eviction and single-`nanoTime` lookups (**+22% 8-thread L1 TPS**).
+
+### Changed
+- **Zero-CAS `BinaryPayloadCodec` & `VERSION_3_ENVELOPE`:** Platform-thread `ThreadLocal` scratch buffers, single-pass C2-inlined ASCII encoding, zero-allocation `OffsetDateTime`, 64-bit `lowPresenceMask`, cached `Enum` constant arrays, and binary schema-version envelopes (**+18–21% faster**, **-27% to -38% allocation**).
+- **Multi-provider SQL & write-behind batching:** Cached physical JDBC connection schema context in `JdbcWriteFence`, constant-SQL PostgreSQL `UNNEST` claims/upserts/deletes, 1-RTT SQL Server `OPENJSON` claims & combined `LOCK_TIMEOUT` swap, Oracle `JSON_TABLE` seeding & O(log N) `ORA-00001` bisect recovery, single-query batched `JdbcTenantPurgeGuard.authorizeWrites` (`16 → 1 SQL RTT`), pipelined `XACK + XDEL` in `RedisWriteBehindWorker`, and `EVALSHA` in `RedisDurabilityTracker` / `RedisVersionedHydrator` / `RedisStandaloneIndexSnapshot`.
+- **Redis index diffs, residual preload & Spring/JSON/Spool tuning:** Preloaded residual filter entities (-50% `MGET`+decode), diff-only index metadata updates with non-score `ZREM` skipped (-33% commands), lock-free `CacheDbCache` L1 + cached scalars, lower-allocation `MicrometerCacheObservationRecorder` (-17% allocation), single/final-page `count()` skip in `AbstractCacheDbSpringDataRepository` (-50% calls), raw binary DEFLATE in `SnapshotSpool` (-25% disk, 2× faster, -83% allocation), single-pass `JsonTokenWriter` + `UnsynchronizedStringReader`, and lock-free CAS `JdbcPooledSequenceIdGenerator`.
+
+### Fixed
+- **`ProjectionSchema` null-field `BINARY_V2` decoding:** Marked all schema ordinals present in `fromWireBytes` and `fromBinaryRedisValue` so nullable projection columns decode cleanly as `null` instead of throwing `IllegalArgumentException`.
+- **`RedisWriteBehindWorker` dead-code compaction guard & `MssqlWriteBehindFlusher` probe sizing:** Fixed the unreachable protection guard before batch compaction and corrected `maxProbeRows` to use SQL Server's 2-parameter-per-row probe limit.
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0` through `0.19.3`.
+- `RedisFunctionsConfig` advances `libraryVersion` to `"0.19.4"` on `cachedb_v019` so startup performs automatic lease-coordinated `FUNCTION LOAD REPLACE` without `FUNCTION FLUSH`.
+
+---
+
 ## [0.19.3] - 2026-11-28
 
 Maintenance release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.3.md) · [TR Notlar](tr/docs/releases/v0.19.3.md)).

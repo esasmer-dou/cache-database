@@ -27,10 +27,84 @@ public final class DefaultEntityRegistry implements EntityRegistry {
     private final com.reactor.cachedb.core.crypto.CacheKeyProvider keyProvider;
     private final Map<String, EntityBinding<?, ?>> bindings = new LinkedHashMap<>();
     private final Map<String,EntityBinding<?,?>> protectedBindings=new LinkedHashMap<>();
+    private final Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionBindings = new LinkedHashMap<>();
+    private volatile RegistrySnapshot snapshot = RegistrySnapshot.EMPTY;
+
+    private static final class RegistrySnapshot {
+        static final RegistrySnapshot EMPTY = new RegistrySnapshot(
+                Map.of(), Map.of(), java.util.List.of(), java.util.List.of(), Map.of(), Map.of());
+
+        final Map<String, EntityBinding<?, ?>> byName;
+        final Map<Class<?>, EntityBinding<?, ?>> byType;
+        final java.util.List<EntityBinding<?, ?>> all;
+        final java.util.List<EntityBinding<?, ?>> tenantProtected;
+        final Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionsByEntity;
+        final Map<String, java.util.List<EntityProjectionBinding<?, ?, ?>>> projectionListsByEntity;
+
+        private RegistrySnapshot(
+                Map<String, EntityBinding<?, ?>> byName,
+                Map<Class<?>, EntityBinding<?, ?>> byType,
+                java.util.List<EntityBinding<?, ?>> all,
+                java.util.List<EntityBinding<?, ?>> tenantProtected,
+                Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionsByEntity,
+                Map<String, java.util.List<EntityProjectionBinding<?, ?, ?>>> projectionListsByEntity) {
+            this.byName = byName;
+            this.byType = byType;
+            this.all = all;
+            this.tenantProtected = tenantProtected;
+            this.projectionsByEntity = projectionsByEntity;
+            this.projectionListsByEntity = projectionListsByEntity;
+        }
+    }
+
+    private void publishSnapshotLocked() {
+        Map<String, EntityBinding<?, ?>> byNameCopy = bindings.isEmpty()
+                ? Map.of()
+                : java.util.Collections.unmodifiableMap(new LinkedHashMap<>(bindings));
+        java.util.List<EntityBinding<?, ?>> allCopy = bindings.isEmpty()
+                ? java.util.List.of()
+                : java.util.List.copyOf(bindings.values());
+        Map<Class<?>, EntityBinding<?, ?>> byTypeCopy;
+        if (allCopy.isEmpty()) {
+            byTypeCopy = Map.of();
+        } else {
+            java.util.HashMap<Class<?>, EntityBinding<?, ?>> typeMap = java.util.HashMap.newHashMap(allCopy.size());
+            for (EntityBinding<?, ?> binding : allCopy) {
+                typeMap.putIfAbsent(binding.metadata().entityType(), binding);
+            }
+            byTypeCopy = Map.copyOf(typeMap);
+        }
+        java.util.List<EntityBinding<?, ?>> protectedCopy = protectedBindings.isEmpty()
+                ? java.util.List.of()
+                : java.util.List.copyOf(protectedBindings.values());
+        Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projByEntity;
+        Map<String, java.util.List<EntityProjectionBinding<?, ?, ?>>> projLists;
+        if (projectionBindings.isEmpty()) {
+            projByEntity = Map.of();
+            projLists = Map.of();
+        } else {
+            java.util.HashMap<String, Map<String, EntityProjectionBinding<?, ?, ?>>> mapCopy =
+                    java.util.HashMap.newHashMap(projectionBindings.size());
+            java.util.HashMap<String, java.util.List<EntityProjectionBinding<?, ?, ?>>> listCopy =
+                    java.util.HashMap.newHashMap(projectionBindings.size());
+            for (Map.Entry<String, Map<String, EntityProjectionBinding<?, ?, ?>>> entry : projectionBindings.entrySet()) {
+                Map<String, EntityProjectionBinding<?, ?, ?>> inner = entry.getValue();
+                if (inner == null || inner.isEmpty()) {
+                    mapCopy.put(entry.getKey(), Map.of());
+                    listCopy.put(entry.getKey(), java.util.List.of());
+                } else {
+                    mapCopy.put(entry.getKey(), java.util.Collections.unmodifiableMap(new LinkedHashMap<>(inner)));
+                    listCopy.put(entry.getKey(), java.util.List.copyOf(inner.values()));
+                }
+            }
+            projByEntity = Map.copyOf(mapCopy);
+            projLists = Map.copyOf(listCopy);
+        }
+        snapshot = new RegistrySnapshot(byNameCopy, byTypeCopy, allCopy, protectedCopy, projByEntity, projLists);
+    }
+
     @Override public Collection<EntityBinding<?,?>> tenantProtectedBindings(){
-        registryLock.lock();
-        try{return protectedBindings.isEmpty()?java.util.List.of():java.util.List.copyOf(protectedBindings.values());}
-        finally{registryLock.unlock();}
+        return snapshot.tenantProtected;
     }
     private void protectionBinding(EntityBinding<?,?> binding){
         if(binding.metadata().tenantPurgeEnabled()){
@@ -39,7 +113,6 @@ public final class DefaultEntityRegistry implements EntityRegistry {
             protectedBindings.put(binding.metadata().entityName(),binding);
         }else protectedBindings.remove(binding.metadata().entityName());
     }
-    private final Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionBindings = new LinkedHashMap<>();
 
     public DefaultEntityRegistry(ResourceLimits resourceLimits) {
         this(resourceLimits, null);
@@ -104,6 +177,7 @@ public final class DefaultEntityRegistry implements EntityRegistry {
                 );
                 protectionBinding(updated);
                 bindings.put(metadata.entityName(), updated);
+                publishSnapshotLocked();
                 return updated;
             }
             if (bindings.size() >= resourceLimits.maxRegisteredEntities()) {
@@ -120,6 +194,7 @@ public final class DefaultEntityRegistry implements EntityRegistry {
             );
             protectionBinding(binding);
             bindings.put(metadata.entityName(), binding);
+            publishSnapshotLocked();
             return binding;
         } finally {
             registryLock.unlock();
@@ -143,6 +218,7 @@ public final class DefaultEntityRegistry implements EntityRegistry {
             );
             EntityProjectionBinding<T, P, ID> binding = new EntityProjectionBinding<>(metadata.entityName(), projection);
             entityProjections.put(projection.name(), binding);
+            publishSnapshotLocked();
             return binding;
         } finally {
             registryLock.unlock();
@@ -191,49 +267,36 @@ public final class DefaultEntityRegistry implements EntityRegistry {
 
     @Override
     public Optional<EntityBinding<?, ?>> find(String entityName) {
-        registryLock.lock();
-        try {
-            return Optional.ofNullable(bindings.get(entityName));
-        } finally {
-            registryLock.unlock();
+        return Optional.ofNullable(snapshot.byName.get(entityName));
+    }
+
+    @Override
+    public Optional<EntityBinding<?, ?>> findByType(Class<?> entityType) {
+        if (entityType == null) {
+            return Optional.empty();
         }
+        return Optional.ofNullable(snapshot.byType.get(entityType));
     }
 
     @Override
     public Optional<EntityProjectionBinding<?, ?, ?>> findProjection(String entityName, String projectionName) {
-        registryLock.lock();
-        try {
-            Map<String, EntityProjectionBinding<?, ?, ?>> entityProjections = projectionBindings.get(entityName);
-            if (entityProjections == null) {
-                return Optional.empty();
-            }
-            return Optional.ofNullable(entityProjections.get(projectionName));
-        } finally {
-            registryLock.unlock();
+        Map<String, EntityProjectionBinding<?, ?, ?>> entityProjections =
+                snapshot.projectionsByEntity.get(entityName);
+        if (entityProjections == null) {
+            return Optional.empty();
         }
+        return Optional.ofNullable(entityProjections.get(projectionName));
     }
 
     @Override
     public Collection<EntityProjectionBinding<?, ?, ?>> projections(String entityName) {
-        registryLock.lock();
-        try {
-            Map<String, EntityProjectionBinding<?, ?, ?>> entityProjections = projectionBindings.get(entityName);
-            if (entityProjections == null || entityProjections.isEmpty()) {
-                return java.util.List.of();
-            }
-            return java.util.List.copyOf(entityProjections.values());
-        } finally {
-            registryLock.unlock();
-        }
+        java.util.List<EntityProjectionBinding<?, ?, ?>> list =
+                snapshot.projectionListsByEntity.get(entityName);
+        return list == null ? java.util.List.of() : list;
     }
 
     @Override
     public Collection<EntityBinding<?, ?>> all() {
-        registryLock.lock();
-        try {
-            return java.util.List.copyOf(bindings.values());
-        } finally {
-            registryLock.unlock();
-        }
+        return snapshot.all;
     }
 }
