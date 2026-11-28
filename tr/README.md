@@ -1,17 +1,18 @@
 # CacheDB
 
-> **Sürüm belgeleri: 0.19.0.** [Sürüm notları](docs/releases/v0.19.0.md)
-> ve [geçiş rehberi](docs/upgrading-to-0.19.md). Gerçek paket erişimi ve sağlama toplamları için
-> sürüm sayfası yetkilidir; belge tek başına yayım veya kabul kanıtı değildir.
+> **Güncel framework sürümü: 0.19.1 (Java 21 `0.19.x` hattı).** [0.19.1 sürüm notları](docs/releases/v0.19.1.md), [0.19.0 özellik notları](docs/releases/v0.19.0.md),
+> [geçiş rehberi](docs/upgrading-to-0.19.md) ve [değişiklik günlüğü](../CHANGELOG.md). Eşleşen paketler ve
+> SHA-256 sağlama toplamları [sürüm sayfasında](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.1)
+> ve herkese açık Maven deposunda yayımlanmıştır; paket erişimi, uygulamaya özel canlıya geçiş veya Data Guard GA onayı değildir.
 
 > [Sürümler ve indirmeler](https://github.com/esasmer-dou/cache-database/releases) | [herkese açık Maven deposu](https://esasmer-dou.github.io/cache-database/maven2). Maven ile indirmek için GitHub token'ı veya framework kaynak kodunu derlemek gerekmez.
 
 [English](../README.md) | Türkçe
 
-**0.18.1:** [Yakın önbellek, gruplama ve bileşik indeksler](docs/yakin-onbellek-facet-bilesik-indeksler.md);
+**Java 17 LTS bakım hattı (0.18.1):** [Yakın önbellek, gruplama ve bileşik indeksler](docs/yakin-onbellek-facet-bilesik-indeksler.md);
 toplu L1 okumalarını, soft-TTL yenilemeyi, minimum sürümlü entity okumalarını,
 tenant kapsamlı batch/projection işlemlerini ve açık JDBC gruplama ayarını açıklar.
-[Sürüm notları ve kabul durumu](docs/releases/v0.18.1.md).
+[v0.18.1 sürüm notları](docs/releases/v0.18.1.md).
 
 [![Son sürüm](https://img.shields.io/github/v/release/esasmer-dou/cache-database?display_name=tag&sort=semver)](https://github.com/esasmer-dou/cache-database/releases/latest)
 [![Production doğrulaması](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml/badge.svg?branch=main)](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml)
@@ -53,8 +54,8 @@ doğrulanmalıdır.
 | Sürüm bilgisi | Değer |
 | --- | --- |
 | Yayımlanmış son sürüm | [GitHub sürümü](https://github.com/esasmer-dou/cache-database/releases/latest) |
-| Sürüm belgeleri | `0.19.0`; gerçek paket erişimi ve sağlama toplamları için sürüm sayfası yetkilidir |
-| 0.19.0 için minimum Java ve kütüphane bytecode seviyesi | Java 21+ (LTS) |
+| Sürüm belgeleri | `0.19.1`; gerçek paket erişimi ve sağlama toplamları için sürüm sayfası yetkilidir |
+| 0.19.x (`0.19.1`) için minimum Java ve kütüphane bytecode seviyesi | Java 21+ (LTS) |
 | Çalıştırılabilir örnekler | Java 21 |
 | Yerel sağlayıcı test topolojisi | Redis 8, PostgreSQL 16, SQL Server 2022, Oracle Database Free 23 |
 | Uygulama API'si | Derleme sırasında üretilen `@CacheRepository` interface'leri |
@@ -82,24 +83,25 @@ karışık sürüm filosunda bildirim yayınını kapatmayın. Kapsam aktarımı
 iki kat benchmark hedefini de elde edilmiş sonuç saymayın. [Geçiş rehberi](docs/upgrading-to-0.19.md),
 açık seçimleri, kapasite hatalarını ve geri dönüş sınırlarını açıklar.
 
-## 0.18.1 Sürümü
+## Tarihsel 0.18.1 Sürümü (Java 17 Bakım Hattı)
 
-`0.18.1`, 0.18.0 ile gelen toplu L1, soft TTL, causal okuma ve bileşik indeks
-davranışlarını sağlamlaştırır. İndeks imzası koruması, slota göre causal okuma,
-görev kapsamının açıkça taşınması, runtime'a özel yenileme havuzu ve JDBC gruplama
-tanıları eklenir. Mevcut gruplama, tenant işlemleri, sayısal alan değişimleri,
-bildirimler, eski veri biçimini okuma ve sıkıştırma desteği korunur.
+`0.18.1`, Java 17 uyumlu son bakım hattıdır ve 0.18.0 ile gelen toplu L1, soft TTL,
+causal okuma ve bileşik indeks davranışlarını sağlamlaştırır. İndeks imzası koruması,
+slota göre causal okuma, görev kapsamının açıkça taşınması, runtime'a özel yenileme
+havuzu ve JDBC gruplama tanıları eklenir. Mevcut gruplama, tenant işlemleri, sayısal
+alan değişimleri, bildirimler, eski veri biçimini okuma ve sıkıştırma desteği korunur.
 Bu özellikler her SQL sorgusunu önbelleğe alma, dağıtık XA, kalıcı CDC veya eski/yeni
 uygulama sürümleri arasında otomatik uyumluluk garantisi değildir. SQL kapasite,
-kalıcılık ve silme koruması sözleşmeleri korunur. Geçiş için
+kalıcılık ve silme koruması sözleşmeleri korunur. Tarihsel 0.18.1 kapsamı için
 [v0.18.1 sürüm notlarını](docs/releases/v0.18.1.md) ve
 [sınırlı çalışma rehberini](docs/sinirli-calisma-islemleri.md) okuyun.
 
-BOM, annotation processor ve sağlayıcı starter'ını `0.18.1` ile eşitleyin.
-Üretilmiş binding'leri yeniden derleyin; [kalıcı sürüm tablosunu](docs/kalici-yazma-surumleri.md)
-hazırlayın ve geçişten önce eski worker'ları devreden çıkarın. Framework paketinin
-yayımlanması; uygulamanızın canlı ortam yollarını, Oracle Data Guard veya
-SQL Server Always On topolojisini kendiliğinden doğrulamaz.
+Java 17 üzerinde kalan uygulamalar BOM, annotation processor ve sağlayıcı starter'ını
+`0.18.1` ile eşitlemelidir (Java 21+ yükseltmelerinde tüm modüller `0.19.1` ile
+eşitlenir); [kalıcı sürüm tablosunu](docs/kalici-yazma-surumleri.md) hazırlayın ve
+geçişten önce eski worker'ları devreden çıkarın. Framework paketinin yayımlanması;
+uygulamanızın canlı ortam yollarını, Oracle Data Guard veya SQL Server Always On
+topolojisini kendiliğinden doğrulamaz.
 
 Katı 50 ms test hedefi, ilk kullanım dâhil Jackson'sız üretilen codec/snapshot
 senaryolarına uygulanır. Eski mapper API'lerinin uyumluluğu test edilir;
@@ -108,7 +110,7 @@ Bu hedef, her ortamda geçerli bir canlı sistem gecikmesi garantisi değildir.
 
 ## Güncel Hızlı Başlangıç Koordinatları
 
-Aşağıdaki hızlı başlangıç 0.19.0 sürümünü hedefler. Kullanımdan önce gerçek ve uyumlu paketleri
+Aşağıdaki hızlı başlangıç 0.19.1 sürümünü hedefler. Kullanımdan önce gerçek ve uyumlu paketleri
 ve sağlama toplamlarını [sürüm sayfasından](https://github.com/esasmer-dou/cache-database/releases) doğrulayın.
 Kaynak sürümü yayımı kanıtlamaz veya karışık sürüm geçişine izin vermez. Önceki 0.18.1 rehberi tarihseldir.
 
@@ -219,13 +221,13 @@ Bu sıra ürün sözleşmesini, sınırsız CRUD metotlarıyla başlamaktan daha
 
 ## 5 Dakikada Spring Boot Kurulumu
 
-BOM, processor ve sağlayıcı starter sürümlerini eşitleyin. Aşağıdaki örnek `0.19.0` içindir;
+BOM, processor ve sağlayıcı starter sürümlerini eşitleyin. Aşağıdaki örnek `0.19.1` içindir;
 kimlik doğrulaması istemeyen CacheDB Maven deposunu veya sürüm paketini kullanmadan önce
 gerçek paket erişimini ve sağlama toplamlarını sürüm sayfasından doğrulayın.
 
 ```xml
 <properties>
-    <cachedb.version>0.19.0</cachedb.version>
+    <cachedb.version>0.19.1</cachedb.version>
     <jedis.version>5.2.0</jedis.version>
 </properties>
 

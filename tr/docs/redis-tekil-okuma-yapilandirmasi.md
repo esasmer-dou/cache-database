@@ -1,5 +1,7 @@
 # Redis Tekil Okumalarının Birleştirilmesi
 
+English version: [../../docs/redis-point-read-configuration.md](../../docs/redis-point-read-configuration.md)
+
 Her CacheDatabase, ön plan istemcisi için tek bir RedisReadRuntime yönetir. DefaultCacheSession, farklı politikalarla oluşturulan repository nesneleri ve fetch-plan kopyaları bu runtime'ı ve sınırlı kabul durumunu paylaşır. Repository nesneleri kendi transportlarını oluşturmaz veya kapatmaz. Eski bağımsız repository/session kurucuları, yaşam döngüsü sahibi açıkça ortak okuma durumu sağlamadıkça doğrudan okumayı korur.
 
 Bu entegrasyon yalnız senkron findById ve findHotById okumalarının transportunu yönlendirir. Toplu okuma, sorgu ve yenileme davranışları değişmez. Varlık çözümlemesi, kiracı denetimleri, sıcak veri politikası, kaynak sisteme dönüş ve fetch-plan genişletmesi transport tamamlandıktan sonra çağıran thread üzerinde kalır; uygulama nesneleri veya çağıranın ThreadLocal durumu ham okuma birleştiricisi üzerinden paylaşılmaz.

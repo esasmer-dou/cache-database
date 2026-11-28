@@ -1,0 +1,155 @@
+name: CI Unit and Contracts
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci-contracts-and-docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Run repository architecture, documentation, sample, and workflow contract gates
+        shell: pwsh
+        run: |
+          ./tools/ci/validate-framework-readiness.ps1
+          ./tools/ci/check-framework-principles.ps1
+          ./tools/ci/test-framework-principles.ps1
+          ./tools/ci/check-tr-docs.ps1
+          ./tools/ci/check-markdown-links.ps1
+          ./tools/ci/check-readme-quality.ps1
+          ./tools/samples/sync-feature-guide.ps1 -Check
+          ./tools/ci/check-postman-collections.ps1
+          ./tools/ci/check-v018-sample-coverage.ps1
+          node ./tools/ci/test-v019-sample-matrix.mjs
+          node ./tools/ci/test-v019-sample-runtime.mjs --original-cell-controls
+          node ./tools/ci/check-v019-audit-scenarios.mjs
+          node ./tools/ci/check-v019-encryption-scenarios.mjs
+          ./tools/ci/test-v019-postman-contract.ps1
+          ./tools/ci/test-range-data-postman-contract.ps1
+          ./tools/ci/test-audit-postman-contract.ps1
+          node ./tools/ci/test-redis-fixture-probes.mjs
+          ./tools/ci/check-sample-provider-parity.ps1
+          ./tools/ci/test-sample-provider-parity.ps1
+          ./tools/ci/check-sample-framework-usage.ps1
+          ./tools/ci/test-workflow-trigger-contract.ps1 -EvidenceDirectory ./target/workflow-trigger-controls
+          ./tools/ci/test-ga-release-workflow-contract.ps1 -EvidenceDirectory ./target/ga-workflow-controls
+          ./tools/ci/test-prepublication-readiness.ps1 -EvidenceDirectory ./target/prepublication-controls
+          ./tools/ci/test-full-environment-gate.ps1
+          ./tools/ci/test-public-api-compatibility.ps1
+          ./tools/ci/test-jmh-measurement-gates.ps1
+          ./tools/ci/test-performance-execution-wiring.ps1 -EvidenceDirectory ./target/performance-execution-wiring-controls
+          ./tools/ci/test-benchmark-tool-packaging.ps1 -EvidenceDirectory ./target/benchmark-tool-packaging-controls
+          ./tools/ci/test-t9-feature-evidence.ps1
+
+  unit-tests-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        distribution: [temurin, semeru]
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: ${{ matrix.distribution }}
+          java-version: "21"
+          cache: maven
+      - name: Install reactor artifacts and run all non-container unit and processor suites (${{ matrix.distribution }} JDK 21)
+        run: |
+          mvn -B -ntp -DskipTests install
+          mvn -B -ntp test -pl "!cachedb-integration-tests,!cachedb-production-tests"
+          mvn -B -ntp -f tools/benchmarks/redis/pom.xml test
+      - name: Run standalone sample unit, encryption, and tenant-purge contract suites (${{ matrix.distribution }} JDK 21)
+        shell: pwsh
+        run: |
+          foreach ($sample in @('sample-cache-database-postgresql', 'sample-cache-database-mssql', 'sample-cache-database-oracle')) {
+            mvn -B -ntp -f "$sample/pom.xml" clean test
+            if ($LASTEXITCODE -ne 0) { throw "$sample default unit suite failed" }
+            mvn -B -ntp -f "$sample/pom.xml" -Pencrypted-demo clean test "-Dtest=EncryptedNoteContractTest"
+            if ($LASTEXITCODE -ne 0) { throw "$sample encrypted-demo contract suite failed" }
+            mvn -B -ntp -f "$sample/pom.xml" -Ptenant-purge-demo clean test "-Dtest=TenantPurgeOptInTest,TenantPurgeContractTest"
+            if ($LASTEXITCODE -ne 0) { throw "$sample tenant-purge-demo contract suite failed" }
+          }
+
+  redis-postgres-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:8-alpine
+        ports: ["16383:6379", "6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 20
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: LocalFixture_7p92_test
+        ports: ["15435:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Install reactor artifacts for smoke and benchmark suites
+        run: mvn -B -ntp -DskipTests install
+      - name: Apply PostgreSQL V019..V019_7 data-protection migrations
+        env:
+          POSTGRES: ${{ job.services.postgres.id }}
+        run: |
+          set -eu
+          migrations=cachedb-storage-jdbc/src/main/resources/com/reactor/cachedb/jdbc/migrations/postgres
+          {
+            printf '%s\n' 'BEGIN;'
+            cat "$migrations/V019__tenant_protection.sql" \
+                "$migrations/V019_1__purge_facade.sql" \
+                "$migrations/V019_2__purge_list_scan_kind.sql" \
+                "$migrations/V019_3__source_owner_onboarding.sql" \
+                "$migrations/V019_4__initial_source_bootstrap.sql" \
+                "$migrations/V019_5__namespace_bootstrap_once.sql" \
+                "$migrations/V019_6__empty_tenant_activation.sql" \
+                "$migrations/V019_7__fresh_identity_allocator.sql"
+            printf '%s\n' 'COMMIT;'
+          } | docker exec -i "$POSTGRES" psql -U postgres -d postgres -v ON_ERROR_STOP=1
+      - name: Run Redis, PostgreSQL, and Virtual-Thread JFR pinning suites
+        env:
+          MAVEN_OPTS: -Xmx1024m
+          CACHEDB_SNAPSHOT_POSTGRES_URL: jdbc:postgresql://127.0.0.1:15435/postgres
+          CACHEDB_SNAPSHOT_POSTGRES_USER: postgres
+          CACHEDB_SNAPSHOT_POSTGRES_PASSWORD: LocalFixture_7p92_test
+        run: >-
+          mvn -B -ntp -Pvirtual-thread-readiness -pl cachedb-spring-boot-starter,cachedb-processor -am test
+          "-Dtest=JfrPinningRecorderTest,RedisReadCoalescingRedisTest,CacheAsyncRedisTest,CacheRepositoryInitializationVirtualThreadRedisTest,CacheTenantRuntimeVirtualThreadRedisTest,CacheDbCacheVirtualThreadRedisTest,GeneratedInitialProtectedVirtualThreadRedisTest"
+          -Dsurefire.failIfNoSpecifiedTests=false
+          -Dcachedb.jfr.required=true
+          -Dcachedb.snapshot.redis=true -Dcachedb.snapshot.providers=true
+          -Dcachedb.initial.isolatedSql=true -Dcachedb.initial.native.provider=postgres
+          -Dcachedb.snapshot.redis.host=127.0.0.1 -Dcachedb.snapshot.redis.port=16383
+      - name: Verify completed JFR recordings have zero CacheDB carrier pinning
+        shell: pwsh
+        run: |
+          ./tools/ci/test-virtual-thread-pinning.ps1 -EvidenceDirectory ./target/pinning-controls
+          $recordings = @(Get-ChildItem -Path . -Recurse -File -Filter 'virtual-threads-*.jfr')
+          if ($recordings.Count -eq 0) { throw 'Missing virtual-thread JFR recordings.' }
+          ./tools/ci/check-virtual-thread-pinning.ps1 -RecordingPath $recordings.FullName
+      - name: Run diagnostic JMH benchmark smoke on standard runner
+        shell: pwsh
+        run: |
+          mvn -B -ntp -Pinmemory-benchmarks -f tools/benchmarks/inmemory/pom.xml package -DskipTests
+          mvn -B -ntp -Predis-benchmarks-v019 -f tools/benchmarks/redis/pom.xml package -DskipTests
+          java -jar tools/benchmarks/inmemory/target/benchmarks.jar "InMemoryFixtureBenchmark.warmedFixture" -p scenario=entity -f 1 -wi 1 -i 1 -w 500ms -r 500ms -foe true -rf json -rff target/inmemory-smoke.json
+          java -jar tools/benchmarks/redis/target/features-v019/benchmarks-v019-features.jar "RedisRepositoryBenchmark\.(l1HitFindById|l1MissFindById|saveSingle)$" -jvmArgsAppend "-Xms256m -Xmx512m -Dcachedb.bench.redis=127.0.0.1:16383" -f 1 -wi 1 -i 1 -w 500ms -r 500ms -t 1 -foe true -rf json -rff target/redis-smoke.json

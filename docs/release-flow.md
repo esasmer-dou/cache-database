@@ -1,5 +1,7 @@
 # Stable Release Flow
 
+Turkish version: [../tr/docs/release-flow.md](../tr/docs/release-flow.md)
+
 Every stable release uses one immutable SDK artifact set. The release tag
 identifies its source; a reviewed source-equivalence record must explain any
 documentation or validation-tool changes made after the SDK build.

@@ -1,5 +1,7 @@
 # Generated Encrypted Codecs And Queued Writes
 
+Turkish version: [../tr/docs/sifreli-codec-kuyruk.md](../tr/docs/sifreli-codec-kuyruk.md)
+
 ## Explicit Runtime Binding
 
 `EntityMetadata.encryptedColumns()` is an immutable physical-column map of core

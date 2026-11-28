@@ -1,5 +1,7 @@
 # Tuning Parametreleri
 
+English version: [../../docs/tuning-parameters.md](../../docs/tuning-parameters.md)
+
 Bu doküman, kod değiştirmeden ayarlanabilen runtime parametrelerini toplar.
 Karar verme rehberi arıyorsan önce [Production Tuning Rehberi](production-tuning-rehberi.md)
 sayfasını oku; bu sayfa daha çok property referansı olarak kullanılmalıdır.

@@ -1,5 +1,7 @@
 # Tenant Read Fencing
 
+Turkish version: [../tr/docs/kiraci-okuma-citi.md](../tr/docs/kiraci-okuma-citi.md)
+
 Read fencing is opt-in for a registered tenant-protected entity. Field encryption alone does
 not enable tenant purge protection.
 

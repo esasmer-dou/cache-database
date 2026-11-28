@@ -1,5 +1,7 @@
 # Geçiş Planlayıcı
 
+English version: [../../docs/migration-planner.md](../../docs/migration-planner.md)
+
 Geçiş Planlayıcı, desteklenen JDBC kaynak veritabanında mevcut tabloları ve
 çalışan bir ORM yapısı olan ekiplerin CacheDB'ye geçişi kanıta dayalı biçimde
 değerlendirmesi için yönetim arayüzünde sunulan akıştır.

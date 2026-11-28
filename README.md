@@ -1,17 +1,18 @@
 # CacheDB
 
-> **Release documentation: 0.19.0.** [Release notes](docs/releases/v0.19.0.md) and
-> [upgrade guide](docs/upgrading-to-0.19.md). The release page is authoritative for
-> actual package availability and checksums; documentation alone does not establish publication or acceptance.
+> **Current framework release: 0.19.1 (Java 21 `0.19.x` line).** [0.19.1 release notes](docs/releases/v0.19.1.md), [0.19.0 feature notes](docs/releases/v0.19.0.md),
+> [upgrade guide](docs/upgrading-to-0.19.md), and [changelog](CHANGELOG.md). Matching artifacts and SHA-256
+> checksums are published on the [release page](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.1)
+> and public Maven repository; package availability is separate from application-specific cutover or Data Guard GA qualification.
 
 > [Releases and downloads](https://github.com/esasmer-dou/cache-database/releases) | [public Maven repository](https://esasmer-dou.github.io/cache-database/maven2). Maven downloads do not require a GitHub token or a framework source build.
 
 English | [Türkçe](tr/README.md)
 
-**0.18.1:** [Near cache, facets and composite indexes](docs/near-cache-facets-indexes.md)
+**Java 17 LTS maintenance line (0.18.1):** [Near cache, facets and composite indexes](docs/near-cache-facets-indexes.md)
 covers bulk L1 reads, soft-TTL refresh, minimum-version entity reads, tenant-scoped
 atomic batches and projections, grouped aggregates, and explicit JDBC compaction.
-[Release notes and acceptance status](docs/releases/v0.18.1.md).
+[v0.18.1 release notes](docs/releases/v0.18.1.md).
 
 [![Latest release](https://img.shields.io/github/v/release/esasmer-dou/cache-database?display_name=tag&sort=semver)](https://github.com/esasmer-dou/cache-database/releases/latest)
 [![Production evidence](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml/badge.svg?branch=main)](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml)
@@ -52,8 +53,8 @@ application's own staging topology.
 | Release information | Value |
 | --- | --- |
 | Latest published release | [GitHub release](https://github.com/esasmer-dou/cache-database/releases/latest) |
-| Release documentation | `0.19.0`; actual availability and checksums are authoritative on the release page |
-| Minimum Java and library bytecode for 0.19.0 | Java 21+ (LTS) |
+| Release documentation | `0.19.1`; actual availability and checksums are authoritative on the release page |
+| Minimum Java and library bytecode for 0.19.x (`0.19.1`) | Java 21+ (LTS) |
 | Runnable samples | Java 21 |
 | Local provider test topology | Redis 8, PostgreSQL 16, SQL Server 2022, Oracle Database Free 23 |
 | Application API | Compile-time generated `@CacheRepository` interfaces |
@@ -77,24 +78,24 @@ Do not enable protection over legacy data before verified onboarding, suppress i
 in a mixed fleet, infer query causality from context propagation, or treat a 2x benchmark target as a result.
 The [upgrade guide](docs/upgrading-to-0.19.md) explains opt-ins, capacity failures and rollback boundaries.
 
-## Release 0.18.1
+## Historical Release 0.18.1 (Java 17 Maintenance Line)
 
-`0.18.1` hardens the bulk L1, soft-TTL, causal-read and composite-index contracts
-introduced in 0.18.0. It adds composite schema guards, per-slot causal reads,
-explicit executor context capture, runtime-owned refresh pools and JDBC regrouping
-diagnostics. Existing facets, tenant operations, numeric deltas, watchers,
-schema upcasting and optional compression remain available.
-These are not transparent SQL caching, distributed XA, durable CDC or automatic
-cross-version application compatibility. Existing SQL capacity and durable-delete
-fences remain in force.
-See the [v0.18.1 release notes](docs/releases/v0.18.1.md) and
-[bounded runtime operations](docs/bounded-runtime-operations.md) for contracts and
-upgrade precautions.
+`0.18.1` remains the latest Java 17-compatible release line and hardens the bulk L1,
+soft-TTL, causal-read and composite-index contracts introduced in 0.18.0. It adds
+composite schema guards, per-slot causal reads, explicit executor context capture,
+runtime-owned refresh pools and JDBC regrouping diagnostics. Existing facets, tenant
+operations, numeric deltas, watchers, schema upcasting and optional compression remain
+available. These are not transparent SQL caching, distributed XA, durable CDC or
+automatic cross-version application compatibility. Existing SQL capacity and
+durable-delete fences remain in force. See the [v0.18.1 release notes](docs/releases/v0.18.1.md)
+and [bounded runtime operations](docs/bounded-runtime-operations.md) for historical
+0.18.1 contracts.
 
-Keep the BOM, annotation processor and provider starter at `0.18.1`. Recompile
-generated bindings, provision the [durable version metadata](docs/durable-write-fences.md)
-and drain old workers before upgrading. A framework package does not certify an
-application's production routes, Oracle Data Guard or SQL Server Always On topology.
+Applications remaining on Java 17 must keep their BOM, annotation processor and provider
+starter aligned on `0.18.1` (while Java 21+ upgrades align all modules on `0.19.1`),
+provision the [durable version metadata](docs/durable-write-fences.md) and drain old
+workers before upgrading. A framework package does not certify an application's
+production routes, Oracle Data Guard or SQL Server Always On topology.
 
 The strict 50 ms test target covers the Jackson-free generated-codec/snapshot
 scenarios, including first use. Legacy mapper compatibility remains tested;
@@ -103,7 +104,7 @@ This is not an environment-independent production latency guarantee.
 
 ## Current Quick-Start Coordinates
 
-The quick start below targets 0.19.0. Check the [release page](https://github.com/esasmer-dou/cache-database/releases)
+The quick start below targets 0.19.1. Check the [release page](https://github.com/esasmer-dou/cache-database/releases)
 for actual matching packages and checksums before adoption. Source versions do not establish publication
 or authorize a mixed-version rollout. The preceding 0.18.1 guidance remains historical.
 
@@ -209,13 +210,13 @@ unbounded CRUD methods.
 
 ## Install In 5 Minutes: Spring Boot
 
-Keep the BOM, processor and provider starter aligned. The example below targets `0.19.0`;
+Keep the BOM, processor and provider starter aligned. The example below targets `0.19.1`;
 verify actual package availability and checksums on the release page before using the
 anonymous CacheDB Maven repository or a release bundle.
 
 ```xml
 <properties>
-    <cachedb.version>0.19.0</cachedb.version>
+    <cachedb.version>0.19.1</cachedb.version>
     <jedis.version>5.2.0</jedis.version>
 </properties>
 

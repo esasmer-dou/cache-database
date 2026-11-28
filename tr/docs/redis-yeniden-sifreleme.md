@@ -1,5 +1,7 @@
 # Redis'te Sınırlı Yeniden Şifreleme
 
+English version: [../../docs/redis-reencryption.md](../../docs/redis-reencryption.md)
+
 AES anahtarını döndürmek, önceden saklanmış değerleri yeniden yazmaz.
 `RedisReencryptionRunner<T, ID>`, Redis varlık yükleri üzerinde açık ve kaldığı yerden
 sürdürülebilen bir bakım geçişi uygular. Okumalar, bağlı codec'in bildiği eski anahtarları;

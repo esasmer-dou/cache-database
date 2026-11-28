@@ -1,5 +1,7 @@
 # Önbellek Gözlemleri ve İzleme
 
+English version: [../../docs/cache-observation.md](../../docs/cache-observation.md)
+
 CacheDB'nin dış bağımlılık gerektirmeyen gözlem SPI'si, eşzamanlı, asenkron ve projeksiyon
 görünümlerinde mantıksal repository çağrısını tek gözlem olarak kaydedebilir.
 İsteğe bağlı Micrometer uyarlayıcısı gerçek ObservationRegistry olayları üretir.

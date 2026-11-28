@@ -1,5 +1,7 @@
 # Production Recipes
 
+Turkish version: [../tr/docs/production-recipes.md](../tr/docs/production-recipes.md)
+
 This guide answers one practical question:
 
 Which CacheDB surface should a production team use for a given workload?

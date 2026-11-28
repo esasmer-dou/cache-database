@@ -63,35 +63,46 @@ function Assert-ManualOnly([string]$Source) {
         throw 'Legacy evidence workflows must have only an explicit manual dispatch trigger.'
     }
 }
-$contracts = [ordered]@{
-    'framework-readiness.yml' = @('cachedb-reactor/**', 'cachedb-spring-data/**', 'tools/ci/**',
-        '.github/actions/cachedb-v019-performance/**', '.github/workflows/framework-readiness.yml',
-        '.github/workflows/maven-central-publish.yml')
-}
-foreach ($entry in $contracts.GetEnumerator()) {
-    $path = Join-Path $RepositoryRoot ".github/workflows/$($entry.Key)"
-    $source = Get-Content -LiteralPath $path -Raw
-    $hashes[$entry.Key] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
-    $triggerBlock = Get-TriggerBlock $source
+function Assert-CiWorkflow([string]$Source) {
+    $triggerBlock = Get-TriggerBlock $Source
     $events = @([regex]::Matches($triggerBlock, '(?m)^  ([a-z_]+):[^\r\n]*\r?$') |
         ForEach-Object { $_.Groups[1].Value })
     if ($events.Count -ne 3 -or (@($events | Sort-Object) -join ',') -cne 'pull_request,push,workflow_dispatch') {
-        throw 'Framework trigger trust must remain push, pull_request and workflow_dispatch only.'
+        throw 'Standard CI workflow must trigger on push, pull_request and workflow_dispatch only.'
     }
-    Pass 'framework-trusted-trigger-events-preserved'
-    foreach ($event in @('pull_request', 'push')) {
-        $paths = @(Get-EventPaths $triggerBlock $event)
-        Assert-Paths $paths $entry.Value
-        Pass "$($entry.Key)-$event-required-paths"
-        foreach ($required in $entry.Value) {
-            $missing = @($paths | Where-Object { $_ -cne $required })
-            Reject "$($entry.Key)-$event-reject-missing-$required" { Assert-Paths $missing $entry.Value }
-        }
-        $duplicate = @($paths) + @($paths[0])
-        Reject "$($entry.Key)-$event-reject-duplicate" { Assert-Paths $duplicate $entry.Value }
-        $otherEvent = if ($event -eq 'push') { 'pull_request' } else { 'push' }
-        $truncated = "on:`n  ${otherEvent}:`n    paths:`n      - `"unrelated/**`"`n"
-        Reject "$($entry.Key)-$event-reject-missing-event" { Get-EventPaths $truncated $event }
+    if ($triggerBlock -match '(?m)^    paths:') {
+        throw 'Standard CI workflow must cover the entire repository without path exclusions.'
+    }
+    if ($triggerBlock -notmatch '(?ms)^  push:\r?\n    branches:\r?\n      - main\r?\n      - master\r?$') {
+        throw 'Standard CI workflow must run on push to main and master.'
+    }
+}
+function Assert-DispatchOnlyWithInputs([string]$Source) {
+    $triggerBlock = Get-TriggerBlock $Source
+    $events = @([regex]::Matches($triggerBlock, '(?m)^  ([a-z_]+):[^\r\n]*\r?$') |
+        ForEach-Object { $_.Groups[1].Value })
+    if ($events.Count -ne 1 -or $events[0] -cne 'workflow_dispatch') {
+        throw 'Decoupled evidence/readiness workflows must trigger via workflow_dispatch only.'
+    }
+}
+$ciPath = Join-Path $RepositoryRoot '.github/workflows/ci-unit-and-contracts.yml'
+$ciSource = Get-Content -LiteralPath $ciPath -Raw
+$hashes['ci-unit-and-contracts.yml'] = (Get-FileHash -LiteralPath $ciPath -Algorithm SHA256).Hash
+Assert-CiWorkflow $ciSource
+Pass 'ci-unit-and-contracts-triggers-preserved'
+Reject 'ci-unit-and-contracts-reject-missing-pr' { Assert-CiWorkflow "on:`n  push:`n    branches:`n      - main`n      - master`n  workflow_dispatch:`n" }
+Reject 'ci-unit-and-contracts-reject-path-filter' { Assert-CiWorkflow "on:`n  pull_request:`n    paths:`n      - `"pom.xml`"`n  push:`n    branches:`n      - main`n      - master`n  workflow_dispatch:`n" }
+Reject 'ci-unit-and-contracts-reject-missing-main-branch' { Assert-CiWorkflow "on:`n  pull_request:`n  push:`n    branches:`n      - develop`n  workflow_dispatch:`n" }
+
+foreach ($name in @('framework-readiness.yml', 'production-ga-release-readiness.yml', 'performance-features-ematech.yml')) {
+    $path = Join-Path $RepositoryRoot ".github/workflows/$name"
+    $source = Get-Content -LiteralPath $path -Raw
+    $hashes[$name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    Assert-DispatchOnlyWithInputs $source
+    Pass "$name-remains-dispatch-only"
+    foreach ($event in @('push', 'pull_request', 'pull_request_target', 'release', 'workflow_run', 'schedule', 'repository_dispatch')) {
+        $automatic = "on:`n  workflow_dispatch:`n    inputs:`n      mode:`n        type: string`n  ${event}:`njobs:`n  fixture:`n"
+        Reject "$name-reject-$event" { Assert-DispatchOnlyWithInputs $automatic }
     }
 }
 foreach ($name in @('production-evidence.yml', 'snapshot-provider-evidence.yml')) {

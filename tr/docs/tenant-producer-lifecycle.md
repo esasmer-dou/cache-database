@@ -1,5 +1,7 @@
 # Kiracı Yazma Yaşam Döngüsü
 
+English version: [../../docs/tenant-producer-lifecycle.md](../../docs/tenant-producer-lifecycle.md)
+
 Kiracı koruması, kayıtlı tek bir varlık ad alanı ve tek bir kiracı çiftiyle sınırlıdır. Diğer varlıkları, genel Spring Cache metot sonuçlarını, yedekleri veya bildirilmemiş dış depoları silmez.
 
 ## Yapılandırma

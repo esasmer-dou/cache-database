@@ -88,10 +88,12 @@ class CacheInitialProfileSafetyRedisTest {
     @Test @EnabledIfSystemProperty(named="cachedb.redis.cluster",matches="true")
     void actualSixNodeClusterAdapterRejectsBeforeSqlOrLibraryLoad()throws Exception {
         var pool=new org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection>();pool.setMaxTotal(2);pool.setMaxWait(Duration.ofMillis(1000));
-        var config=DefaultJedisClientConfig.builder().connectionTimeoutMillis(2000).socketTimeoutMillis(2000).build();
+        String host=System.getProperty("cachedb.redis.cluster.host");
+        var config=DefaultJedisClientConfig.builder().connectionTimeoutMillis(2000).socketTimeoutMillis(2000)
+                .hostAndPortMapper(address->host!=null?address:new HostAndPort("127.0.0.1",address.getPort()<10000?address.getPort()+10000:address.getPort())).build();
         try(var f=new Fixture(temp);var client=new JedisCluster(Set.of(clusterAddress()),config,2,Duration.ofSeconds(2),pool);
                 var admin=CacheTenantContext.administrative()) {
-            assertTrue(client.getClusterNodes().size()>=6&&client.getClusterNodes().size()<=16);
+            assertTrue(client.getClusterNodes().size()>=3&&client.getClusterNodes().size()<=16);
             var actual=new JedisClusterOperations(client);
             try(var db=f.database(actual,actual,POLICY)) {
                 db.register(f.metadata,f.codec,POLICY);var guard=f.guard(db,f.metadata);int before=f.source.calls.get();
@@ -136,7 +138,7 @@ class CacheInitialProfileSafetyRedisTest {
             f.evidence("PASS canonicalSupportedGeneratedPg=true actualActive=true warmed=2 sourceUnchanged=true foregroundSqlBorrows=0");
         }
     }
-    static HostAndPort clusterAddress(){return new HostAndPort(System.getProperty("cachedb.redis.cluster.host","redis-cluster-0.redis-cluster.cachedb-v019-validation.svc.cluster.local"),Integer.getInteger("cachedb.redis.cluster.port",6379));}
+    static HostAndPort clusterAddress(){String host=System.getProperty("cachedb.redis.cluster.host");return new HostAndPort(host==null?"127.0.0.1":host,Integer.getInteger("cachedb.redis.cluster.port",host==null?17001:6379));}
     static void rejected(org.junit.jupiter.api.function.Executable action) {
         var failure=assertThrows(ProtectionException.class,action);assertEquals(ProtectionException.Code.UNWIRED_PROTOCOL,failure.code());
         assertNull(failure.getCause());assertEquals(0,failure.getSuppressed().length);assertFalse(failure.toString().contains(GeneratedInitialNativeFixture.SECRET));

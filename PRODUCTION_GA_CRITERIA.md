@@ -37,8 +37,9 @@ The stricter Production GA and application-cutover checks below remain separate.
 
 ## Production GA Framework Gates
 
-`0.13.0` is a numbered framework package release. Its release notes explicitly
-disclose the unavailable new physical Data Guard run. A stable version number or
+`0.19.1` is a numbered framework package release. Its release notes explicitly
+disclose the acceptance boundaries, including raw T4 (`PASS_BY_ACCEPTANCE_EXCEPTION`)
+and separate physical Data Guard / topology qualification. A stable version number or
 a successful `FrameworkPackage` distribution check must not be presented as full
 GA approval. `ProductionGA` remains the default readiness scope and requires the
 exact-commit Data Guard workflow to pass; missing evidence fails that check.

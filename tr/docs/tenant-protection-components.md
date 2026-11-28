@@ -1,5 +1,7 @@
 # Tenant Koruma Bileşenleri
 
+English version: [../../docs/tenant-protection-components.md](../../docs/tenant-protection-components.md)
+
 `JdbcTenantPurgeGuard`, `RedisGenerationBarrier`, `RedisTenantVersionAllocator`,
 `JdbcTenantVersionAllocator`, `RedisVersionInventory`, `RedisPurgeScanner` ve
 `JdbcPurgeScanJournal`; kabul engeli, sürüm aralığı ve sürdürülebilir keşif için alt düzey

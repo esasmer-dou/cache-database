@@ -1,5 +1,7 @@
 # Bağımsız Redis İndeks Anlık Görünümleri
 
+English version: [../../docs/redis-standalone-index-snapshots.md](../../docs/redis-standalone-index-snapshots.md)
+
 ## Kullanım Koşulları
 
 Bağımsız Redis üzerinde çalışan JedisPooledOperations, sınırlı aggregate ve facet indeks

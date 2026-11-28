@@ -1,5 +1,7 @@
 # Explicit Tenant Runtime Enrollment
 
+Turkish version: [../tr/docs/kiraci-runtime-katilimi.md](../tr/docs/kiraci-runtime-katilimi.md)
+
 Runtime enrollment binds actual `CacheDatabase` producers, reads and local caches to an
 explicit deployment approval. It is not application-wide PII discovery or source-owner
 onboarding. The supported initial profile is `CLIENT_ONLY` with `REDIS_ONLY` reads,

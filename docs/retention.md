@@ -1,5 +1,7 @@
 # Bounded Retention
 
+Turkish version: [../tr/docs/retention.md](../tr/docs/retention.md)
+
 `RetentionSweeper` executes finite administrative passes over registered retention targets.
 The native `RedisRetentionAdapter` selects at most 128 candidates per sorted-ZSET window and
 examines at most 10,000 candidates per call. It owns no scheduler, thread pool or SQL connection.

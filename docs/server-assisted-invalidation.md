@@ -1,5 +1,7 @@
 # Server-Assisted Near-Cache Invalidation
 
+Turkish version: [../tr/docs/sunucu-destekli-gecersizlestirme.md](../tr/docs/sunucu-destekli-gecersizlestirme.md)
+
 Near-cache invalidation has three modes. It is asynchronous cache coherence, not a linearizable read-after-write guarantee. Redis reads, hard TTL, causal/version checks, tenant checks and payload limits remain authoritative.
 
 | Configured mode | Usable invalidation channel |

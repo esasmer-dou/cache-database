@@ -1,5 +1,7 @@
 # Declarative Snapshot Projections
 
+Turkish version: [../tr/docs/snapshot-projectionlar.md](../tr/docs/snapshot-projectionlar.md)
+
 Use SnapshotPlan when a REST response combines several tables and must remain available during source outages.
 The application declares source mappings, business rules and settings.
 CacheDB owns JDBC iteration, disk spooling, batching, leases and safe publication.

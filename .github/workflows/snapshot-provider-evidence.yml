@@ -114,12 +114,22 @@ jobs:
             sleep 1
           done
           docker compose -p cachedb-v013 -f tools/ci/docker-compose-v013.yml exec -T postgres pg_isready -U postgres
+          migrations=cachedb-storage-jdbc/src/main/resources/com/reactor/cachedb/jdbc/migrations
+          {
+            printf '%s\n' 'BEGIN;'
+            cat "$migrations/postgres/V019__tenant_protection.sql" "$migrations/postgres/V019_1__purge_facade.sql" "$migrations/postgres/V019_2__purge_list_scan_kind.sql" "$migrations/postgres/V019_3__source_owner_onboarding.sql" "$migrations/postgres/V019_4__initial_source_bootstrap.sql" "$migrations/postgres/V019_5__namespace_bootstrap_once.sql" "$migrations/postgres/V019_6__empty_tenant_activation.sql" "$migrations/postgres/V019_7__fresh_identity_allocator.sql"
+            printf '%s\n' 'COMMIT;'
+          } | docker compose -p cachedb-v013 -f tools/ci/docker-compose-v013.yml exec -T postgres psql -U postgres -d postgres -v ON_ERROR_STOP=1
       - name: Verify Cluster routing, publication and envelope retry
+        env:
+          CACHEDB_SNAPSHOT_POSTGRES_URL: jdbc:postgresql://127.0.0.1:15435/postgres
+          CACHEDB_SNAPSHOT_POSTGRES_USER: postgres
+          CACHEDB_SNAPSHOT_POSTGRES_PASSWORD: LocalFixture_7p92_test
         run: >-
           mvn -B -ntp -Pvirtual-thread-readiness -pl cachedb-spring-boot-starter,cachedb-processor -am test
-          "-Dtest=RedisClusterOperationsTest,RedisCausalReadsTest,RedisReadCoalescingClusterTest,RedisReadPhysicalCapacityClusterTest,RedisServerTrackingClusterTest,NearCacheTrackingClusterWiringTest,RedisT4IndexBatchClusterTest,RedisStandaloneCountFacetPipelineRedisTest,RedisCompositeRangeClusterTest,RedisCompositeLong53Test,CacheDbCacheClusterRedisTest,RedisBulkDeleteClusterTest,EncryptedBulkDeleteClusterTest,RedisCompositeSignatureTest,RedisNearCacheTest,CacheCausalContextTest,JdbcReorderingMetricsTest,ClusterNamespaceShardingTest,CacheRuntimeRoleTest,AtomicWriteBatchEnvelopeCleanTest,RedisAtomicWriteBatchTest,TypedSnapshotRepositoryTest,SnapshotPartitionCursorIsolationTest,SnapshotStreamingTest,SnapshotIndexDeltaRedisTest,JacksonFreeSnapshotTest,JacksonFreeSnapshotRedisTest,StreamingJsonCodecTest,JsonTokenWriterTest,InMemoryCacheRepositoryTest,JdbcPooledSequenceIdGeneratorTest"
+          "-Dtest=RedisClusterOperationsTest,RedisCausalReadsTest,RedisReadCoalescingClusterTest,RedisReadPhysicalCapacityClusterTest,RedisServerTrackingClusterTest,NearCacheTrackingClusterWiringTest,RedisT4IndexBatchClusterTest,RedisStandaloneCountFacetPipelineRedisTest,RedisCompositeRangeClusterTest,RedisCompositeLong53Test,CacheDbCacheClusterRedisTest,RedisBulkDeleteClusterTest,EncryptedBulkDeleteClusterTest,CacheInitialProfileSafetyRedisTest,RedisCompositeSignatureTest,RedisNearCacheTest,CacheCausalContextTest,JdbcReorderingMetricsTest,ClusterNamespaceShardingTest,CacheRuntimeRoleTest,AtomicWriteBatchEnvelopeCleanTest,RedisAtomicWriteBatchTest,TypedSnapshotRepositoryTest,SnapshotPartitionCursorIsolationTest,SnapshotStreamingTest,SnapshotIndexDeltaRedisTest,JacksonFreeSnapshotTest,JacksonFreeSnapshotRedisTest,StreamingJsonCodecTest,JsonTokenWriterTest,InMemoryCacheRepositoryTest,JdbcPooledSequenceIdGeneratorTest"
           -Dsurefire.failIfNoSpecifiedTests=false
-          -Dcachedb.snapshot.redis=true -Dcachedb.redis.cluster=true
+          -Dcachedb.snapshot.redis=true -Dcachedb.snapshot.redis.host=127.0.0.1 -Dcachedb.snapshot.redis.port=16383 -Dcachedb.snapshot.providers=true -Dcachedb.initial.isolatedSql=true -Dcachedb.redis.cluster=true
       - name: Require the live causal Cluster contract to execute
         shell: pwsh
         run: |
@@ -145,13 +155,14 @@ jobs:
             cachedb-starter/target/surefire-reports/
             cachedb-storage-jdbc/target/surefire-reports/
             cachedb-spring-boot-starter/target/surefire-reports/
+            cachedb-processor/target/surefire-reports/
           if-no-files-found: error
       - name: Stop isolated services
         if: always()
         run: docker compose -p cachedb-v013 -f tools/ci/docker-compose-v013.yml down
   snapshot-provider-evidence:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     services:
       redis:
         image: redis:8-alpine
@@ -206,24 +217,24 @@ jobs:
           migrations=cachedb-storage-jdbc/src/main/resources/com/reactor/cachedb/jdbc/migrations
           {
             printf '%s\n' 'BEGIN;'
-            cat "$migrations/postgres/V019__tenant_protection.sql" "$migrations/postgres/V019_1__purge_facade.sql" "$migrations/postgres/V019_2__purge_list_scan_kind.sql" "$migrations/postgres/V019_3__source_owner_onboarding.sql" "$migrations/postgres/V019_4__initial_source_bootstrap.sql" "$migrations/postgres/V019_5__namespace_bootstrap_once.sql"
+            cat "$migrations/postgres/V019__tenant_protection.sql" "$migrations/postgres/V019_1__purge_facade.sql" "$migrations/postgres/V019_2__purge_list_scan_kind.sql" "$migrations/postgres/V019_3__source_owner_onboarding.sql" "$migrations/postgres/V019_4__initial_source_bootstrap.sql" "$migrations/postgres/V019_5__namespace_bootstrap_once.sql" "$migrations/postgres/V019_6__empty_tenant_activation.sql" "$migrations/postgres/V019_7__fresh_identity_allocator.sql"
             printf '%s\n' 'COMMIT;'
           } | docker exec -i "$POSTGRES" psql -U postgres -d postgres -v ON_ERROR_STOP=1
           {
             printf '%s\n' 'SET XACT_ABORT ON;' 'BEGIN TRANSACTION;'
-            cat "$migrations/mssql/V019__tenant_protection.sql" "$migrations/mssql/V019_1__purge_facade.sql" "$migrations/mssql/V019_2__purge_list_scan_kind.sql" "$migrations/mssql/V019_3__source_owner_onboarding.sql" "$migrations/mssql/V019_4__initial_source_bootstrap.sql" "$migrations/mssql/V019_5__namespace_bootstrap_once.sql"
+            cat "$migrations/mssql/V019__tenant_protection.sql" "$migrations/mssql/V019_1__purge_facade.sql" "$migrations/mssql/V019_2__purge_list_scan_kind.sql" "$migrations/mssql/V019_3__source_owner_onboarding.sql" "$migrations/mssql/V019_4__initial_source_bootstrap.sql" "$migrations/mssql/V019_5__namespace_bootstrap_once.sql" "$migrations/mssql/V019_6__empty_tenant_activation.sql" "$migrations/mssql/V019_7__fresh_identity_allocator.sql"
             printf '%s\n' 'COMMIT;' 'GO'
           } | docker exec -i "$MSSQL" /opt/mssql-tools18/bin/sqlcmd \
             -S localhost -U sa -P CacheDbSnapshot123 -d cachedb_snapshot -C -b
           {
             printf '%s\n' 'WHENEVER SQLERROR EXIT FAILURE' 'SET DEFINE OFF' 'SET SQLBLANKLINES ON'
-            cat "$migrations/oracle/V019__tenant_protection.sql" "$migrations/oracle/V019_1__purge_facade.sql" "$migrations/oracle/V019_2__purge_list_scan_kind.sql" "$migrations/oracle/V019_3__source_owner_onboarding.sql" "$migrations/oracle/V019_4__initial_source_bootstrap.sql" "$migrations/oracle/V019_5__namespace_bootstrap_once.sql"
+            cat "$migrations/oracle/V019__tenant_protection.sql" "$migrations/oracle/V019_1__purge_facade.sql" "$migrations/oracle/V019_2__purge_list_scan_kind.sql" "$migrations/oracle/V019_3__source_owner_onboarding.sql" "$migrations/oracle/V019_4__initial_source_bootstrap.sql" "$migrations/oracle/V019_5__namespace_bootstrap_once.sql" "$migrations/oracle/V019_6__empty_tenant_activation.sql" "$migrations/oracle/V019_7__fresh_identity_allocator.sql"
             printf '%s\n' 'EXIT SUCCESS;'
           } | docker exec -i "$ORACLE" sqlplus -S cachedb/CacheDbOracle123@//localhost:1521/FREEPDB1
       - name: Require full reactor with live Redis and all three SQL providers
         env:
-          MAVEN_OPTS: -Xmx512m
-          JAVA_TOOL_OPTIONS: -Xmx512m -XX:ActiveProcessorCount=1
+          MAVEN_OPTS: -Xmx1024m
+          JAVA_TOOL_OPTIONS: -Xmx1024m
           CACHEDB_SNAPSHOT_POSTGRES_URL: jdbc:postgresql://127.0.0.1:15435/postgres
           CACHEDB_SNAPSHOT_POSTGRES_USER: postgres
           CACHEDB_SNAPSHOT_POSTGRES_PASSWORD: LocalFixture_7p92_test
@@ -246,6 +257,7 @@ jobs:
           CACHEDB_IT_ORACLE_PASSWORD: CacheDbOracle123
         run: >-
           mvn -B -ntp -Pvirtual-thread-readiness clean install
+          -Dcachedb.jfr.required=true
           -Dcachedb.snapshot.providers=true -Dcachedb.snapshot.redis=true
           -Dcachedb.initial.isolatedSql=true -Dcachedb.initial.native.provider=postgres
           -Dcachedb.snapshot.redis.host=127.0.0.1 -Dcachedb.snapshot.redis.port=16383

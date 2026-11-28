@@ -1,5 +1,7 @@
 # Arşivlenmiş Açık Beta Yayın Paketi
 
+English version: [../../docs/public-beta-launch-kit.md](../../docs/public-beta-launch-kit.md)
+
 Bu belge kararlı sürüm öncesindeki yayın geçmişine aittir. Eski bağlantılar
 bozulmasın diye korunur; güncel sürümün konumlandırılması veya yayımlanması için
 kullanılmaz.

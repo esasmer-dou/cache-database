@@ -1,7 +1,7 @@
 ## CacheDB 0.18: Çalışan Senaryolar
 
 Bu bölümdeki sınıflar örnek projede gerçekten bulunur; taslak kod değildir.
-Önce eşleşen **CacheDB 0.19.0** paketlerini edinin; ardından mevcut Hızlı
+Önce eşleşen **CacheDB 0.19.1** paketlerini edinin; ardından mevcut Hızlı
 Başlangıç adımlarını `demo` profiliyle tamamlayın.
 `postman/cache-database-{{PROVIDER}}-v018.postman_collection.json` koleksiyonunu
 kayıtlı sırasıyla çalıştırın.

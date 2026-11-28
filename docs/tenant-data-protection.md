@@ -1,12 +1,14 @@
 # Entity-Scoped Tenant Data Protection
 
+Turkish version: [../tr/docs/tenant-veri-koruma.md](../tr/docs/tenant-veri-koruma.md)
+
 `CacheDataProtection.purgeTenant(entityClass, tenant, options)` is an administrative, bounded, restartable operation for one registered entity namespace and one tenant. It is not a tenant-wide keyspace eraser. The native plan explicitly lists the source table, Redis entity/page/index/projection stores, and every write/retry/outbox/recovery/DLQ stream that can carry that entity. Required additional stores use `PurgeParticipant`; a missing or unverifiable participant produces `INCOMPLETE`.
 
 ## Database Setup
 
 Install the matching provider's `V019__tenant_protection.sql`, `V019_1__purge_facade.sql` and `V019_2__purge_list_scan_kind.sql`, in that order, through your database migration system before enabling tenant protection. Runtime code does not install DDL. The incremental migration adds the native `LIST` scan kind while retaining rejection of unknown kinds and all other scan constraints. Do not edit an already applied migration or delete retained security fences.
 
-For the current protected-runtime APIs, install the provider's canonical migrations through `V019_6__empty_tenant_activation.sql`, including the intervening owner/bootstrap migrations. The new `cachedb_empty_activation` table retains administrative activation decisions; it is not application data and must not be deleted during tenant cleanup.
+For the current protected-runtime APIs, install the provider's canonical migrations through `V019_7__fresh_identity_allocator.sql` (`V019` through `V019_7` in order), including the intervening owner/bootstrap and `V019_6__empty_tenant_activation.sql` migrations. The `cachedb_empty_activation` and version-allocator tables retain administrative activation and range fences; they are not application data and must not be deleted during tenant cleanup.
 
 ## Contract
 
@@ -64,7 +66,7 @@ SQL lease expiry is not instantaneous cancellation of an already dispatched Redi
 
 The bounded profile requires standalone Redis, disabled L1, `CLIENT_ONLY`, `REDIS_ONLY`, canonical `Long` IDs, and an explicitly bounded point-read window. Relations, projections, quotas, Redis Cluster and arbitrary legacy stores are not covered by this initial-population profile. Source rows must have exact tenant ownership and positive, supported integer versions. Both `(tenant, id)` and `(tenant, version)` leading indexes are required; source versions outside the selected window still contribute to the tenant's version highwater.
 
-Before using this profile, install the matching provider's canonical `V014` and `V019` migrations through `V019_6__empty_tenant_activation.sql`, in order, through your migration system. Do not synthesize owner markers, OPEN flags, generation grants or version ranges.
+Before using this profile, install the matching provider's canonical `V014` and `V019` migrations through `V019_7__fresh_identity_allocator.sql`, in order, through your migration system. Do not synthesize owner markers, OPEN flags, generation grants or version ranges.
 
 The explicit setup order is:
 

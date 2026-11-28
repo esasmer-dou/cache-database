@@ -1,5 +1,7 @@
 # Spring Cache Adapter
 
+Turkish version: [../tr/docs/spring-cache.md](../tr/docs/spring-cache.md)
+
 Opt-in synchronous Spring Cache in the existing provider-neutral starter.
 Enable annotations explicitly with @EnableCaching. No entity binding or SQL
 persistence is required for method values.

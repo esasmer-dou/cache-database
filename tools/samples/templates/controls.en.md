@@ -1,7 +1,7 @@
 ## CacheDB 0.18: Running Scenarios
 
 This section uses real classes in this sample, not pseudocode. Obtain matching
-CacheDB **0.19.0** artifacts first, then use the existing Quick Start and `demo`
+CacheDB **0.19.1** artifacts first, then use the existing Quick Start and `demo`
 profile. Run the Postman collection
 `postman/cache-database-{{PROVIDER}}-v018.postman_collection.json` in its saved order.
 

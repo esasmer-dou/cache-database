@@ -1,12 +1,14 @@
 # Entity Kapsamında Tenant Veri Koruma
 
+English version: [../../docs/tenant-data-protection.md](../../docs/tenant-data-protection.md)
+
 `CacheDataProtection.purgeTenant(entityClass, tenant, options)`, kayıtlı tek bir entity ad alanı ve tek bir tenant için yönetim yetkisi gerektiren, sınırlı ve kaldığı yerden sürdürülebilen bir işlemdir. Tenant'ın bütün keyspace'ini silmez. Native plan; kaynak tabloyu, Redis entity/sayfa/indeks/projection depolarını ve bu entity'yi taşıyabilen bütün yazma, yeniden deneme, outbox, kurtarma ve DLQ stream'lerini açıkça belirtir. Ek depolar `PurgeParticipant` ile tanımlanır; gerekli bir katılımcı eksikse veya doğrulanamıyorsa sonuç `INCOMPLETE` olur.
 
 ## Veritabanı Hazırlığı
 
 Tenant veri korumasını etkinleştirmeden önce ilgili sağlayıcının `V019__tenant_protection.sql`, `V019_1__purge_facade.sql` ve `V019_2__purge_list_scan_kind.sql` dosyalarını bu sırayla kendi veritabanı migration sisteminiz üzerinden kurun. Runtime kodu DDL çalıştırmaz. Artımlı migration, yerleşik `LIST` tarama türünü ekler; bilinmeyen türlerin reddedilmesi ve diğer tarama kısıtları korunur. Daha önce uygulanmış migration dosyalarını değiştirmeyin ve kalıcı güvenlik fence kayıtlarını silmeyin.
 
-Güncel korumalı çalışma zamanı API'leri için sağlayıcının kanonik migration dosyalarını, aradaki sahiplik ve ilk kurulum migration'larıyla birlikte `V019_6__empty_tenant_activation.sql` dahil olacak şekilde kurun. Yeni `cachedb_empty_activation` tablosu yönetim düzeyindeki açılış kararlarını saklar. İş verisi değildir; tenant temizliğinde silinmemelidir.
+Güncel korumalı çalışma zamanı API'leri için sağlayıcının kanonik migration dosyalarını, aradaki sahiplik, ilk kurulum ve `V019_6__empty_tenant_activation.sql` dosyalarıyla birlikte `V019_7__fresh_identity_allocator.sql` (`V019` .. `V019_7` tam sırayla) dahil olacak şekilde kurun. `cachedb_empty_activation` ve sürüm tahsis tabloları yönetim düzeyindeki açılış ve aralık çitlerini saklar; iş verisi değildir ve tenant temizliğinde silinmemelidir.
 
 ## Sözleşme
 
@@ -64,7 +66,7 @@ SQL lease'inin süresinin dolması, Redis'e önceden gönderilmiş bir işlemi a
 
 Bu sınırlı kullanım modeli; standalone Redis, kapalı L1, `CLIENT_ONLY`, `REDIS_ONLY`, kanonik `Long` kimlikler ve sınırları açıkça belirlenmiş tekil kayıt okuma penceresi gerektirir. İlişkiler, projection'lar, kotalar, Redis Cluster ve sahipliği bilinmeyen eski depolar bu ilk doldurma modeline dahil değildir. Kaynak satırlarının tenant sahipliği kesin olmalı ve sürümleri desteklenen pozitif tam sayılardan oluşmalıdır. Başında `(tenant, id)` ve `(tenant, version)` sütunları bulunan indeksler gerekir. Seçilen pencerenin dışındaki kaynak sürümleri de tenant'ın sürüm üst sınırına dahil edilir.
 
-Bu modeli kullanmadan önce ilgili sağlayıcının kanonik `V014` ve `V019` migration dosyalarını, `V019_6__empty_tenant_activation.sql` dahil olacak şekilde ve sırasıyla kendi migration sisteminiz üzerinden kurun. Sahiplik işareti, OPEN bayrağı, generation izni veya sürüm aralığı oluşturarak doğrulamaları atlamayın.
+Bu modeli kullanmadan önce ilgili sağlayıcının kanonik `V014` ve `V019` migration dosyalarını, `V019_7__fresh_identity_allocator.sql` dahil olacak şekilde ve sırasıyla kendi migration sisteminiz üzerinden kurun. Sahiplik işareti, OPEN bayrağı, generation izni veya sürüm aralığı oluşturarak doğrulamaları atlamayın.
 
 Kurulum sırası şöyledir:
 

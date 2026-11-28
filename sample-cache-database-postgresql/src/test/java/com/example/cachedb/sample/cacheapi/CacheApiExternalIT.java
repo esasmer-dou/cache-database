@@ -24,6 +24,7 @@ import org.springframework.test.context.DynamicPropertySource;
 @EnabledIfEnvironmentVariable(named = "CACHEDB_TEST_NAMESPACE", matches = "cachedb-[a-z0-9-]+")
 @ActiveProfiles("demo")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "server.tomcat.accept-count=256",
         "sample.cache-api.enabled=true", "sample.scheduled-warm.enabled=false",
         "sample.controls.supplier-token=test-supplier",
         "sample.controls.tenant-a-token=test-a", "sample.controls.tenant-b-token=test-b",
@@ -52,8 +53,12 @@ class CacheApiExternalIT {
 
     @org.junit.jupiter.api.BeforeEach
     void finiteHttpTimeouts() {
-        var requests = new org.springframework.http.client.SimpleClientHttpRequestFactory();
-        requests.setConnectTimeout(2000); requests.setReadTimeout(5000);
+        var httpClient = java.net.http.HttpClient.newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+        var requests = new org.springframework.http.client.JdkClientHttpRequestFactory(httpClient);
+        requests.setReadTimeout(Duration.ofSeconds(5));
         rest.getRestTemplate().setRequestFactory(requests);
     }
 

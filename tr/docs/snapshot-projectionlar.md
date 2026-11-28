@@ -1,5 +1,7 @@
 # Tanımla Çalışan Katalog Yenileme
 
+English version: [../../docs/snapshot-projections.md](../../docs/snapshot-projections.md)
+
 SnapshotPlan, çok sayıda tablodan hazırlanan REST cevapları içindir.
 Uygulama kaynakları, iş kuralını ve ayarları tanımlar.
 JDBC döngüsü, geçici dosya, partileme, kilit ve yayın CacheDB'ye aittir.

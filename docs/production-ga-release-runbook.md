@@ -1,5 +1,7 @@
 # Production GA Release Runbook
 
+Turkish version: [../tr/docs/production-ga-release-runbook.md](../tr/docs/production-ga-release-runbook.md)
+
 This runbook is the mandatory full Production GA release flow.
 CacheDB framework GA means the library release is safe to consume with clear
 boundaries, green CI evidence, and a documented distribution channel. It does

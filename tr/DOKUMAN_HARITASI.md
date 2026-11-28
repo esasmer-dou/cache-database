@@ -6,13 +6,13 @@ Bu sayfa, Türkçe dokümanların giriş kapısıdır. Amaç dosya adlarını ez
 değil, kullanıcının sorduğu soruya göre doğru belgeye hızlı gitmesini
 sağlamaktır.
 
-## 0.19.0 Taslağı
+## 0.19.1 Sürümü
 
-0.19.0 **UNRELEASED**, yani yayımlanmamış taslaktır. Performans kabul kapısı FAIL / AÇIK;
-güvenli koruma devreye alma süreci beklemededir. [Taslak sürüm notları](docs/releases/v0.19.0.md),
+0.19.1, Java 21 `0.19.x` hattının güncel bakım sürümüdür (14 Kasım 2026 tarihli 0.19.0 sürümünü izler). Ham COUNT/FACET için iki kat hız hedefi sağlanmadı; açık istisnayla kabul edildi.
+[0.19.1 sürüm notları](docs/releases/v0.19.1.md), [0.19.0 özellik sözleşmeleri](docs/releases/v0.19.0.md),
 [Java 21 ve açık seçimlerle geçiş](docs/upgrading-to-0.19.md),
-[sürüm geçmişi](docs/surum-gecmisi.md) ile başlayın. Paket sürümü, işlevsel test veya rehberin bulunması,
-yayımı ya da üretim kabulünü kanıtlamaz.
+[sürüm geçmişi](docs/surum-gecmisi.md) ile başlayın. Paketlerin kullanılabilirliği sürüm sayfasında gösterilir.
+Uygulamanın mevcut veriyi korumaya alması ve üretime geçişi ayrıca doğrulanmalıdır.
 
 ## İlk Kez Gelen Kullanıcı
 
@@ -39,6 +39,20 @@ ayarlarının hangi mantıkla yapılacağını anlaması için yeterli olmalıd�
 | Soru | Doküman |
 | --- | --- |
 | CacheDB nedir, ne değildir? | [README](README.md) |
+| 0.19.0 ve Java 21 sürümüne güvenli biçimde nasıl geçerim? | [CacheDB 0.19.0'a Geçiş](docs/upgrading-to-0.19.md) ve [v0.19.0 Sürüm Notları](docs/releases/v0.19.0.md) |
+| Sanal thread'ler ve taşıyıcı sabitleme (pinning) korumaları nasıl çalışır? | [Java 21 ve Sanal Thread Hazırlığı](docs/sanal-thread-hazirligi.md) |
+| Eşzamanlı Redis tekil okuma kaçırmalarını nasıl birleştiririm? | [Sınırlandırılmış Redis Tekil Okumaları](docs/redis-read-coalescing.md) ve [Tekil Okuma Yapılandırması](docs/redis-tekil-okuma-yapilandirmasi.md) |
+| Sunucu destekli L1 izleme ve geçersizleştirmeyi nasıl ayarlarım? | [Sunucu Destekli Yakın Önbellek Geçersizleştirmesi](docs/sunucu-destekli-gecersizlestirme.md) ve [İzleme Yapılandırması](docs/yakin-onbellek-izleme-yapilandirmasi.md) |
+| Sınırlı asenkron veya Reactor API'lerini nasıl kullanırım? | [Sınırlı Asenkron ve Reactor API'leri](docs/asenkron-reactor.md), [Redis Yerel Asenkron Okumaları](docs/redis-native-async.md) ve [Üretilen Repository ile Asenkron Erişim](docs/generated-repository-async.md) |
+| Kiracılı COUNT/FACET sorguları ve açık özet modelleri nasıl çalışır? | [Redis Aggregate ve Facet İşlemleri](docs/redis-aggregation.md) ve [COUNT/FACET Okuma Modeli](docs/count-facet-read-model.md) |
+| Micrometer veya OpenTelemetry gözlemlerini nasıl bağlarım? | [Önbellek Gözlemleri ve İzleme](docs/cache-gozlemlenebilirlik.md) |
+| Redis JMH performans ölçümleri ve kabul eşikleri nasıl değerlendirilir? | [Redis Performans Ölçümleri](docs/performans-olcumleri.md) |
+| Bileşik sıralama/aralık indeksleri ve yeniden kurma çitleri nasıl çalışır? | [Bileşik Aralık İndeksleri](docs/bilesik-aralik-indeksleri.md) ve [Bağımsız Redis İndeks Anlık Görünümleri](docs/redis-standalone-index-snapshots.md) |
+| Derleme zamanı Spring Data repository'lerine nasıl geçerim? | [Spring Data Geçiş Rehberi](docs/spring-data-migration.md) ve [Deklaratif Veri Kontrolleri](docs/deklaratif-veri-kontrolleri.md) |
+| Eşzamanlı Spring Cache bağdaştırıcısını nasıl kullanırım? | [Spring Cache Bağdaştırıcısı](docs/spring-cache.md) |
+| Alan şifreleme, anahtar rotasyonu ve yerleşik yeniden şifreleme nasıl çalışır? | [Sınırlı Alan Şifreleme](docs/alan-sifreleme.md), [Üretilen Şifreli Codec ve Yazma Kuyruğu](docs/sifreli-codec-kuyruk.md), [Şifreli Depolama Sınırları](docs/sifreli-depolama.md) ve [Redis'te Sınırlı Yeniden Şifreleme](docs/redis-yeniden-sifreleme.md) |
+| Saklama süresi ve varlık kapsamlı tenant veri temizleme nasıl çalışır? | [Sınırlı Saklama Süresi](docs/retention.md), [Entity Kapsamında Tenant Veri Koruma](docs/tenant-veri-koruma.md) ve [Kaynaktan İlk Doldurma](docs/initial-source-bootstrap.md) |
+| Redis Function kitaplıkları kesintisiz yan yana nasıl güncellenir? | [Redis Functions Geçişi](docs/redis-functions-upgrade.md) ve [Aktif Veri Performans Kontrolleri](docs/aktif-veri-performans-kontrolleri.md) |
 | Çalışan REST API örneği nerede? | [PostgreSQL](../sample-cache-database-postgresql/README.tr.md), [SQL Server](../sample-cache-database-mssql/README.tr.md) veya [Oracle](../sample-cache-database-oracle/README.tr.md) |
 | Yeni projeye nasıl eklerim? | [Başlangıç Rehberi](docs/getting-started.md) |
 | Hızlı erişim, SQL, warm ve command route'larını nasıl tanımlarım? | [Deklaratif Repository Kullanımı](docs/deklaratif-repositoryler.md) |
@@ -143,6 +157,59 @@ kararını kanıtla vermek.
 | [Production Olgunluğu](docs/production-olgunlugu.md) | Tek güncel olgunluk ve yayına çıkma sözleşmesi |
 | [Production Sertifikası](docs/production-sertifikasi.md) | Uygulamanın rota, veri eşitliği, bellek, failover, canary ve geri dönüş kontrolü |
 | [Production GA Release Runbook](docs/production-ga-release-runbook.md) | Stabil GA release için sert go/no-go akışı |
+| [CacheDB 0.19.0'a Geçiş](docs/upgrading-to-0.19.md) | Java 21 geçişi, isteğe bağlı özellik denetimi, SQL koruma DDL sırası (`V019`..`V019_7`) ve geri dönüş sınırları |
+| [Java 21 ve Sanal Thread Hazırlığı](docs/sanal-thread-hazirligi.md) | Yaşam döngüsü yönetilen sanal thread'ler, monitörsüz sıcak yollar ve JFR sabitleme doğrulaması |
+| [Sınırlandırılmış Redis Tekil Okumaları](docs/redis-read-coalescing.md) | İsteğe bağlı tekil okuma birleştirme, bellek ayırmaları ve gecikme dengeleri |
+| [Redis Tekil Okuma Yapılandırması](docs/redis-tekil-okuma-yapilandirmasi.md) | Tekil okuma birleştirme ve uçuş içi sınırlar için çalışma zamanı ve Spring ayarları |
+| [Sunucu Destekli Yakın Önbellek Geçersizleştirmesi](docs/sunucu-destekli-gecersizlestirme.md) | Redis `CLIENT TRACKING` L1 geçersizleştirme, Cluster hazırlığı ve karışık sürüm yayın güvenliği |
+| [Yakın Önbellek İzleme Yapılandırması](docs/yakin-onbellek-izleme-yapilandirmasi.md) | L1 izleme modları ve ACL gereksinimleri için yapılandırma referansı |
+| [Sınırlı Asenkron ve Reactor API'leri](docs/asenkron-reactor.md) | Asenkron repository sözleşmeleri, eşzamanlılık kapıları, bağlam aktarımı ve isteğe bağlı `cachedb-reactor` |
+| [Redis Yerel Asenkron Okumaları](docs/redis-native-async.md) | Ek iş parçacığı aktarımsız yerel asenkron tekil ve pencereli toplu okuma yürütmesi |
+| [Üretilen Repository ile Asenkron Erişim](docs/generated-repository-async.md) | Derleme zamanında üretilen `*Async` metotları, iptal ve hata sözleşmeleri |
+| [Redis Aggregate ve Facet İşlemleri](docs/redis-aggregation.md) | Kiracı yalıtımlı `COUNT` ve `FACET` Lua yürütmesi, sahiplik denetimleri ve Cluster geri dönüşü |
+| [COUNT/FACET Okuma Modeli](docs/count-facet-read-model.md) | Kira ile yenilenen, `MISSING`/`FRESH`/`STALE` durumlu açık toplam/grup okuma modelleri |
+| [Önbellek Gözlemleri ve İzleme](docs/cache-gozlemlenebilirlik.md) | Bağımlılıksız gözlem kancaları ve isteğe bağlı Micrometer/OpenTelemetry entegrasyonu |
+| [Redis Performans Ölçümleri](docs/performans-olcumleri.md) | Eşlenmiş JMH ölçüm yöntemi, aday oranları, ham T4 istisnası ve duman testi aracı |
+| [Bileşik Aralık İndeksleri](docs/bilesik-aralik-indeksleri.md) | Sıralı bileşik indeksler, Long53 skor koruması, kilitli yeniden kurma ve kesin artık değerlendirme |
+| [Bağımsız Redis İndeks Anlık Görünümleri](docs/redis-standalone-index-snapshots.md) | Standalone indeks anlık görüntü tutarlılığı ve pipeline sözleşmeleri |
+| [Spring Data Geçiş Rehberi](docs/spring-data-migration.md) | İsteğe bağlı derleme zamanı Spring Data CRUD, türetilmiş sorgular, kapasite sınırları ve toplu silme |
+| [Deklaratif Veri Kontrolleri](docs/deklaratif-veri-kontrolleri.md) | Rota düzeyinde deklaratif veri kontrolleri, sorgu kapasitesi ve kabul çitleri |
+| [Aktif Veri Performans Kontrolleri](docs/aktif-veri-performans-kontrolleri.md) | Aktif küme korkulukları, sıcak kayıt sınırları ve çalışma zamanı profilleri |
+| [Sınırlı Çalışma İşlemleri](docs/sinirli-calisma-islemleri.md) | Toplu L1, soft-TTL yenileme, nedensel belirteçler ve JDBC gruplama sınırları |
+| [Redis Functions Geçişi](docs/redis-functions-upgrade.md) | Yan yana sürümlenen Redis Function kitaplıkları (`cachedb_v019`) ve kesintisiz geçiş kuralları |
+| [Spring Cache Bağdaştırıcısı](docs/spring-cache.md) | Sıfır RTT L1 ve nesil çitiyle isteğe bağlı eşzamanlı `@Cacheable`/`@CachePut`/`@CacheEvict` |
+| [Sınırlı Alan Şifreleme](docs/alan-sifreleme.md) | JCA `AES/GCM` `@CacheEncrypted` zarfları, AAD çerçevesi (`|` kısıtı) ve kör indeksler |
+| [Üretilen Şifreli Codec ve Yazma Kuyruğu](docs/sifreli-codec-kuyruk.md) | Derleme zamanı şifreli codec'ler, `REDIS_ONLY` / `REDIS_AND_SOURCE` ve kuyruk/DLQ güvenliği |
+| [Şifreli Depolama Sınırları](docs/sifreli-depolama.md) | Redis, SQL, yedekler, replikalar ve günlükler genelinde kriptografik kapsam sınırları |
+| [Redis'te Sınırlı Yeniden Şifreleme](docs/redis-yeniden-sifreleme.md) | Anahtar rotasyonu ve yerleşik Redis kayıtlarının sınırlı çevrimiçi yeniden şifrelenmesi |
+| [Sınırlı Saklama Süresi](docs/retention.md) | Yerleşik küme TTL/yaş saklama taramaları (`EVICT_CACHE` ve `DELETE`) |
+| [Entity Kapsamında Tenant Veri Koruma](docs/tenant-veri-koruma.md) | Kaldığı yerden süren `purgeTenant`, kalıcı guard'lar, `reenableEmptyTenant` ve SQL `V019`..`V019_7` |
+| [Kaynaktan İlk Doldurma](docs/initial-source-bootstrap.md) | Korumalı standalone ad alanları için sınırlı ilk doldurma (`CacheInitialNamespace`) |
+| [Kaynaktan İlk Önbellek Yüklemesi](docs/kaynaktan-ilk-onbellek.md) | Kaynaktan ilk önbellek hazırlığı ve doğrulama adımları |
+| [Mevcut Kimlikler İçin Sahiplik Hazırlığı](docs/source-owner-onboarding.md) | Korumalı kabul açılmadan önce yönetsel sahiplik envanteri hazırlığı |
+| [Tenant Nesli Çalışma Sözleşmeleri](docs/tenant-generation-runtime.md) | Nesil dönemleri, eski olay reddi ve kalıcı üst sınır değişmezleri |
+| [Kiracı Yazma Yaşam Döngüsü](docs/tenant-producer-lifecycle.md) | Yazıcı kaydı, kira yenileme ve kapanış drenaj kuralları |
+| [Tenant Koruma Bileşenleri](docs/tenant-protection-components.md) | Guard'lar, günlük tabloları, katılımcılar ve sınırlı yeni kimlik/sürüm tahsis ediciler |
+| [Kiracı Okumalarında Kuşak Çiti](docs/kiraci-okuma-citi.md) | Silme ve ilk doldurma geçişlerinde dağıtık L1/okuma/doldurma yolu çitlemesi |
+| [Açık Kiracı Çalışma Zamanı Kaydı](docs/kiraci-runtime-katilimi.md) | Çoklu çalışma zamanı listesi kaydı ve kapsam doğrulaması |
+| [Tanımla Çalışan Katalog Yenileme](docs/snapshot-projectionlar.md) | Deklaratif `SnapshotPlan` yenileme, spooling, kira ve atomik katalog yayını |
+| [Snapshot Kaynakları ve İlişkiler](docs/snapshot-kaynak-basvurusu.md) | Tipli `@CacheSourceRecord` bağlamaları, `SnapshotPredicate` ve `SnapshotRelation` |
+| [Tipli Snapshot, Çalışma Rolleri ve Tüketici Testleri](docs/tipli-snapshot-roller-testler.md) | `SnapshotRepository`, `CLIENT_ONLY`/`WORKER_ONLY` rolleri ve `InMemoryCacheRepository` |
+| [Yakın Önbellek, Gruplanmış Toplamlar ve Bileşik İndeksler](docs/yakin-onbellek-facet-bilesik-indeksler.md) | Toplu L1, soft-TTL, nedensel okumalar, gruplanmış toplamlar ve bileşik indeks özeti |
+| [Kalıcı Yazma Sürüm Koruması](docs/kalici-yazma-surumleri.md) | Worker yeniden başlatmalarında korunan kalıcı SQL entity/tombstone sürüm çitleri |
+| [Kolon ve Alan Sınırları](docs/sema-kolon-sinirlari.md) | Sağlayıcıya duyarlı tanımlayıcı, parametre ve kolon genişliği doğrulaması |
+| [Sürüm Geçmişi](docs/surum-gecmisi.md) | Sürüm zaman çizelgesi ve yayım durumu özeti |
+| [v0.19.1 Sürüm Notları](docs/releases/v0.19.1.md) | Oracle `NLSSORT=BINARY` keyset sayfalama düzeltmesi, OpenJ9/HotSpot JFR taşınabilirliği, üç sağlayıcıda `StockDashboard` örnekleri ve CI/dokümantasyon sertleştirmesi |
+| [v0.19.0 Sürüm Notları](docs/releases/v0.19.0.md) | Java 21 tabanı, sanal thread'ler, okuma birleştirme, L1 izleme, asenkron/Reactor, Spring Data/Cache, şifreleme, saklama süresi ve kiracı temizleme |
+| [v0.18.1 Sürüm Notları](docs/releases/v0.18.1.md) | Bileşik şema korumaları, slota göre nedensel okuma, yenileme havuzları ve Java 17 bakım tabanı |
+| [v0.18.0 Sürüm Notları](docs/releases/v0.18.0.md) | Toplu L1, soft-TTL yenileme, nedensel belirteçler, kiracılı batch, gruplamalar ve bileşik indeksler |
+| [v0.17.0 Sürüm Notları](docs/releases/v0.17.0.md) | Jackson'sız üretilen JSON codec'ler, katı soğuk/sıcak gecikme kapıları ve yansımasız serileştirme |
+| [v0.16.0 Sürüm Notları](docs/releases/v0.16.0.md) | Kiracı yalıtımı, şema yükseltme, içerik sıkıştırma ve izleyiciler |
+| [v0.15.1 Sürüm Notları](docs/releases/v0.15.1.md) | Snapshot imleç yalıtımı ve sağlayıcı paketleme düzeltmeleri |
+| [v0.15.0 Sürüm Notları](docs/releases/v0.15.0.md) | Sayısal deltalar, koşullu güncellemeler ve aktif küme operasyonel kontrolleri |
+| [v0.14.0 Sürüm Notları](docs/releases/v0.14.0.md) | Tipli snapshot'lar, istemci/worker çalışma rolleri, kalıcı yazma çitleri ve bellek içi test kiti |
+| [v0.13.0 Sürüm Notları](docs/releases/v0.13.0.md) | Genişletilmiş kaynak tipleri, snapshot sayfalama, bölümlü outbox, atomik yazma grupları, havuzlu SQL sequence ve Redis Cluster bağdaştırıcıları |
+| [v0.12.0 Sürüm Notları](docs/releases/v0.12.0.md) | Derleme zamanı `@CacheSourceRecord` çözücüleri ve parametreli snapshot koşulları |
 | [v0.11.0 Sürüm Notları](docs/releases/v0.11.0.md) | Eşit seviyede Oracle desteği, sağlayıcıya özel şema DDL'i, canlı kanıtlar ve çalıştırılabilir Oracle örneği |
 | [v0.10.1 Sürüm Notları](docs/releases/v0.10.1.md) | Örnek projelerde anonim bağımlılık eşitliği ve kanıt eksikliğinde derlemeyi durduran uygulama sertifikası |
 | [v0.10.0 Sürüm Notları](docs/releases/v0.10.0.md) | Derlenebilir migration projection'ları, toplu SQL Server yazmaları, uygulama sertifikası ve anonim Maven dağıtımı |

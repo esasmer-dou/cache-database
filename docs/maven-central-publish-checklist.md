@@ -1,5 +1,7 @@
 # Maven Central Publish Checklist
 
+Turkish version: [../tr/docs/maven-central-publish-checklist.md](../tr/docs/maven-central-publish-checklist.md)
+
 Use this checklist when Maven Central is the selected distribution channel.
 Maven Central is not the only possible channel, but it is the BEST default for
 public Java consumption.

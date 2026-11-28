@@ -1,5 +1,7 @@
 # Sınırlı Alan Şifreleme
 
+English version: [../../docs/field-encryption.md](../../docs/field-encryption.md)
+
 ## Kapsam ve Saklama
 
 CacheDB, açıkça işaretlenen kalıcı alanları JCA tabanlı şifreleme motoruyla korur.

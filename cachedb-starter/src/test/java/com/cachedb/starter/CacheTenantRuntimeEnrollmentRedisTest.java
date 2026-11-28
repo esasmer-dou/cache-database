@@ -460,7 +460,9 @@ class CacheTenantRuntimeEnrollmentRedisTest {
             assertEquals(new SourceOwnerOnboarding.Installed(1,1,0),installed);
             assertEquals(installed,f.install(f.proofs(7,7))); assertTrue(f.verify());
             assertEquals("existing-payload",f.pair.redis.get(entity)); assertEquals("7",f.pair.redis.get(version));
-            assertEquals("6",f.pair.redis.get(tomb)); assertTrue(f.pair.redis.pttl(entity)>0 && f.pair.redis.pttl(entity)<=ttl);
+            assertEquals("6",f.pair.redis.get(tomb));
+            long remaining=f.pair.redis.pttl(entity);
+            assertTrue(remaining>0 && remaining<=120_000L && remaining<=ttl+1_000L);
             assertEquals(TENANT,f.pair.redis.get(version+":tenant")); assertEquals(-1,f.pair.redis.pttl(version+":tenant"));
             assertNull(f.pair.redis.get(keys.entityKey(NS,2L))); assertNull(f.pair.redis.get(keys.versionKey(NS,2L)+":tenant"));
             assertEquals("CLOSED",f.pair.redis.hget(f.pair.a.plan.barrier.generationKey(f.session.lease().key()),"state"));

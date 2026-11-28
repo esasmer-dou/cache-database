@@ -1,15 +1,13 @@
 # CacheDB Oracle Örneği
 
-> Bu örnek CacheDB 0.19.0 paketlerini aynı sürümde gerektirir. [Yayımlanan sürümler](https://github.com/esasmer-dou/cache-database/releases) | [Maven deposu](https://esasmer-dou.github.io/cache-database/maven2). Başlamadan önce gereken tüm paketlerin kullanılabilir olduğunu doğrulayın.
+> Yayımlanmış **CacheDB 0.19.0** kullanılır: [sürüm ve JAR'lar](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.1) | [herkese açık Maven deposu](https://esasmer-dou.github.io/cache-database/maven2). Java 21+ gerekir; token veya yerel framework derlemesi gerekmez.
 
 [English](README.md) | Türkçe
 
-> **Sürüm belgeleri: 0.19.0. Java 21+ gereklidir.** Gerçek paket erişimi ve sağlama toplamları için sürüm sayfası yetkilidir.
-> Kabulün yetkili kaynağı bu README değil, tam sürüm commit'inin CI sonuçları ve pakete bağlı kanıttır.
-> Paketleri ve örnek proje tag'ini eşleştirin; yalnız bağımlılık sürümünü değiştirmek bu API'leri eski sürüme taşımaz.
-> `FrameworkPackage != universalGA`: uygulama yolları, koruma geçişi, HA ve geri yükleme ayrı doğrulama gerektirir.
+> **Sürüm belgeleri: 0.19.1. Java 21+ gereklidir.** Gerçek paket erişimi ve sağlama toplamları için sürüm sayfası yetkilidir.
+> Tüm framework paketlerini 0.19.1 sürümünde tutun. Paketin yayımlanması, uygulamanızın veri kapsamı, HA veya geri yükleme yönteminin doğrulandığı anlamına gelmez.
 
-[Buradan başla](#buradan-başla) | [Hızlı başlangıç](#hızlı-başlangıç) | [API kataloğu](#api-kataloğu) |
+[0.19.0 özellik rehberi](#cachedb-0190-özellik-rehberi) | [Buradan başla](#buradan-başla) | [Hızlı başlangıç](#hızlı-başlangıç) | [API kataloğu](#api-kataloğu) |
 [Senaryoya göre ayarlar](#kullanım-senaryosuna-göre-ayar) | [Postman](#postman)
 
 ## Sınırlı Denetim Notları: Toplu Silme ve Saklama Süresi
@@ -646,7 +644,7 @@ silinir. Veri değiştiren bu örnek akışı üretim verileri üzerinde çalı�
 
 ## Sürüm ve Okuma Taşıması
 
-Bu örnek; sağlayıcı, BOM, processor ve plugin için eşleşen 0.19.0 paketlerini
+Bu örnek; sağlayıcı, BOM, processor ve plugin için eşleşen 0.19.1 paketlerini
 kullanır. cachedb-reactor ve cachedb-spring-data sürümlerini de aynı tutun.
 Uygulamayı başlatmadan önce bu paket kümesinin tamamını edinin veya kurun.
 Eski üretilmiş binding'ler ile yeni runtime modüllerini karıştırmayın.
@@ -766,7 +764,7 @@ Sınırlar 100 kimlik, 4 MiB ve 2000 kuyruk alanıdır. Cluster aynı hash-tag k
 ister; sınırlı tenant kabul kuralları atomik işlemle atlanamaz.
 
 [![Oracle provider kanıtı](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml/badge.svg?branch=main)](https://github.com/esasmer-dou/cache-database/actions/workflows/production-evidence.yml)
-[![CacheDB 0.19.0 documentation](https://img.shields.io/badge/CacheDB-0.19.0_docs-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases)
+[![CacheDB 0.19.0 documentation](https://img.shields.io/badge/CacheDB-0.19.1_docs-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases)
 
 Bu proje, CacheDB'nin Redis 8 ve Oracle Database ile nasıl kullanılacağını gösteren
 bir Spring Boot REST API örneğidir. Canlı ortamda verilmesi gereken kararları
@@ -774,7 +772,7 @@ açıkça gösterir: operasyonel yollar Redis'teki sınırlı aktif veri setini
 kullanır, kalıcı geçmiş Oracle Database'de tutulur, büyüyen listeler ise bütün nesne
 ağacı yerine projection üzerinden okunur.
 
-> Bu örnek CacheDB `0.19.0` sürümünü kullanır. Eşleşen paketlerin tamamını
+> Bu örnek CacheDB `0.19.1` sürümünü kullanır. Eşleşen paketlerin tamamını
 > yapılandırılmış Maven deposundan veya kurumunuzun onaylı paket kaynağından
 > edinin. Önceki bir sürümün mevcut olması, 0.19.0 paketlerinin hazır olduğunu göstermez.
 
@@ -787,7 +785,7 @@ bulunmaması arka planda gizli bir Oracle Database sorgusu başlatmaz.
 ## CacheDB 0.19.0 Sürümüne Geçiş
 
 Örnek POM; BOM, sağlayıcı starter'ı, annotation processor ve doctor plugin'ini
-`0.19.0` ile eşitler. Binding'lerin yeniden üretilmesi için örnek projeyi derleyin.
+`0.19.1` ile eşitler. Binding'lerin yeniden üretilmesi için örnek projeyi derleyin.
 POM ayrıca `jedis.version=5.2.0` ayarını içerir. Bu ayar olmadan Spring Boot parent,
 gerekli pipeline API'sini içermeyen eski sürücüyü seçebilir.
 
@@ -965,7 +963,7 @@ framework kaynak kodunu kendi içinde derlemez.
 ```xml
 <properties>
     <java.version>21</java.version>
-<cachedb.version>0.19.0</cachedb.version>
+<cachedb.version>0.19.1</cachedb.version>
 <jedis.version>5.2.0</jedis.version>
 </properties>
 
@@ -1047,16 +1045,13 @@ bölümde de tanımlanır:
 
 `repositories`; BOM, starter ve kütüphaneleri çözümler.
 `pluginRepositories` ise `cachedb-maven-plugin` eklentisini çözümler. Herkese açık
-adres kimlik bilgisi istemez; bu ayar 0.19.0 paketlerinin mevcut olduğunu kanıtlamaz.
-Yapılandırdığınız paket kaynağından onaylı ve eşleşen paket setinin tamamını edinin.
+adres kimlik bilgisi istemez. Yayımlanmış 0.19.0 paketleri bu depodadır; framework'ü yerelde derlemek gerekmez.
 
 ## Hızlı Başlangıç
 
 ### 1. Eşleşen CacheDB paket setini çözümle
 
-Onaylı 0.19.0 paket setinin tamamı erişilebilir olduğunda örnek projeyi doğrulayın.
-Maven; eşleşen BOM, starter, annotation processor ve doctor plugin'ini
-yapılandırılmış depodan çözümlemelidir; burada yayımlanmış oldukları iddia edilmez:
+Örnek projeyi doğrudan doğrulayın. Maven; yayımlanmış 0.19.1 BOM, starter, annotation processor ve doctor plugin'ini yapılandırılmış herkese açık depodan çözümler:
 
 ```powershell
 mvn -U -DskipTests validate
@@ -1586,6 +1581,7 @@ gecikmesini ve yeniden hazırlama/failover sırasında gereken Redis boşluğunu
 | Destek | `GET /api/tickets/open`, `POST /api/tickets`, `PATCH /api/tickets/{id}/status` | Sınırlı entity okuması ve komutlar |
 | Raporlama | `GET /api/reports/jobs/live`, `GET /api/reports/audit/security`, `GET /api/reports/audit/archive` | Aktif kayıtlar ve kalıcı arşiv |
 | Paneller | `GET /api/dashboard/commerce`, `GET /api/dashboard/operations` | Ekrana göre şekillendirilmiş Redis verisi |
+| Stok özeti (0.19.0) | `GET /api/examples/v019/stock-dashboard`, `GET .../fresh`, `POST .../refresh` | Tenant'a ait SQL toplamlarını açıkça yenileme; yalnız Redis'ten okuma |
 | Katalog snapshot'ları | `GET /api/catalog/items/{id}`, `GET /api/catalog/items?ids=...`, `GET /api/catalog/categories/{category}` | Tipli Redis okumaları ve cursor ile sayfalama |
 | Katalog hazırlığı ve aktarım | `POST /api/catalog/refresh`, `POST /api/catalog/imports` | Sınırlı demo işleri; iş sonucunu ve SQL kalıcılığını ayrı kontrol edin |
 | Redis'e hazırlama | `POST /api/warm/customers/active`, `/orders/customer/{id}`, `/orders/{id}/lines`, `/orders/high-value`, `/orders/highlighted`, `/products/active`, `/products/low-stock`, `/tickets/open`, `/shipments/active`, `/shipments/customer/{id}`, `/shipments/exceptions`, `/shipments/{id}/events`, `/reports/live`, `/reports/type/{type}`, `/audit/security` | Sınırlı Oracle Database-Redis işleri; her gönderimden sonra `/api/warm/jobs/{jobId}` durumunu izle |
@@ -1595,6 +1591,12 @@ gecikmesini ve yeniden hazırlama/failover sırasında gereken Redis boşluğunu
 conflict ve henüz kalıcılaşmamış ana kayıt ise `409 Conflict` üretir.
 
 ## Postman
+
+0.19.0 stok özeti için
+[stok paneli koleksiyonunu](postman/stock-dashboard-v019.postman_collection.json) içe aktarın.
+Koleksiyon bu örneğin varsayılan portunu kullanır. Çalıştırmadan önce
+[özellik rehberini](#cachedb-0190-özellik-rehberi) okuyun: yenileme açıkça başlatılır;
+henüz hazırlanmamış bir özet, sıfır kayıt anlamına gelmez.
 
 Şu koleksiyonu içe aktar:
 
@@ -1747,7 +1749,7 @@ kullan. Örnek kanıtları başarılı gibi işaretleme.
 ## CacheDB 0.18: Çalışan Senaryolar
 
 Bu bölümdeki sınıflar örnek projede gerçekten bulunur; taslak kod değildir.
-Önce eşleşen **CacheDB 0.19.0** paketlerini edinin; ardından mevcut Hızlı
+Önce eşleşen **CacheDB 0.19.1** paketlerini edinin; ardından mevcut Hızlı
 Başlangıç adımlarını `demo` profiliyle tamamlayın.
 `postman/cache-database-oracle-v018.postman_collection.json` koleksiyonunu
 kayıtlı sırasıyla çalıştırın.
@@ -2440,7 +2442,7 @@ istekleri için süre garantisi değildir.
 
 ## Bildirimsel Katalog Senaryoları
 
-Bu senaryolar **CacheDB 0.19.0** sürümünü kullanır. Mevcut sipariş,
+Bu senaryolar **CacheDB 0.19.1** sürümünü kullanır. Mevcut sipariş,
 destek, lojistik ve arşiv yolları değişmez. Aşağıdaki sınıflar gerçek örnek
 kaynak kodlarıdır; kod blokları üstlerinde belirtilen dosyalarla eşleşir.
 
@@ -2651,10 +2653,10 @@ public class CatalogConfiguration {
 
 Örneğin POM dosyasında Gson **2.13.2** açıkça sabitlenmiştir. Aksi hâlde Spring
 Boot parent, gerekli `Strictness` sınıfını içermeyen eski Gson sürümünü seçebilir.
-POM'da `cachedb-json`, annotation bağımlılığı ve 0.19.0 processor birlikte bulunur.
+POM'da `cachedb-json`, annotation bağımlılığı ve 0.19.1 processor birlikte bulunur.
 Gson sürüm ayarını kaldırmayın; farklı framework sürümlerini karıştırmayın.
 
-0.19.0 BOM ve annotation processor ayarları mevcutsa, derlenen örneğin ek çalışma
+0.19.1 BOM ve annotation processor ayarları mevcutsa, derlenen örneğin ek çalışma
 zamanı bağımlılıkları şunlardır:
 
 ```xml
@@ -3242,6 +3244,168 @@ hemen önce katalog açıkça yenilenmelidir. `warn-age` süresinden sonra gör�
 veya sistemin kendiliğinden SQL'e geçmesi gerektiği anlamına gelmez.
 <!-- END COMPILED FEATURE EXAMPLES -->
 
+## CacheDB 0.19.0 Özellik Rehberi
+
+CacheDB **0.19.0 yayımlandı**. Örnek projenin sürümü, BOM, sağlayıcı starter'ı,
+processor ve doctor plugin'i `0.19.1` kullanır. Java 21+ ve Maven 3.9+ gerekir.
+Herkese açık Maven deposu için GitHub token'ı veya yerel CacheDB derlemesi gerekmez.
+
+### İhtiyacınıza uygun örneği bulun
+
+| Özellik / gerçek hayat ihtiyacı | Çalışan örnek | Korunması gereken davranış |
+| --- | --- | --- |
+| Eş zamanlı tekil ürün okumaları | `application.yml`: `SAMPLE_READ_COALESCING_ENABLED=true` | İsteğe bağlıdır; uygun Redis okumalarını birleştirir, bağımsız SQL sorgularını değil. Önce kendi yükünüzle ölçün. |
+| Birden fazla uygulama pod'unda stok değişiklikleri | [TenantStock](src/main/java/com/example/cachedb/sample/domain/TenantStock.java), [ControlsScenarios](src/test/java/com/example/cachedb/sample/controls/ControlsScenarios.java) | L1 sınırlıdır; tracking bağlantısı hazır olmalıdır. Karma istemciler varsa eski bildirim yayını açık kalır. |
+| Asenkron tedarikçi işlemleri | [CacheApiOperations](src/main/java/com/example/cachedb/sample/cacheapi/CacheApiOperations.java), [controller](src/main/java/com/example/cachedb/sample/cacheapi/CacheApiController.java) | CompletionStage sınırlı çalışır. Redis kabulü SQL kalıcılığı değildir; yanıt zaman aşımı işlemi geri almaz. |
+| Reaktif tenant stok API'si | Aynı controller: `/api/examples/v019/reactive/stock` | Mono/Flux, framework adaptörünü kullanır; tenant ve nedensellik bağlamı aboneliğe taşınır. |
+| Spring metot önbelleği | [MethodCacheService](src/main/java/com/example/cachedb/sample/cacheapi/MethodCacheService.java) | Senkron `@Cacheable` örneğidir; JPA sorgu önbelleği veya asenkron metot önbelleği değildir. |
+| Aktif kümede COUNT/FACET | [ControlsStore.dashboard](src/main/java/com/example/cachedb/sample/controls/ControlsStore.java) | Sonuç Redis'e alınmış kümeyi kapsar; veritabanı geçmişinin tamamını değil. Genel bir iki kat hız garantisi yoktur. |
+| Güncellik sınırı belirlenmiş, SQL'in tamamını kapsayan özet | [StockDashboard](src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java), [controller](src/main/java/com/example/cachedb/sample/dashboard/StockDashboardController.java) | SQL yenilemesi açıktır; okuma Redis'tendir. Eksik/eski sonuçlar ve tenant ayrımı aşağıda anlatılır. |
+| Zaman çizelgesi, aralık ve imleçle sayfalama | [RangeDataController](src/main/java/com/example/cachedb/sample/rangedata/RangeDataController.java) | Sınırlı pencere, kararlı sıralama ve imleç kullanılır; sınırsız offset taraması yapılmaz. |
+| Spring Data CRUD ve sınırlı toplu silme | [AuditNoteController](src/main/java/com/example/cachedb/sample/audit/AuditNoteController.java) | Seçim bütçesi sonludur. Belirsiz veya tam sınıra dayanan seçim, kısmi silme yerine reddedilir. |
+| Saklama süresi yönetimi | Aynı audit örneği | EVICT aktif cache kaydını kaldırır; DELETE kalıcı iş verisini siler. İkisi de yedeklerden silme garantisi vermez. |
+| Hassas notlar | [EncryptedNoteController](src/encryption/java/com/example/cachedb/sample/encryption/EncryptedNoteController.java), `encrypted-demo` profili | Redis alan şifrelemesi gösterilir; bu örnekte SQL bilerek açık metindir. Anahtarlar kod dışında tutulur. |
+| Tenant verilerini silme | [TenantPurgeRuntime](src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java), `tenant-purge-demo` profili | Ayrı, açıkça etkinleştirilen korumalı çalışma zamanıdır. Silme sonrasında yazma kapalı kalır. Herkese açık yönetim uç noktası olarak sunmayın. |
+| Tekrarda aynı kabulü koruyan katalog aktarımı | [CatalogImportService](src/main/java/com/example/cachedb/sample/catalog/CatalogImportService.java) | Tekrarda batch ID, içerik ve sıra korunur. Yeni receipt'ler iş niyetini esas alır; iş verisi değişirse yeni ID gerekir. |
+| Tipli snapshot / boş katalog | [CatalogConfiguration](src/main/java/com/example/cachedb/sample/catalog/CatalogConfiguration.java), [CatalogFeatureTest](src/test/java/com/example/cachedb/sample/catalog/CatalogFeatureTest.java) | Hazırlama ve yayımlama açıktır. Henüz hazırlanmamış katalog ile başarıyla yayımlanmış boş nesil aynı değildir. |
+| Gözlemlenebilirlik ve sınırlı çalışma zamanı | `application.yml`, [izleme rehberi](https://github.com/esasmer-dou/cache-database/blob/main/tr/docs/cache-gozlemlenebilirlik.md) | Recorder/registry yoksa işlem yapılmaz. Handler ve exporter ek maliyet getirir. Tenant/ID metrik etiketi yapmayın. |
+| Java 21 yaşam döngüsü / performans araçları | `pom.xml`, [geçiş rehberi](https://github.com/esasmer-dou/cache-database/blob/main/tr/docs/upgrading-to-0.19.md) | Sanal thread bağlantı havuzunu büyütmez. RSS, işlem hacmi ve istek gecikmesi farklı ölçümlerdir. |
+
+Kod bağlantıları bu bağımsız örnek projeye aittir. Aynı örnekler PostgreSQL,
+SQL Server ve Oracle için sağlayıcıya uygun SQL ile bulunur.
+
+### Stok özeti: her ekran okumasında SQL çalıştırmadan veritabanı toplamları
+
+Bir depo, yetkili tenant'a ait AVAILABLE/HELD sayılarını **SQL tablosunun tamamı**
+üzerinden görmek istiyor. Entity cache kapsamı dışındaki kayıtlar da sayıma
+dâhil; 15 saniyelik gözlem yaşı kabul ediliyor. Aktif Redis kümesini saymak
+yerine bu read-model'i kullanın.
+
+1. Hızlı başlangıçtaki adımlarla `demo` profilini çalıştırın. Bu profil
+   `sample.stock-dashboard.enabled=true` yapar; normal başlangıçta özellik kapalıdır.
+2. Stok verisini normal uygulama yolunuzla veya demo stok API'siyle yazın.
+   `202` yanıtı Redis kabulüdür: SQL kaynaklı özette görünmesini beklemeden önce
+   write-behind işleminin SQL'e ulaştığını doğrulayın. Gerçek müşteri verisi kullanmayın.
+3. Tenant kimliğiyle `POST /api/examples/v019/stock-dashboard/refresh` çağırın.
+   Tenant filtresi ve parametre bağlama kullanan **tek** SQL GROUP BY sorgusu
+   çalışır; mantıksal olarak silinmiş kayıtlar dışarıda bırakılır ve bir Redis
+   nesli yayımlanır. SQL Server `COUNT_BIG(*)`, diğer sağlayıcılar `COUNT(*)` kullanır.
+4. `GET /api/examples/v019/stock-dashboard` yalnız Redis'teki sonucu inceler.
+   `GET .../fresh`, MISSING/STALE durumunda `409` verir; gizli SQL sorgusu çalıştırmaz.
+5. SQL'de dışarıdan yapılan değişiklik ancak sonraki açık yenilemede görünür.
+   Bu örnek zamanlayıcı kurmaz; CDC veya anlık güncellik iddiasında bulunmaz.
+
+Gerçek yapılandırma [StockDashboard](src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java)
+sınıfındadır:
+
+```java
+new CountFacetDefinition("stock-status-v1",
+        Duration.ofSeconds(15),  // kabul edilen en yüksek gözlem yaşı
+        Duration.ofMinutes(5),  // yayımlanmış nesli Redis'te saklama süresi
+        Duration.ofSeconds(30)); // dağıtık yenileme kilidinin süresi
+```
+
+Kaynak entity, üretilen binding ile kaydedilir. Redis kilidi ve snapshot saklama
+işini framework; SQL sözleşmesini uygulama yönetir:
+
+```java
+TenantStockCacheBinding.repository(database);
+CountFacetReadModel model = database.countFacetReadModel(
+        TenantStockCacheBinding.METADATA, StockDashboard.DEFINITION);
+
+// Yalnız kimlik doğrulama bu isteğin yetkili tenant'ını belirledikten sonra:
+try (var tenant = CacheTenantContext.withTenant("shop-a")) {
+    CountFacetRead view = model.inspect(); // yalnız Redis; SQL supplier yok
+}
+// Çalışan serviste açık SQL yenilemesi:
+// StockDashboard.refresh() -> model.refresh(this::loadValues)
+```
+
+Import'lar bağlantısı verilen, derlenen sınıflarda yer alır. `shop-a` değerini
+serbest bir istek parametresinden almayın:
+[ControlsAccess](src/main/java/com/example/cachedb/sample/controls/ControlsAccess.java)
+bu değeri doğrulanmış demo kimliğinden belirler.
+
+| Sonuç | İstemci ne yapmalı? |
+| --- | --- |
+| MISSING, `snapshot: null` | Saklanan sonuç yoktur; sıfır stok olarak göstermeyin. Açık yenileme isteyin. |
+| FRESH | Sayı ve grupları kullanın. Zamanlar bir gözlem aralığını belirtir; SQL/Redis transaction'ı değildir. |
+| STALE | Güncellik uyarısı gösterin veya `/fresh` ile sonucu reddedin. Yenileme açıkça istenir. |
+| PUBLISHED | Bu çağrı bir nesil yayımladı; SQL uzun sürdüyse sonuç o anda bile eski olabilir. |
+| BUSY, HTTP 409 | Başka pod kilidi tutuyordur; bu çağrı SQL çalıştırmadı. `Retry-After` süresine uyun, sıkı döngüyle denemeyin. |
+| LEASE_LOST, HTTP 503 | SQL çalıştı ama bu sonuç yayımlanmadı. Başarı veya otomatik tekrar varsaymayın. |
+| Altyapı hatası, HTTP 503 | Sahte boş sonuç dönmez. Metrik/günlükleri inceleyin; yalnız uygulamanın tekrar bütçesi içinde deneyin. |
+
+SQL sorgusunun zaman aşımı 5 saniyedir; en fazla üç tanımlı grup ve sözleşme
+sapmasını yakalayan dördüncü satır kontrolü vardır. Bağlantı alma, yapılandırılmış
+2 saniyelik havuz zaman aşımını kullanır. Ağ/sürücü takılmaları için JDBC/socket
+zaman aşımları da gerekir. Aynı tenant'ın okuyucuları aynı toplamları görmeye
+yetkili olmalıdır. Bu snapshot nedensel tekil okuma garantisi vermediğinden
+`X-CacheDB-Causal` gereksinimi reddedilir. Tarama maliyeti tenant verisiyle artar;
+tenant alanıyla başlayan indeks ve sorgu planını inceleyin. Büyük hacimde sık
+tam tarama yerine SQL tarafında önceden hesaplanmış özet veya materialized view
+kullanın. Bu model entity verilerini kopyalamaz; yalnız toplam ve grupları saklar.
+
+### Kopyalayıp çalıştırarak doğrulayın
+
+Demo başladıktan sonra uygulamanızın portunu kullanın:
+
+```powershell
+$base = 'http://127.0.0.1:8093'
+$headers = @{ Authorization = 'Bearer demo-shop-a' }
+Invoke-RestMethod "$base/api/examples/v019/stock-dashboard" -Headers $headers
+Invoke-RestMethod "$base/api/examples/v019/stock-dashboard/refresh" -Method Post -Headers $headers
+Invoke-RestMethod "$base/api/examples/v019/stock-dashboard/fresh" -Headers $headers
+```
+
+[Dokuz istekli Postman koleksiyonunu](postman/stock-dashboard-v019.postman_collection.json)
+içe aktarın. `baseUrl` ve kimlik bilgilerini ayarlayın. Koleksiyon iki tenant'ı,
+açık yenilemeyi, güncel sonucu, kimliksiz/yanlış rollü isteğin ve nedensellik
+token'ının reddini kontrol eder. Yenilemeden hemen sonra güncel sonucu okuyun
+(15 saniyelik sınır). Bu koleksiyon SQL kalıcılığı, çoklu pod failover'ı veya
+performans kanıtı değildir.
+
+### Yalnız ihtiyaç duyduğunuz seçenekleri açın
+
+Aşağıdaki anahtarları mevcut `cachedb` bölümüne yerleştirin; aynı YAML kökünü
+ikinci kez oluşturmayın. Bu seçenekler stok özetinden bağımsızdır:
+
+```yaml
+cachedb:
+  redis:
+    read-coalescing:
+      enabled: true
+  near-cache:
+    invalidation-mode: SERVER_TRACKING
+    publish-legacy-invalidations: true
+  observation:
+    enabled: true
+```
+
+Okuma birleştirmesini yükünüzde yararını ölçene kadar kapalı tutun.
+SERVER_TRACKING için desteklenen Redis topolojisi ve hazır tracking bağlantısı
+gerekir; enum seçmek yeterli değildir. Karma istemciler için eski bildirimler açık
+kalır. İzleme, gerçek registry/recorder ve handler/exporter gerektirir; bir bayrak
+açmak ek maliyeti sıfırlamaz. İstek/yanıt örnekleri için mevcut API bölümlerini,
+asenkron/reaktif bağlam kontrolleri için `CacheApiExternalIT` sınıfını inceleyin.
+
+### Yalnız yeni örneğin testlerini çalıştırın
+
+Geçici Kubernetes namespace'inde, belgelenmiş `CACHEDB_TEST_*` kimlik bilgileri
+ve SQL/Redis servis adresleriyle:
+
+```bash
+mvn -B -ntp -Pprovider-integration \
+  -Dtest=StockDashboardContractTest \
+  -Dit.test=StockDashboardExternalIT verify
+```
+
+Bu komut yayımlanmış `0.19.1` SDK'sını tüketir; CacheDB'yi derlemez, sürüm kabulünü
+tekrarlamaz ve ayrı şifreleme/purge profillerini çalıştırmaz. Harici test için
+yeni, geçici bir örnek şema ve yalıtılmış `SAMPLE_REDIS_PREFIX` gerekir.
+Gerçek SQL/Redis HTTP akışında mantıksal silme, tenant ayrımı ve açık yenileme
+sınırı kontrol edilir.
+
 ## 0.19 örnek kabulünün sınırı
 
 <!-- BEGIN V019 PENDING COVERAGE -->
@@ -3319,14 +3483,14 @@ Ana matris, özellik ve sürüm kapsamlarını ayrı değerlendirin; eksik veya 
 PASS değildir. Geçmiş aday sonuçları değişmiş paketleri kendiliğinden doğrulamaz.
 <!-- END V019 PENDING COVERAGE -->
 
-## İsteğe bağlı yerel tenant temizleme (F3)
+## Tenant Verilerini Silme (Ayrı, İsteğe Bağlı Örnek)
 
-Bu isteğe bağlı eşlikçinin bağımsız doğrulama kapsamını, tam sürüm commit'inin CI
-sonuçları ve pakete bağlı kanıt belirler. Ana matrisi, tüm örneği, gerçek uygulamanın
-koruma geçişini veya sürümü doğrulamaz. Aşağıdaki komutlar onaylı ve yalıtılmış
-Kubernetes fixture'ı, sıralı çalışma, Java 21+, tek CPU ve 512 MiB test heap gerektirir.
-`SDK_REPO`, hash ile doğrulanmış eşleşen `0.19.0` SDK'sını içeren özel Maven önbelleği
-olmalıdır; offline çözümleme başarısız olursa eski public SDK'ya dönmeyin.
+Bu örnek, bir tenant'ın Redis ve SQL'deki kendisine ait satırlarını kalıcı olarak
+silerken diğer tenant'ın verilerini korur. POM'da tanımlı, yayımlanmış `0.19.1`
+bağımlılıklarını kullanır; özel SDK önbelleği veya yerel framework derlemesi gerekmez.
+Yalnızca Kubernetes'te yeni, silinebilir bir veritabanı/şema ve yalıtılmış Redis ile
+çalıştırın. Java 21+, tek CPU ve 512 MiB test heap kullanarak sıralı çalışın;
+mevcut üretim verilerini kesinlikle hedeflemeyin.
 
 `tenant-purge-demo` Maven profili yalnızca `src/purge` ve `src/purge-test`
 dizinlerini ekler. Ayrı `TenantPurgeApplication`, eski global şifreli notları
@@ -3346,10 +3510,10 @@ metadata'sını korur. Otomatik açma veya reopen endpoint'i yoktur; yeniden aç
 ayrıca incelenmiş açık idari yaşam döngüsü gerektirir. Başlatma yalnızca taze
 fixture içindir; uygulamanın crash-resume kanıtı değildir.
 
-Ayrı yönetim akışı için [açık onayla EMPTY yeniden açma](../tr/docs/tenant-veri-koruma.md) sözleşmesine bakın.
+Ayrı yönetim akışı için [açık onayla EMPTY yeniden açma](https://github.com/esasmer-dou/cache-database/blob/main/tr/docs/tenant-veri-koruma.md) sözleşmesine bakın.
 EMPTY, silinen kimliklerin sahipliğini geri getirmez. Yeni Long kimlikler için INITIAL
 sırasında yalnız bu ad alanına ayrılmış bir kimlik aralığı tanımlanmalı; ardından
-[`reserveAndAdmitFreshRange`](../tr/docs/tenant-protection-components.md) ile daha ilerideki,
+[`reserveAndAdmitFreshRange`](https://github.com/esasmer-dou/cache-database/blob/main/tr/docs/tenant-protection-components.md) ile daha ilerideki,
 çakışmayan bir aralık hazırlanmalıdır. Aynı rehberdeki `refillVersionRange` ise kayıt
 kimliklerini değil, yazma sürümlerini yeniler. Bu iki işlem örneğin HTTP API'sinde sunulmaz.
 
@@ -3370,7 +3534,7 @@ kimlik bilgisi içeren Redis URI bu sınırlı örnekte desteklenmez.
 Test kendi run/admin/şifreleme değerlerini üretir, yazdırmaz.
 Bu örnek proje dizininde:
 ```sh
-mvn -o -Dmaven.repo.local="$SDK_REPO" \
+mvn -B -ntp \
   -Ptenant-purge-demo,provider-integration \
   -Dtest=TenantPurgeOptInTest,TenantPurgeContractTest -Dit.test=TenantPurgeExternalIT \
   -Dsurefire.failIfNoSpecifiedTests=true -Dfailsafe.failIfNoSpecifiedTests=true \
@@ -3413,9 +3577,9 @@ bağımsız, parolasız demo kullanımı korunur. Örneği çalıştırmak için
 veya üretimdeki Redis'in kimlik doğrulamasını kapatmayın.
 
 ```sh
-mvn -o -Dmaven.repo.local="$SDK_REPO" -Ptenant-purge-demo -DskipTests package
-java -XX:ActiveProcessorCount=1 -Xmx512m -jar target/sample-cache-database-oracle-0.19.0.jar --spring.config.name=application-purge
-# Aynı kilitli K8s kohortunda ikinci kabuk; onaylı offline Newman 6.2.1 önbelleği gerekir:
+mvn -B -ntp -Ptenant-purge-demo -DskipTests package
+java -XX:ActiveProcessorCount=1 -Xmx512m -jar target/sample-cache-database-oracle-0.19.1.jar --spring.config.name=application-purge
+# Aynı geçici Kubernetes test ortamında ikinci kabuk; Newman 6.2.1 kurulu olmalıdır:
 pwsh -NoProfile -File scripts/test-tenant-purge-postman.ps1 -BaseUrl http://127.0.0.1:8080 -RunId "$SAMPLE_PURGE_RUN_ID" -ConfirmDisposableDemo
 ```
 Oracle silme örneğinde bağlantı kurmak için 5 saniye, JDBC bağlantısı üzerinden yanıt almak için 15 saniye tanınır. Uygulama, silmeye izin vermeden önce tabloya bağlı yabancı anahtarları Oracle veri sözlüğünden denetler. Tablo boş olsa bile bu sorgu bağlantı kurmaktan uzun sürebilir. Bu ayar, koruma amaçlı SQL komutlarının 2 saniyelik sınırını değiştirmez; silmeyi yeniden denemez ve yabancı anahtar denetimini atlamaz.

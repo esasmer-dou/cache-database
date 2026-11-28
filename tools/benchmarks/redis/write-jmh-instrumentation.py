@@ -40,10 +40,16 @@ def one_option(command, name):
     return command[positions[0] + 1]
 
 
+def split_classpath(classpath):
+    if ";" in classpath or re.match(r"^[A-Za-z]:[\\/]", classpath):
+        return [part for part in re.split(r";|:(?![\\/])", classpath) if part]
+    return [part for part in classpath.split(":") if part]
+
+
 def profiler_bytes(classpath, name):
     entry = name.replace(".", "/") + ".class"
     # Classpath order is JVM resolution order, not sorted helper paths.
-    for path in classpath.split(":"):
+    for path in split_classpath(classpath):
         candidate = Path(path)
         if candidate.is_dir() and (candidate / entry).is_file():
             return (candidate / entry).read_bytes()

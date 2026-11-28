@@ -1,5 +1,7 @@
 # Redis Aggregation And Facets
 
+Turkish version: [../tr/docs/redis-aggregation.md](../tr/docs/redis-aggregation.md)
+
 ## Eligibility And Isolation
 
 `aggregate(AggregateSpec)` and `aggregateBy(group, AggregateSpec)` operate on the bounded active Redis set, not SQL history.

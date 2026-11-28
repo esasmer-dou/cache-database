@@ -1,5 +1,7 @@
 # Spring Data Migration
 
+Turkish version: [../tr/docs/spring-data-migration.md](../tr/docs/spring-data-migration.md)
+
 CacheDB 0.19 adds the opt-in cachedb-spring-data artifact. It uses Spring Data Commons managed by the
 Spring Boot 3.3.5 BOM. Existing core/processor consumers gain no Spring Data dependency.
 

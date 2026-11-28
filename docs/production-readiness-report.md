@@ -1,5 +1,7 @@
 # Production Readiness
 
+Turkish version: [../tr/docs/production-readiness-report.md](../tr/docs/production-readiness-report.md)
+
 The authoritative CacheDB maturity and go/no-go contract is maintained in
 [Production Readiness Contract](../PRODUCTION_GA_CRITERIA.md).
 

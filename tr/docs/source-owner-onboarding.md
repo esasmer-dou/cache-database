@@ -1,5 +1,7 @@
 # Mevcut Kimlikler İçin Sahiplik Hazırlığı
 
+English version: [../../docs/source-owner-onboarding.md](../../docs/source-owner-onboarding.md)
+
 Korunan bir ad alanında, doğrulanmış sahibi bulunmayan kimliğin yazılması reddedilir.
 Sahip kaydının bulunmaması, kimliğin yeni olduğunu kanıtlamaz: kimlik, soğuk SQL
 geçmişinde başka bir kiracıya ait olabilir.

@@ -39,7 +39,7 @@ inputs:
     required: true
   runtime-version:
     description: Final 0.19.0 candidate SDK Maven coordinates, installed from the verified checkout
-    default: '0.19.0'
+    default: '0.19.1'
 outputs:
   evidence-directory:
     description: Local collected raw evidence directory

@@ -1,5 +1,7 @@
 # Cache Observations And Tracing
 
+Turkish version: [../tr/docs/cache-gozlemlenebilirlik.md](../tr/docs/cache-gozlemlenebilirlik.md)
+
 CacheDB's dependency-free observation SPI can record one logical repository call across synchronous,
 async and projected views. The optional Micrometer adapter writes real ObservationRegistry events.
 Native tracing requires the application's tracing handler and exporter; context metadata alone is

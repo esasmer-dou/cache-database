@@ -1,5 +1,7 @@
 # Spring Boot Starter
 
+English version: [../../docs/spring-boot-starter.md](../../docs/spring-boot-starter.md)
+
 Çok tablodan hazırlanan, kimlikle okunan cevap katalogları için [Tanımla Çalışan Katalog Yenileme](snapshot-projectionlar.md) rehberine bakın. Bu geliştirme API'sinde zamanlama, geçici dosya ve sahiplik denetimli yayın framework'e aittir; uygulama planı ve ayarları tanımlar.
 
 Bu proje iki farklı şekilde kullanılabilir:

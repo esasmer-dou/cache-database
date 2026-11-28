@@ -1,5 +1,7 @@
 # CacheDB Positioning Draft
 
+Turkish version: [../tr/docs/positioning-announcement.md](../tr/docs/positioning-announcement.md)
+
 CacheDB is a Redis-first persistence library for teams that care about production runtime overhead but do not want to fall back to low-level infrastructure code everywhere.
 
 The short story:

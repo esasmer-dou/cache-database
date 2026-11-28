@@ -1,5 +1,7 @@
 # Bounded Field Encryption
 
+Turkish version: [../tr/docs/alan-sifreleme.md](../tr/docs/alan-sifreleme.md)
+
 ## Scope And Storage
 
 CacheDB encrypts explicitly annotated persisted fields with the JCA engine in

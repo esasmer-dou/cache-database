@@ -1,5 +1,7 @@
 # Redis Point-Read Coalescing
 
+Turkish version: [../tr/docs/redis-tekil-okuma-yapilandirmasi.md](../tr/docs/redis-tekil-okuma-yapilandirmasi.md)
+
 Each CacheDatabase owns one RedisReadRuntime for its foreground client. DefaultCacheSession, repositories created with different policies and fetch-plan copies share that runtime and its bounded admission state. Repositories do not create or close their own transport. Legacy standalone repository/session constructors retain direct reads unless a lifecycle owner explicitly injects shared read state.
 
 Only synchronous findById and findHotById transport is redirected here. Bulk/query/refresh behavior is unchanged. Entity decoding, tenant checks, hot-policy admission, source fallback and fetch-plan expansion stay on the caller after transport completion; neither application entity objects nor caller ThreadLocal state are shared through the raw coalescer.

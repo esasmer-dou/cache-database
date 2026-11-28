@@ -1,5 +1,7 @@
 # Kararlı Sürüm Akışı
 
+English version: [../../docs/release-flow.md](../../docs/release-flow.md)
+
 Her kararlı sürüm, değişmez bir SDK paket kümesi kullanır. Sürüm etiketi bu
 paketlerin kaynak kodunu tanımlar. Derlemeden sonra belgelerde veya doğrulama
 araçlarında değişiklik yapılmışsa, bu farklar incelenmiş bir kaynak eşdeğerliği

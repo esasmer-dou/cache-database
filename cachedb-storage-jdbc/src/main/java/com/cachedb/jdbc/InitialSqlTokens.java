@@ -16,4 +16,14 @@ final class InitialSqlTokens {
         String p = fixed ? char64(dialect) : varchar(dialect, 64);
         return "scope_token=" + p + " AND tenant_token=" + p;
     }
+    /** Preserves ASCII/UTF-8 byte keyset order when an Oracle client locale sets linguistic NLS_SORT. */
+    static String binaryOrder(JdbcTenantPurgeDialect dialect, String columns) {
+        if (dialect != JdbcTenantPurgeDialect.ORACLE) return columns;
+        var joined = new java.util.StringJoiner(",");
+        for (String column : columns.split(",", -1)) {
+            String trimmed = column.strip();
+            joined.add("page_no".equals(trimmed) ? trimmed : "NLSSORT(" + trimmed + ",'NLS_SORT=BINARY')");
+        }
+        return joined.toString();
+    }
 }

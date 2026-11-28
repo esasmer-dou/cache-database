@@ -1,5 +1,7 @@
 # Üretilen Repository ile Asenkron Erişim
 
+English version: [../../docs/generated-repository-async.md](../../docs/generated-repository-async.md)
+
 CacheRepositoryProcessor, `asyncExecutor()` metodunu alttaki EntityRepository'ye doğrudan devredecek şekilde üretir.
 Böylece üretilen CacheDbRepository'nin parametresiz `async()` ve `asyncWithReceipt()` çağrıları çalışma zamanına
 ait kabul denetimini kullanır. Repository veya çağrı başına yeni yürütücü ya da kabul sayacı oluşturulmaz.

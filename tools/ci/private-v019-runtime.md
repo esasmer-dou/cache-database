@@ -65,22 +65,19 @@ Raw evidence and the full qualification result remain private in `RUNNER_TEMP`.
 R07 import success is a separate gate: it is not ordinary CI, Java/provider test
 acceptance, or release approval. A skipped R07 job is not an imported artifact.
 
-Publication remains blocked pending a separately owned release-gate correction:
-`check-ga-release-readiness.ps1` currently selects overall `Framework Readiness`
-success without requiring its ordinary CI jobs. A successful metadata-only run
-must never satisfy that requirement. The release gate must independently require
-successful ordinary readiness/provider jobs from an authorized CI event and
-successful `public-evidence-import` from the explicit manual import at the same S.
-The workflow split alone does not repair that downstream selector.
+`check-ga-release-readiness.ps1` enforces green runtime workflow evidence on the
+exact release commit for both `FrameworkPackage` and `ProductionGA` scopes (with
+physical Data Guard additionally required for `ProductionGA`). A metadata-only
+`public-import` or `private-upload` run never substitutes for ordinary CI test
+execution.
 
-The existing `framework-readiness` and `sample-provider-integration` jobs retain
-their ordinary checks, but admit only public `push` or `pull_request` events.
-Their path filters and main/master push branches remain unchanged. No manual
-mode admits them, and private repositories do not run them. Preserving these CI
-definitions does not authorize a matching push or PR under the current policy:
-all builds, tests and product runtime must run only in the approved EmaTech
-Kubernetes context and namespace. Resolve that execution routing separately
-before activating ordinary CI; a metadata-only dispatch does not waive it.
+`framework-readiness.yml` triggers on public `push` (`main`/`master`) and
+`pull_request` events across matching source/CI paths, while `ci-unit-and-contracts.yml`
+executes repository contract guards, multi-vendor Java 21 (`temurin` and `semeru`)
+unit/sample contract suites, JFR virtual-thread pinning checks, and diagnostic
+JMH benchmark smoke on every `push` and `pull_request`. Manual `evidenceMode`
+dispatches (`private-upload`, `public-import`) remain strictly isolated from
+ordinary CI jobs.
 
 Any routing/control/documentation edit changes final-source identity. Review the
 exact new deltas, verify affected controls only in separately authorized EmaTech

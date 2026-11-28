@@ -1,5 +1,7 @@
 # Redis Aggregate Ve Facet İşlemleri
 
+English version: [../../docs/redis-aggregation.md](../../docs/redis-aggregation.md)
+
 ## Uygunluk Ve Tenant Yalıtımı
 
 aggregate(AggregateSpec) ve aggregateBy(group, AggregateSpec), SQL geçmişini değil Redis'teki sınırlı aktif kümeyi işler.

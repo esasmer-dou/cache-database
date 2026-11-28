@@ -26,7 +26,8 @@ class MethodCacheTtlRedisTest {
         String namespace = System.getenv("CACHEDB_TEST_NAMESPACE");
         String uri = System.getenv("CACHEDB_TEST_REDIS_URI");
         assertNotNull(uri);
-        assertTrue(uri.contains("." + namespace + ".svc.cluster.local"), "Dedicated external Redis required");
+        assertTrue(com.example.cachedb.sample.ExternalSampleFixtures.isAllowedEndpoint(uri, namespace),
+                "Dedicated external Redis required");
         try (var jedis = new JedisPooled(uri)) {
             RedisClientOperations redis = new RedisClientOperations() {
                 @Override public redis.clients.jedis.UnifiedJedis commands() { return jedis; }

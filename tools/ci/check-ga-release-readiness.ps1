@@ -387,44 +387,43 @@ if ($SkipRemoteWorkflowChecks) {
 } else {
     $targetSha = $releaseCommitSha
 
-    if ($EvidenceScope -eq 'ProductionGA') {
-    Invoke-ReadinessCheck -Name "Framework Readiness workflow" -Check {
-        $run = Get-LatestSuccessfulRun -WorkflowName "Framework Readiness" -HeadBranch $targetRefValue -HeadSha $targetSha `
-            -RequiredJobNames @('K8s Acceptance Verification')
-        if (Test-CanonicalK8sRelease $releaseTagValue) {
-            # This exact-S job runs the unchanged full receipt/producer/report guard, not workloads.
-            $json = (Invoke-Native -Command 'gh' -Arguments @('api', '--method', 'GET',
-                "repos/$Repository/actions/runs/$($run.databaseId)/artifacts?per_page=100")) -join [Environment]::NewLine
-            $metadata = $json | ConvertFrom-Json
-            $artifact = Assert-CanonicalK8sArtifact @($metadata.artifacts) $run $targetSha $Repository
-            return "Run $($run.databaseId): $($run.url); canonical K8s proof artifact $($artifact.id), $($artifact.digest)."
-        }
-        "Run $($run.databaseId): $($run.url)"
-    }
-
-    if (!(Test-CanonicalK8sRelease $releaseTagValue)) {
-        # Immutable older releases retain their original workflow requirements.
-        Invoke-ReadinessCheck -Name "Production Evidence workflow" -Check {
-            $run = Get-LatestSuccessfulRun -WorkflowName "Production Evidence" -HeadBranch $targetRefValue -HeadSha $targetSha
+    if ($EvidenceScope -eq 'ProductionGA' -or $RequireMavenCentralPublish) {
+        Invoke-ReadinessCheck -Name "Framework Readiness workflow" -Check {
+            $run = Get-LatestSuccessfulRun -WorkflowName "Framework Readiness" -HeadBranch $targetRefValue -HeadSha $targetSha `
+                -RequiredJobNames @('K8s Acceptance Verification')
+            if (Test-CanonicalK8sRelease $releaseTagValue) {
+                # This exact-S job runs the unchanged full receipt/producer/report guard, not workloads.
+                $json = (Invoke-Native -Command 'gh' -Arguments @('api', '--method', 'GET',
+                    "repos/$Repository/actions/runs/$($run.databaseId)/artifacts?per_page=100")) -join [Environment]::NewLine
+                $metadata = $json | ConvertFrom-Json
+                $artifact = Assert-CanonicalK8sArtifact @($metadata.artifacts) $run $targetSha $Repository
+                return "Run $($run.databaseId): $($run.url); canonical K8s proof artifact $($artifact.id), $($artifact.digest)."
+            }
             "Run $($run.databaseId): $($run.url)"
         }
 
-        Invoke-ReadinessCheck -Name "Snapshot Provider Evidence workflow" -Check {
-            $run = Get-LatestSuccessfulRun -WorkflowName "Snapshot Provider Evidence" -HeadBranch $targetRefValue -HeadSha $targetSha
-            "Run $($run.databaseId): $($run.url)"
-        }
+        if (!(Test-CanonicalK8sRelease $releaseTagValue)) {
+            # Immutable older releases retain their original workflow requirements.
+            Invoke-ReadinessCheck -Name "Production Evidence workflow" -Check {
+                $run = Get-LatestSuccessfulRun -WorkflowName "Production Evidence" -HeadBranch $targetRefValue -HeadSha $targetSha
+                "Run $($run.databaseId): $($run.url)"
+            }
 
-        if ($releaseTagValue -match '^v\d+\.\d+\.\d+$') {
-            foreach ($workflowName in @(Get-RequiredPerformanceWorkflows -StableReleaseTag $releaseTagValue)) {
-                Invoke-ReadinessCheck -Name "$workflowName workflow" -Check {
-                    $jobName = if ($workflowName -ceq 'Redis Performance Gate') { 'redis-performance' } else { 'feature-performance' }
-                    $run = Get-LatestSuccessfulRun -WorkflowName $workflowName -HeadSha $targetSha -RequiredJobName $jobName
-                    "Run $($run.databaseId): $($run.url)"
+            Invoke-ReadinessCheck -Name "Snapshot Provider Evidence workflow" -Check {
+                $run = Get-LatestSuccessfulRun -WorkflowName "Snapshot Provider Evidence" -HeadBranch $targetRefValue -HeadSha $targetSha
+                "Run $($run.databaseId): $($run.url)"
+            }
+
+            if ($releaseTagValue -match '^v\d+\.\d+\.\d+$') {
+                foreach ($workflowName in @(Get-RequiredPerformanceWorkflows -StableReleaseTag $releaseTagValue)) {
+                    Invoke-ReadinessCheck -Name "$workflowName workflow" -Check {
+                        $jobName = if ($workflowName -ceq 'Redis Performance Gate') { 'redis-performance' } else { 'feature-performance' }
+                        $run = Get-LatestSuccessfulRun -WorkflowName $workflowName -HeadSha $targetSha -RequiredJobName $jobName
+                        "Run $($run.databaseId): $($run.url)"
+                    }
                 }
             }
         }
-    }
-
     } else {
         Add-Check -Name 'Framework runtime evidence' -Status 'SKIP' -Details 'Numbered package distribution reuses reviewed artifact-bound results. Private evidence transport and a new canonical verifier run are not publication prerequisites. This check does not approve runtime or Production GA.'
     }

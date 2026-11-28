@@ -1,5 +1,7 @@
 # Şifreli Depolama Sınırları
 
+English version: [../../docs/encrypted-storage.md](../../docs/encrypted-storage.md)
+
 ## Yapılandırma
 
 Anahtar sağlayıcısını açıkça verin. Varsayılan anahtar üretilmez; sağlayıcı,

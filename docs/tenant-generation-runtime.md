@@ -1,5 +1,7 @@
 # Tenant Generation Runtime Contracts
 
+Turkish version: [../tr/docs/tenant-generation-runtime.md](../tr/docs/tenant-generation-runtime.md)
+
 ## Entity-Owned Scope
 
 An entity purge covers only the registered entity namespace and the requested tenant, together

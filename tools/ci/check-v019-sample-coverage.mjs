@@ -298,7 +298,8 @@ export function validateSampleMatrix(read,parseScript=()=>{}){
                 'Merging must remain explicit opt-in, including demo');
             check(base['sample.cache-api.enabled']==='false'&&base['sample.range-data.enabled']==='false','Non-demo APIs must default false');
             for(const[key,value]of Object.entries(manifest.demoRequired))check(demo[key]===value,'Demo property differs: '+key);
-            const pom=read(root+'/pom.xml');check(/<cachedb.version>0\.19\.0<\/cachedb.version>/.test(pom),'Unaligned sample version');
+            const rootPom=read('pom.xml'),expectedVersion=(rootPom.match(/<artifactId>cache-database<\/artifactId>\s*<version>(0\.19\.\d+)<\/version>/)||[])[1];
+            const pom=read(root+'/pom.xml');check(Boolean(expectedVersion)&&pom.includes('<cachedb.version>'+expectedVersion+'</cachedb.version>'),'Unaligned sample version');
             for(const artifact of ['cachedb-reactor','cachedb-spring-data']){
                 const deps=[...pom.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)].filter(m=>m[0].includes('<artifactId>'+artifact+'</artifactId>'));
                 check(deps.length===1&&/<optional>true<\/optional>/.test(deps[0][0])&&
@@ -325,7 +326,7 @@ export function validateSampleMatrix(read,parseScript=()=>{}){
             for(const guide of ['README.md','README.tr.md']){
                 const text=read(root+'/'+guide);check(text.includes('SAMPLE_READ_COALESCING_ENABLED:false')&&
                     text.includes('SAMPLE_READ_COALESCING_ENABLED=true')&&text.includes('p99'),'Missing opt-in/qualification contract');
-                check(text.includes('<cachedb.version>0.19.0</cachedb.version>')&&
+                check(Boolean(expectedVersion)&&text.includes('<cachedb.version>'+expectedVersion+'</cachedb.version>')&&
                     !/(?:uses CacheDB `0\.18\.1`|use \*\*CacheDB 0\.18\.1\*\*|örnek CacheDB `0\.18\.1`|senaryolar \*\*CacheDB 0\.18\.1\*\*)/.test(text),
                     'Guide and configured artifact versions differ');
             }

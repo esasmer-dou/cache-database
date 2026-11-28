@@ -105,5 +105,21 @@ Assert-Rejected { Convert-ProviderBoundJava $duplicateRuntime $runtimeRelative p
 $unchangedRuntime = Convert-ProviderBoundJava $runtimeCanonical ($runtimeRelative + '.backup') postgresql oracle
 Assert-OrdinalEqual $runtimeCanonical $unchangedRuntime 'No runtime normalization outside exact allowlisted path'
 $checked += 3
-if ($checked -ne 42) { throw 'Provider binding control inventory differs.' }
+$dashboardRelative = 'src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java'
+$dashboardContractRelative = 'src/test/java/com/example/cachedb/sample/dashboard/StockDashboardContractTest.java'
+foreach ($dashPath in @($dashboardRelative, $dashboardContractRelative)) {
+    $dashCanonical = [IO.File]::ReadAllText((Join-Path $root ('sample-cache-database-postgresql/' + $dashPath)))
+    foreach ($provider in @('postgresql', 'mssql', 'oracle')) {
+        $dashActual = [IO.File]::ReadAllText((Join-Path $root ("sample-cache-database-$provider/" + $dashPath)))
+        $dashNormalized = Convert-ProviderBoundJava $dashActual $dashPath $provider postgresql
+        Assert-OrdinalEqual $dashCanonical $dashNormalized "$provider normalized $dashPath"
+        $dashConverted = Convert-ProviderBoundJava $dashCanonical $dashPath postgresql $provider
+        Assert-OrdinalEqual $dashActual $dashConverted "$provider converted $dashPath"
+        $checked += 2
+    }
+    $wrongFn = if ($dashCanonical.Contains('COUNT(*)')) { $dashCanonical.Replace('COUNT(*)', 'COUNT_BIG(*)') } else { '' }
+    Assert-Rejected { Convert-ProviderBoundJava $wrongFn $dashPath postgresql mssql } "wrong count function in $dashPath"
+    $checked += 1
+}
+if ($checked -ne 56) { throw 'Provider binding control inventory differs.' }
 Write-Output "PROVIDER_BINDING_CONTROLS_PASS=$checked; NO_APPLICATION_OR_DATABASE_EXECUTION"

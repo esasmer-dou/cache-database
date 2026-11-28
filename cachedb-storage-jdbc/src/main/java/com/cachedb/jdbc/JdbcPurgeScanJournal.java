@@ -196,7 +196,7 @@ public final class JdbcPurgeScanJournal {
             if(ids.isEmpty())return List.of();
             var result=new ArrayList<PurgeWorkItem>();
             try(var q=prepare(c,"SELECT work_token,work_kind,locator FROM cachedb_purge_work WHERE "+where()
-                    +" AND work_token IN ("+String.join(",",Collections.nCopies(ids.size(),fixedToken()))+") ORDER BY work_token")){
+                    +" AND work_token IN ("+String.join(",",Collections.nCopies(ids.size(),fixedToken()))+") ORDER BY "+InitialSqlTokens.binaryOrder(dialect,"work_token"))){
                 bind(q,lease);int i=4;for(String id:ids)q.setString(i++,id);q.setFetchSize(1);
                 try(var r=q.executeQuery()){while(r.next())result.add(new PurgeWorkItem(r.getString(1),PurgeWorkItem.Kind.valueOf(r.getString(2)),bytes(r,3,maxBytes)));}
             }
@@ -268,7 +268,7 @@ public final class JdbcPurgeScanJournal {
         return new Pending(source,r.getString(4),page==null?null:UUID.fromString(page),frame,r.getInt(9),r.getInt(10)!=0,r.getInt(11)!=0);
     }
     private String limited(String columns,String table,String predicate,String order,int limit){
-        return "SELECT "+(dialect==JdbcTenantPurgeDialect.MSSQL?"TOP ("+limit+") ":"")+columns+" FROM "+table+" WHERE "+predicate+" ORDER BY "+order
+        return "SELECT "+(dialect==JdbcTenantPurgeDialect.MSSQL?"TOP ("+limit+") ":"")+columns+" FROM "+table+" WHERE "+predicate+" ORDER BY "+InitialSqlTokens.binaryOrder(dialect,order)
                 +(dialect==JdbcTenantPurgeDialect.POSTGRES?" LIMIT "+limit:dialect==JdbcTenantPurgeDialect.ORACLE?" FETCH FIRST "+limit+" ROWS ONLY":"");
     }
     private long count(Connection c,Lease lease,String table)throws SQLException{

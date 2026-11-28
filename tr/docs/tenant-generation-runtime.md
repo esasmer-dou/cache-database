@@ -1,5 +1,7 @@
 # Tenant Nesli Çalışma Sözleşmeleri
 
+English version: [../../docs/tenant-generation-runtime.md](../../docs/tenant-generation-runtime.md)
+
 ## Varlığa Ait Kapsam
 
 Varlık temizleme işlemi yalnızca kayıtlı varlığın namespace'i ile istenen tenant'ı ve açıkça

@@ -1,5 +1,7 @@
 # Üretilen Şifreli Codec ve Yazma Kuyruğu
 
+English version: [../../docs/encrypted-codecs.md](../../docs/encrypted-codecs.md)
+
 ## Açık Anahtar Bağlama
 
 `EntityMetadata.encryptedColumns()`, fiziksel sütun adını çekirdekteki

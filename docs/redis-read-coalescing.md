@@ -1,5 +1,7 @@
 # Bounded Redis Point Reads
 
+Turkish version: [../tr/docs/redis-read-coalescing.md](../tr/docs/redis-read-coalescing.md)
+
 Redis point-read coalescing combines eligible cache misses without an artificial batching delay.
 It requires Java 21. Near-cache hits do not enter the Redis transport.
 Coalescing is disabled by default to preserve low-concurrency latency. Enable it explicitly

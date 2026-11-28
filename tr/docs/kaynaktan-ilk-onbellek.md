@@ -1,5 +1,7 @@
 # Kaynaktan İlk Önbellek Yüklemesi
 
+English version: [../../docs/initial-source-bootstrap.md](../../docs/initial-source-bootstrap.md)
+
 İlk yükleme, tek bir varlık ad alanı ve kiracı CLOSED durumundayken açıkça tanımlanmış,
 sınırlı bir sıcak veri penceresini doldurur. Ardından kalıcı SQL kabulü ile yerel Redis
 etkinleştirmesini koordine eder. Bu bir yönetim işlemidir; normal isteklerde SQL'e dönüş

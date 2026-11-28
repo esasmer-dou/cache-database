@@ -1,5 +1,7 @@
 # Arşivlenmiş Açık Beta Hazırlık Sayfası
 
+English version: [../../docs/public-beta-readiness.md](../../docs/public-beta-readiness.md)
+
 Bu sayfa kararlı sürüm öncesindeki yayın geçmişine aittir ve yalnızca eski
 bağlantılar bozulmasın diye korunmaktadır. Güncel olgunluk kaynağı değildir.
 

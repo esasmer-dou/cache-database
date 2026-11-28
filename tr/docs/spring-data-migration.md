@@ -1,5 +1,7 @@
 # Spring Data Geçiş Rehberi
 
+English version: [../../docs/spring-data-migration.md](../../docs/spring-data-migration.md)
+
 CacheDB 0.19 için cachedb-spring-data isteğe bağlı bir modüldür. Spring Data Commons sürümü Spring Boot 3.3.5
 BOM'u ile yönetilir. Mevcut core/processor kullanıcılarına Spring Data bağımlılığı eklenmez.
 

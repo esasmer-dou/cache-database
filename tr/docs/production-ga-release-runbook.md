@@ -1,5 +1,7 @@
 # Production GA Release Runbook
 
+English version: [../../docs/production-ga-release-runbook.md](../../docs/production-ga-release-runbook.md)
+
 Bu akış CacheDB'nin tam Production GA onayı için zorunlu sürüm sürecidir.
 framework GA demek, kütüphane release'inin net sınırlar, yeşil CI kanıtı ve
 belgelenmiş bir dağıtım kanalıyla güvenle tüketilebilir olması demektir. Bu,

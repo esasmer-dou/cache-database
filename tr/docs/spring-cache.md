@@ -1,5 +1,7 @@
 # Spring Cache Bağdaştırıcısı
 
+English version: [../../docs/spring-cache.md](../../docs/spring-cache.md)
+
 Java 21 üzerinde, mevcut sağlayıcıdan bağımsız starter içinde isteğe bağlı
 senkron Spring Cache desteğidir. Annotation desteğini açıkça @EnableCaching
 ile etkinleştirin. Metot sonuçları için entity binding veya SQL kalıcılığı

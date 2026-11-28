@@ -1,5 +1,7 @@
 # Near-cache Tracking Configuration
 
+Turkish version: [../tr/docs/yakin-onbellek-izleme-yapilandirmasi.md](../tr/docs/yakin-onbellek-izleme-yapilandirmasi.md)
+
 Near-cache storage remains opt-in through `NearCachePolicy`. Invalidation settings are runtime-wide
 and shared by every repository, foreground writer, background writer, and atomic write batch.
 

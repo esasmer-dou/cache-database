@@ -1,5 +1,7 @@
 # Standalone Redis Index Snapshots
 
+Turkish version: [../tr/docs/redis-standalone-index-snapshots.md](../tr/docs/redis-standalone-index-snapshots.md)
+
 ## When It Applies
 
 A standalone JedisPooledOperations adapter can execute bounded aggregate and facet index reads
