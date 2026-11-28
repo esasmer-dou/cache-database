@@ -1,5 +1,7 @@
 # Snapshot Kaynakları ve İlişkiler
 
+English version: [../../docs/snapshot-source-reference.md](../../docs/snapshot-source-reference.md)
+
 CacheDB 0.12.0 veya üzerini kullanın. Bu API, sınırları belli bir okuma işini
 tanımlar. Kaynaklar aynı tutarlı transaction içinde okunur.
 Bu yapı lazy ORM, CDC veya her sorguyu otomatik önbelleğe alan bir katman değildir.

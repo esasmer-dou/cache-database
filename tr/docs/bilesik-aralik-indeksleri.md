@@ -1,5 +1,7 @@
 # Bileşik Aralık İndeksleri
 
+English version: [../../docs/composite-range-indexes.md](../../docs/composite-range-indexes.md)
+
 Bileşik indeks, bir eşitlik öneğini isteğe bağlı sıralama kolonuyla birleştirir.
 `sortBy` içermeyen indeksin mevcut eşitlik yerleşimi ve imzası aynen korunur.
 Eşitlik öneği, `sortBy` yoksa 2..4 alan içerir. Ayrı bir sıralama alanı tanımlandığında

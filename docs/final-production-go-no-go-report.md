@@ -1,5 +1,7 @@
 # Production Go/No-Go
 
+Turkish version: [../tr/docs/final-production-go-no-go-report.md](../tr/docs/final-production-go-no-go-report.md)
+
 This page no longer maintains an independent readiness verdict.
 
 Use the [Production Readiness Contract](../PRODUCTION_GA_CRITERIA.md) for the

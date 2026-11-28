@@ -1,5 +1,7 @@
 # Snapshot Sources and Relationships
 
+Turkish version: [../tr/docs/snapshot-kaynak-basvurusu.md](../tr/docs/snapshot-kaynak-basvurusu.md)
+
 Use CacheDB 0.12.0 or later. This API describes a bounded, transaction-consistent
 read job. It is not lazy ORM loading, CDC, arbitrary SQL translation or a query-result cache.
 Start with the [snapshot guide](snapshot-projections.md).

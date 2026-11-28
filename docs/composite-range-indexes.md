@@ -1,5 +1,7 @@
 # Composite Range Indexes
 
+Turkish version: [../tr/docs/bilesik-aralik-indeksleri.md](../tr/docs/bilesik-aralik-indeksleri.md)
+
 A composite index combines equality predicates on a prefix with an optional sort column.
 An index without `sortBy` keeps its existing equality layout and exact signature.
 The equality prefix accepts 2..4 fields without `sortBy`, or 1..4 fields when a distinct

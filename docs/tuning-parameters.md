@@ -1,5 +1,7 @@
 # Tuning Parameters
 
+Turkish version: [../tr/docs/tuning-parameters.md](../tr/docs/tuning-parameters.md)
+
 This document collects the runtime knobs that can now be changed without editing code.
 If you need decision guidance before choosing properties, read the
 [Production Tuning Guide](production-tuning-guide.md) first; this page is the

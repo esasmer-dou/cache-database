@@ -1,5 +1,7 @@
 # Generated Repository Async Access
 
+Turkish version: [../tr/docs/generated-repository-async.md](../tr/docs/generated-repository-async.md)
+
 CacheRepositoryProcessor generates `asyncExecutor()` by delegating to the underlying EntityRepository.
 The generated CacheDbRepository's no-argument `async()` and `asyncWithReceipt()` therefore use the runtime-owned
 gate, without creating an executor or admission counter per repository or call.

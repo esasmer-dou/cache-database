@@ -1,5 +1,7 @@
 # Kiracı Okumalarında Kuşak Çiti
 
+English version: [../../docs/tenant-read-fencing.md](../../docs/tenant-read-fencing.md)
+
 Okuma çiti, kayıtlı ve kiracı koruması etkin bir varlık için açıkça yapılandırılır. Alan
 şifrelemesi tek başına kiracı temizleme korumasını etkinleştirmez.
 

@@ -536,6 +536,7 @@ try {
     const reactorModules = /<modules>([\s\S]*?)<\/modules>/.exec(rootPom)[1];
     const modules = [...reactorModules.matchAll(/<module>([^<]+)<\/module>/g)].map(match => match[1]);
     assert(modules.every(module => !module.startsWith('tools/benchmarks/')), 'Benchmark profiles must not enter the SDK fixture');
+    const reactorVersion = /<artifactId>cache-database<\/artifactId>\s*<version>(0\.19\.\d+)<\/version>/.exec(rootPom)[1];
     const sdk = [];
     for (const module of ['', ...modules]) {
         const pom = read(module ? module + '/pom.xml' : 'pom.xml');
@@ -543,7 +544,7 @@ try {
         const artifact = /<artifactId>([^<]+)<\/artifactId>/.exec(own)[1];
         const pomOnly = /<packaging>pom<\/packaging>/.test(own);
         if (module) retainTree(module + '/src', pomOnly);
-        const base = 'com/reactor/cachedb/' + artifact + '/0.19.0/' + artifact + '-0.19.0';
+        const base = 'com/reactor/cachedb/' + artifact + '/' + reactorVersion + '/' + artifact + '-' + reactorVersion;
         sdk.push(base + '.pom');
         if (!pomOnly) {
             sdk.push(base + '.jar');

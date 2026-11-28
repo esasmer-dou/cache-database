@@ -1,5 +1,7 @@
 # Maven Central Publish Checklist
 
+English version: [../../docs/maven-central-publish-checklist.md](../../docs/maven-central-publish-checklist.md)
+
 Maven Central resmi dağıtım kanalı olarak seçildiyse bu kontrol listesi
 kullanılmalıdır. Maven Central tek seçenek değildir; ancak public Java tüketimi
 için BEST varsayılan kanaldır.

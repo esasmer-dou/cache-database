@@ -4,15 +4,27 @@ All notable changes to `cache-database` will be tracked here.
 
 The format is intentionally simple and release-focused.
 
-## 0.19.0 - UNRELEASED
+## 0.19.1 - 2026-11-28
 
-Draft only: general release gates and application-specific protection onboarding remain open.
-Only the candidate identified in the draft release notes has bounded F3 acceptance:
-188 lifecycle tests and nine provider/sample cells for four features
-(141 Java tests, 381 HTTP assertions), not full sample or release acceptance.
-The mandatory 2x `rawT4target` is waived by explicit acceptance exception;
-other performance and regression gates still apply.
-No publication, full-green final artifact or measured 2x release improvement is claimed.
+Maintenance and hardening release on the Java 21 `0.19.x` line with matching binary, source and Javadoc JARs, POMs, checksums and a Maven distribution archive. `RedisFunctionsConfig` retains the `cachedb_v019` (`0.19.0`) Lua library version so rolling upgrades from `0.19.0` require no Function flush. Package availability remains separate from application-specific production cutover.
+
+- Fixed Oracle string keyset pagination under linguistic client locales (such as `tr_TR` where `NLS_SORT=TURKISH` differs from `NLS_COMP=BINARY`) by applying `NLSSORT(..., 'NLS_SORT=BINARY')` across `InitialSqlCleanupPlan`, `JdbcPurgeScanJournal`, `JdbcPurgeFacadeJournal` and `JdbcTenantVersionAllocator`.
+- Made virtual-thread pinning JFR test suites portable across OpenJ9/Semeru and HotSpot JDK 21 distributions via reflective `JfrPinningRecorder`, keeping `-Dcachedb.jfr.required=true` fail-closed on HotSpot.
+- Added synchronized `StockDashboard` `CountFacetReadModel` sample routes, external integration suites and Postman collections across the PostgreSQL, SQL Server and Oracle standalone samples, plus opt-in local disposable container fixture support (`CACHEDB_ALLOW_LOCAL_DISPOSABLE_FIXTURES=true`).
+- Restored automated `push`/`pull_request` CI triggers, `FrameworkPackage` runtime readiness enforcement, Cluster gate registration for `CacheInitialProfileSafetyRedisTest`, cross-platform local/WSL2 test runner (`tools/ci/run-full-tests.ps1`), and standard-runner diagnostic JMH smoke (`tools/ci/run-benchmark-smoke.ps1`).
+- Aligned English and Turkish documentation maps, bilateral language links, `V019`..`V019_7` SQL protection migration ordering, `@CacheEncrypted` `|` delimiter rules, and Spring Cache `CachingConfigurer` boundaries.
+
+See [0.19.1 release notes](docs/releases/v0.19.1.md), [upgrade/rollback](docs/upgrading-to-0.19.md),
+[release checklist](docs/release-checklist.md) and [Türkçe sürüm notları](tr/docs/releases/v0.19.1.md).
+
+## 0.19.0 - 2026-11-14
+
+Published framework release with binary, source and Javadoc JARs, POMs, checksums
+and a Maven distribution archive. Matching artifacts are available through the
+public Maven repository and GitHub Packages; see the [release page](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.0).
+Package publication is not application-specific production cutover approval.
+The mandatory 2x `rawT4target` was waived by explicit acceptance exception;
+it is not a measured 2x improvement. Correctness and isolation contracts remain unchanged.
 
 - **BREAKING:** minimum runtime/compiler target Java 21; source builds require Maven 3.9+. Java 17 applications remain on 0.18.x. Historical artifacts and Java requirements are unchanged.
 - Lifecycle-owned virtual-thread execution and blocking-monitor hardening, with finite concurrency and shutdown contracts.
@@ -20,16 +32,17 @@ No publication, full-green final artifact or measured 2x release improvement is 
 - Server-assisted L1 tracking, readiness/closure safety and mixed-fleet legacy-publication controls.
 - Bounded async repository APIs and optional Reactor adapters with explicit caller-context propagation.
 - Tenant-aware aggregate/facet Lua paths retaining owner/tombstone/null checks and bounded topology fallback.
+- Separate tenant-isolated COUNT/FACET read models with explicit refresh leases, retained snapshots and MISSING/FRESH/STALE states; no implicit SQL fallback or universal speedup claim.
 - Dependency-free observations and optional Micrometer/OTel integration with low-cardinality privacy boundaries.
-- Artifact-bound paired benchmark/regression tooling; remaining acceptance gates stay open, not performance claims.
+- Artifact-bound paired benchmark/regression tooling with explicit workload and topology limits, not universal performance claims.
 - Composite sort/range/seek indexes with guarded rebuild and exact typed fallback for unsafe score domains.
 - Optional compile-time Spring Data CRUD, derived queries and bounded complete-selection/bulk-delete semantics.
-- Explicit field encryption, resident-set retention and entity-scoped tenant-generation/purge contracts; legacy-data onboarding is not approved by this draft.
+- Explicit field encryption, resident-set retention and entity-scoped tenant-generation/purge contracts; existing-data onboarding requires application-specific qualification.
 - Opt-in synchronous Spring Cache method-value support; asynchronous/reactive annotation results remain unsupported.
 - Empty full snapshots initialize owner-checked generation metadata so later content-reuse refreshes can insert, delete or perform a no-op without treating the generation as missing; empty staging avoids an unnecessary Redis pipeline.
 
-See [draft release contracts](docs/releases/v0.19.0.md), [upgrade/rollback](docs/upgrading-to-0.19.md),
-[open release gates](docs/release-checklist.md) and [Türkçe sürüm notları](tr/docs/releases/v0.19.0.md).
+See [release contracts](docs/releases/v0.19.0.md), [upgrade/rollback](docs/upgrading-to-0.19.md),
+[release checklist](docs/release-checklist.md) and [Türkçe sürüm notları](tr/docs/releases/v0.19.0.md).
 
 ## 0.18.1
 

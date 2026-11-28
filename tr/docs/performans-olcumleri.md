@@ -1,8 +1,16 @@
 # Redis Performans Ölçümleri
 
+English version: [../../docs/performance-benchmarks.md](../../docs/performance-benchmarks.md)
+
 Redis JMH aracı, framework'ün repository çağrılarını ölçer. Uygulamanın uçtan uca
 yanıt süresini veya SQL commit süresini ölçmez. Sonuçlar yalnızca ölçümde kullanılan
 JVM, CPU sınırları, Redis kurulumu ve ağ koşulları için geçerlidir.
+
+## 0.19.0 Aday Kanıtları Ve Kabul Sınırları
+
+- **Tekil okuma birleştirme (T-1):** Aday üzerinde açık/kapalı karşılaştırmada 64 platform işçisinde `2.2748x`, 1.000 sanal işçide `3.8490x` işlem hacmi artışı ölçülmüş; ancak tek işçili `point1` p50 gecikmesi `1.4775x` (`+47.75%`, `<= 1.03` eşiğinin üzerinde) olduğu için varsayılan `cachedb.redis.read-coalescing.enabled=false` (isteğe bağlı) bırakılmıştır.
+- **Ham kiracılı COUNT/FACET (T-4):** Zorunlu `>= 2x` hedefi sayısal olarak sağlanmamış ve **9 Kasım 2026** kararıyla `PASS_BY_ACCEPTANCE_EXCEPTION` olarak kabul edilmiştir. Sahiplik, tombstone ve kapasite çitleri korunur. Belirli güncellik aralığını kabul eden yoğun panellerde ayrı [COUNT/FACET özet modelini](count-facet-read-model.md) (`CountFacetReadModel`) kullanın.
+- **Standart koşucu duman (smoke) modu ve resmi eşlenmiş kapı:** Resmi eşlenmiş JMH sürüm kanıtı (`performance-gate.yml`), gürültüyü önlemek için yalnızca adanmış `[self-hosted, linux, cachedb-ematech-control]` ortamında üretilir; sentetik veya farklı donanımda üretilen JSON dosyaları `tools/benchmarks/baseline/` altına yazılmaz. Geliştirici makineleri ve standart CI koşucularında derleme, enstrümantasyon ve 1-fork JMH tanılamasını doğrulamak için `pwsh ./tools/ci/run-benchmark-smoke.ps1` kullanılır (`target/benchmark-smoke/` altına yazar).
 
 ## Ölçümler Nasıl Okunmalı?
 

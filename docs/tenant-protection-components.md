@@ -1,5 +1,7 @@
 # Tenant Protection Components
 
+Turkish version: [../tr/docs/tenant-protection-components.md](../tr/docs/tenant-protection-components.md)
+
 `JdbcTenantPurgeGuard`, `RedisGenerationBarrier`, `RedisTenantVersionAllocator`,
 `JdbcTenantVersionAllocator`, `RedisVersionInventory`, `RedisPurgeScanner` and
 `JdbcPurgeScanJournal` implement low-level admission, range allocation and resumable discovery.

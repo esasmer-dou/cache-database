@@ -1,5 +1,7 @@
 # Existing-Identity Ownership Preparation
 
+Turkish version: [../tr/docs/source-owner-onboarding.md](../tr/docs/source-owner-onboarding.md)
+
 Protected namespaces reject a mutation when an identity has no verified owner. A
 missing owner is not evidence that an ID is new: it may already belong to another
 tenant in cold SQL history.

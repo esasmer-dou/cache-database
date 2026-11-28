@@ -1,15 +1,15 @@
 services:
   cluster1:
     image: redis:8-alpine
-    command: ["redis-server", "--port", "7001", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "2000"]
+    command: ["redis-server", "--port", "7001", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "2000", "--protected-mode", "no", "--cluster-bus-port-protected-mode", "no"]
     ports: ["127.0.0.1:17001:7001"]
   cluster2:
     image: redis:8-alpine
-    command: ["redis-server", "--port", "7002", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "2000"]
+    command: ["redis-server", "--port", "7002", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "2000", "--protected-mode", "no", "--cluster-bus-port-protected-mode", "no"]
     ports: ["127.0.0.1:17002:7002"]
   cluster3:
     image: redis:8-alpine
-    command: ["redis-server", "--port", "7003", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "2000"]
+    command: ["redis-server", "--port", "7003", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "2000", "--protected-mode", "no", "--cluster-bus-port-protected-mode", "no"]
     ports: ["127.0.0.1:17003:7003"]
   redis:
     image: redis:8-alpine

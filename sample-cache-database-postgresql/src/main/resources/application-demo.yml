@@ -58,6 +58,8 @@ cachedb:
     dashboard-enabled: true
 
 sample:
+  stock-dashboard:
+    enabled: true
   audit-api:
     enabled: true
   range-data:

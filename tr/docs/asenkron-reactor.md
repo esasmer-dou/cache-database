@@ -1,5 +1,7 @@
 # Sınırlı Asenkron ve Reactor API'leri
 
+English version: [../../docs/async-reactor.md](../../docs/async-reactor.md)
+
 ## API sözleşmeleri
 
 Java 21 veya üzeri gerekir. Asenkron core API, Reactor veya Spring bağımlılığı eklemez.

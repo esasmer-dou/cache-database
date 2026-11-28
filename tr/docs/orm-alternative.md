@@ -1,5 +1,7 @@
 # CacheDB Bir ORM Alternatifi Olarak
 
+English version: [../../docs/orm-alternative.md](../../docs/orm-alternative.md)
+
 Bu sayfa şu soruya cevap verir:
 
 Bir ekip, geleneksel JPA/Hibernate benzeri ORM yerine ne zaman CacheDB

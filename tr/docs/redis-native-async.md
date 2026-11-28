@@ -1,5 +1,7 @@
 # Redis Yerel Asenkron Okumaları
 
+English version: [../../docs/redis-native-async.md](../../docs/redis-native-async.md)
+
 Redis varlık repository'leri, çalışma zamanının sahip olduğu `CacheAsyncExecutor` üzerinden yerel asenkron
 tekil ve kimlik listesi okumaları sağlar. Ham taşıma katmanı, her istek için yürütücüde bir iş parçacığı
 bekletmeden işleri kuyruğa alır. Java 21 gerekir. Asenkron API, Jedis'i bloklamayan bir istemciye dönüştürmez;

@@ -113,7 +113,7 @@ public final class JdbcPurgeFacadeJournal {
         if(prefix==null||!prefix.matches("[a-z0-9._-]{1,30}"))throw invalid();
         return purposeTransaction(lease,c->{
             String sql="SELECT "+(dialect==JdbcTenantPurgeDialect.MSSQL?"TOP (1) ":"")+"checkpoint_id FROM cachedb_purge_facade"
-                    +" WHERE "+where()+" AND checkpoint_id LIKE "+ascii(96)+" ESCAPE '!' AND is_done=0 ORDER BY checkpoint_id"
+                    +" WHERE "+where()+" AND checkpoint_id LIKE "+ascii(96)+" ESCAPE '!' AND is_done=0 ORDER BY "+InitialSqlTokens.binaryOrder(dialect,"checkpoint_id")
                     +(dialect==JdbcTenantPurgeDialect.POSTGRES?" LIMIT 1":dialect==JdbcTenantPurgeDialect.ORACLE?" FETCH FIRST 1 ROWS ONLY":"");
             // A '~' range end is not a portable prefix bound under database linguistic collations.
             try(var q=prepare(c,sql)){bind(q,lease);q.setString(4,prefix.replace("_","!_")+"%");
@@ -128,7 +128,7 @@ public final class JdbcPurgeFacadeJournal {
             if(progress(c,lease).stage()!=Stage.VERIFYING)throw invalid();
             var ids=new ArrayList<String>();
             String sql="SELECT "+(dialect==JdbcTenantPurgeDialect.MSSQL?"TOP ("+limit+") ":"")+"checkpoint_id FROM cachedb_purge_facade WHERE "
-                    +where()+" AND checkpoint_id NOT IN ('control','read-drain','accepted-history') ORDER BY checkpoint_id"
+                    +where()+" AND checkpoint_id NOT IN ('control','read-drain','accepted-history') ORDER BY "+InitialSqlTokens.binaryOrder(dialect,"checkpoint_id")
                     +(dialect==JdbcTenantPurgeDialect.POSTGRES?" LIMIT "+limit:dialect==JdbcTenantPurgeDialect.ORACLE?" FETCH FIRST "+limit+" ROWS ONLY":"");
             try(var q=prepare(c,sql)){bind(q,lease);try(var r=q.executeQuery()){while(r.next())ids.add(r.getString(1));}}
             if(ids.isEmpty())return 0;

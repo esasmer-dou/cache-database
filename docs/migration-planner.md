@@ -1,5 +1,7 @@
 # Migration Planner
 
+Turkish version: [../tr/docs/migration-planner.md](../tr/docs/migration-planner.md)
+
 The Migration Planner is the admin UI flow for teams that already have
 supported JDBC source-database tables and an existing ORM route, but want to
 evaluate a Redis-first CacheDB path without guessing.

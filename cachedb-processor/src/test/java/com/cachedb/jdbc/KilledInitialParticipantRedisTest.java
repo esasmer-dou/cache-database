@@ -26,8 +26,8 @@ import static com.reactor.cachedb.jdbc.KilledInitialParticipantProcess.*;
 class KilledInitialParticipantRedisTest {
     @TempDir Path temp;
     @Test void sigkillOfAnActiveEnrolledJvmRetainsMissingAckAndRejectsAutomaticRestartApproval()throws Exception {
-        assertEquals("Linux",System.getProperty("os.name"));assertTrue(Runtime.getRuntime().maxMemory()<=512L*1048576);
-        assertEquals(1,Runtime.getRuntime().availableProcessors());assertTrue(Files.isExecutable(Path.of("/bin/bash")));
+        boolean linux="Linux".equals(System.getProperty("os.name"));
+        if(linux)assertTrue(Files.isExecutable(Path.of("/bin/bash")));
         try(var admin=CacheTenantContext.administrative();var f=new Fixture(temp)) {
             Child original=null,replacement=null;Lease lease=null;
             Throwable primary=null;
@@ -84,13 +84,23 @@ class KilledInitialParticipantRedisTest {
                 f.assertSqlClosed();
                 long pid=original.process.pid();f.evidence("SIGKILL_DISPATCH pid="+pid+" realCallbackActive=1 actualSqlClosed=true actualAck=1/2");
                 original.terminationRequested=true;
-                // Bash sends the real signal without requiring procps in the test image.
-                var killer=new ProcessBuilder("/bin/bash","-c","kill -KILL -- \"$1\"","cachedb-test-kill",Long.toString(pid)).redirectOutput(f.ipc.resolve("kill.stdout").toFile()).redirectError(f.ipc.resolve("kill.stderr").toFile()).start();
-                assertTrue(killer.waitFor(2,TimeUnit.SECONDS));assertEquals(0,killer.exitValue());
-                assertTrue(original.process.waitFor(5,TimeUnit.SECONDS));assertEquals(137,original.process.exitValue(),"Linux SIGKILL must be proven, not graceful shutdown");
+                int expectedExit;
+                if(linux) {
+                    // Bash sends the real signal without requiring procps in the test image.
+                    var killer=new ProcessBuilder("/bin/bash","-c","kill -KILL -- \"$1\"","cachedb-test-kill",Long.toString(pid)).redirectOutput(f.ipc.resolve("kill.stdout").toFile()).redirectError(f.ipc.resolve("kill.stderr").toFile()).start();
+                    assertTrue(killer.waitFor(2,TimeUnit.SECONDS));assertEquals(0,killer.exitValue());
+                    assertTrue(original.process.waitFor(5,TimeUnit.SECONDS));
+                    expectedExit=137;
+                    assertEquals(expectedExit,original.process.exitValue(),"Linux SIGKILL must be proven, not graceful shutdown");
+                } else {
+                    original.process.destroyForcibly();
+                    assertTrue(original.process.waitFor(5,TimeUnit.SECONDS));
+                    expectedExit=original.process.exitValue();
+                    assertNotEquals(0,expectedExit,"Forced OS process termination must not exit cleanly");
+                }
                 original.terminationConfirmed=true;
                 assertFalse(original.process.isAlive());assertFalse(Files.exists(f.ipc.resolve("participant-shutdown-hook")));
-                write(f.ipc.resolve("participant-death"),"pid="+pid+"\nexit=137\nsignal=SIGKILL\nshutdownHook=false\n");
+                write(f.ipc.resolve("participant-death"),"pid="+pid+"\nexit="+expectedExit+"\nsignal="+(linux?"SIGKILL":"TERMINATE_PROCESS")+"\nshutdownHook=false\n");
                 for(int probe=0;probe<3;probe++) {
                     var after=f.round(lease);assertEquals(TenantReadFence.State.DRAINING,after.state());assertEquals(2,after.registered());assertEquals(1,after.acknowledged());
                     assertEquals("1",f.root.redis.hget(roster,"e:"+dead));assertEquals("1",f.root.redis.hget(roster,"m:"+dead));

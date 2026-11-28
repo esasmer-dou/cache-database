@@ -1,5 +1,7 @@
 # Yakın Önbellek İzleme Yapılandırması
 
+English version: [../../docs/near-cache-tracking-configuration.md](../../docs/near-cache-tracking-configuration.md)
+
 Yakın önbellek, `NearCachePolicy` ile açıkça etkinleştirilir. Geçersizleştirme ayarları çalışma
 zamanının tamamında geçerlidir; bütün repository örnekleri, ön plan ve arka plan yazıcıları ile
 atomik yazma grupları aynı yapılandırmayı kullanır.

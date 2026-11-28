@@ -36,6 +36,6 @@ public final class InitialSqlCleanupPlan {
     }
     private static String limited(JdbcTenantPurgeDialect dialect,String projection,String table,String predicate,String order) {
         return "SELECT "+(dialect==JdbcTenantPurgeDialect.MSSQL?"TOP (1) ":"")+projection+" FROM "+table+" WHERE "+predicate
-                +" ORDER BY "+order+(dialect==JdbcTenantPurgeDialect.POSTGRES?" LIMIT 1":dialect==JdbcTenantPurgeDialect.ORACLE?" FETCH FIRST 1 ROWS ONLY":"");
+                +" ORDER BY "+InitialSqlTokens.binaryOrder(dialect,order)+(dialect==JdbcTenantPurgeDialect.POSTGRES?" LIMIT 1":dialect==JdbcTenantPurgeDialect.ORACLE?" FETCH FIRST 1 ROWS ONLY":"");
     }
 }

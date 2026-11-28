@@ -39,20 +39,22 @@ function safeFile(root, member) {
     need(fs.statSync(full).isFile(), 'Regular evidence file required');
     return full;
 }
-function fileHash(full, maximum) {
+function fileHash(full, maximum, exclusive = false) {
     const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     try {
-        const before = fs.fstatSync(fd);
-        need(before.isFile() && before.size <= maximum, 'Evidence file exceeds byte budget');
+        const before = exclusive ? fs.fstatSync(fd, { bigint: true }) : fs.fstatSync(fd);
+        need(before.isFile() && Number(before.size) <= maximum, 'Evidence file exceeds byte budget');
         const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(65536);
         let count = 0, size;
         while ((size = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) {
             count += size; need(count <= maximum, 'Evidence file grew beyond byte budget');
             hash.update(buffer.subarray(0, size));
         }
-        const after = fs.fstatSync(fd);
-        need(count === before.size && before.size === after.size && before.mtimeMs === after.mtimeMs &&
-            before.ctimeMs === after.ctimeMs, 'Evidence changed during inspection');
+        const after = exclusive ? fs.fstatSync(fd, { bigint: true }) : fs.fstatSync(fd);
+        const unchangedMeta = exclusive
+            ? (BigInt(count) === before.size && before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs)
+            : (count === before.size && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs);
+        need(unchangedMeta, 'Evidence changed during inspection');
         return { sha256: hash.digest('hex'), size: count, inode: before.dev + ':' + before.ino };
     } finally { fs.closeSync(fd); }
 }
@@ -60,7 +62,7 @@ class Evidence {
     constructor(root) { this.root = root; this.files = new Map(); this.claims = new Set(); this.inodes = new Set(); this.bytes = 0; }
     file(ref, maximum = 64 * 1024 * 1024, exclusive = false) {
         keys(ref, ['path', 'sha256'], 'File reference'); need(hex(ref.sha256), 'SHA256 required');
-        const full = safeFile(this.root, ref.path), current = fileHash(full, maximum);
+        const full = safeFile(this.root, ref.path), current = fileHash(full, maximum, exclusive);
         need(current.sha256 === ref.sha256, 'Evidence digest mismatch: ' + ref.path);
         const old = this.files.get(ref.path);
         need(!old || old.sha256 === ref.sha256, 'Conflicting file reference');
@@ -730,8 +732,9 @@ export function verifySampleRuntime({ repositoryRoot, receiptPath, receiptSha256
     if (toolingQualification) requireTree(checkout, 'src/main', required, true);
     for (const [member, sha256] of requiredSourceDigests) need(currentSource.get(member) === sha256, 'Static/runtime input changed: ' + member);
     const rootPom = xml(fs.readFileSync(safeFile(checkout, 'pom.xml'), 'utf8'));
+    const reactorVersion = children(rootPom, 'version')[0]?.text.trim() ?? '';
     need(children(rootPom, 'groupId')[0]?.text.trim() === 'com.reactor.cachedb' &&
-        children(rootPom, 'version')[0]?.text.trim() === '0.19.0', 'Unexpected reactor version/group');
+        /^0\.19\.\d+$/.test(reactorVersion), 'Unexpected reactor version/group');
     const modules = children(rootPom, 'modules'); need(modules.length === 1, 'Exact reactor modules required');
     const moduleNames = children(modules[0], 'module').map(node => relative(node.text.trim()));
     sameMembers(moduleNames, moduleNames, 'Reactor modules');
@@ -744,7 +747,7 @@ export function verifySampleRuntime({ repositoryRoot, receiptPath, receiptSha256
             /^[a-z0-9-]+$/.test(artifacts[0].text.trim()), 'Invalid reactor coordinate');
         const pomOnly = packaging[0]?.text.trim() === 'pom';
         if (module) requireTree(checkout, module + '/src', required, pomOnly);
-        const artifact = artifacts[0].text.trim(), base = 'com/reactor/cachedb/' + artifact + '/0.19.0/' + artifact + '-0.19.0';
+        const artifact = artifacts[0].text.trim(), base = 'com/reactor/cachedb/' + artifact + '/' + reactorVersion + '/' + artifact + '-' + reactorVersion;
         sdkMembers.push(base + '.pom');
         if (!pomOnly) {
             sdkMembers.push(base + '.jar');

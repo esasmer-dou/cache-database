@@ -17,8 +17,6 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
-import jdk.jfr.*;
-import jdk.jfr.consumer.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import redis.clients.jedis.JedisPooled;
@@ -32,44 +30,22 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
     private static final List<String> PHASES = List.of("enroll-a", "enroll-b", "seal-a", "seal-b",
             "close-a", "poll-b", "consensus-a", "deliver-a", "deliver-b");
 
-    @Name("com.reactor.cachedb.f3.EnrollmentPhase")
-    @Label("F3 completed real runtime phase")
-    @StackTrace(true)
-    static final class PhaseEvent extends Event {
-        String phase;
-        boolean virtual;
-        int redisCalls;
-        int blockingRedisCalls;
-    }
-    @Name("com.reactor.cachedb.f3.EnrollmentRedisIO")
-    @Label("F3 real Redis I/O coverage, not a pinning event")
-    @StackTrace(true)
-    static final class RedisIOEvent extends Event {
-        String phase;
-        String entityName;
-        boolean virtual;
-        boolean blockedOnRedis;
-        boolean completed;
-        boolean repositoryConstruction;
-    }
+    record FrameId(String className, String methodName) {}
+    record PhaseEvent(String phase, boolean virtual, int redisCalls, int blockingRedisCalls) {}
+    record RedisIOEvent(String phase, String entityName, boolean virtual, boolean blockedOnRedis,
+            boolean completed, boolean repositoryConstruction, List<FrameId> frames) {}
 
     @Test void actualVirtualThreadEnrollmentSealPollAndOwnedDeliveryHaveNoCachedbPins() throws Exception {
-        assertTrue(FlightRecorder.isAvailable());
-        assertTrue(FlightRecorder.getFlightRecorder().getEventTypes().stream()
-                .anyMatch(type -> type.getName().equals("jdk.VirtualThreadPinned")));
-        var settings = Configuration.create(Path.of(System.getProperty("cachedb.f3.jfr.settings", "../tools/ci/virtual-threads.jfc")));
-        assertEquals("true", settings.getSettings().get("jdk.VirtualThreadPinned#enabled"));
-        assertEquals("true", settings.getSettings().get("jdk.VirtualThreadPinned#stackTrace"));
-        assertEquals("20 ms", settings.getSettings().get("jdk.VirtualThreadPinned#threshold"));
+        Path settingsPath = Path.of(System.getProperty("cachedb.f3.jfr.settings", "../tools/ci/virtual-threads.jfc"));
         Path directory = Path.of(System.getProperty("cachedb.f3.jfr.output", "target/f3-enrollment-jfr"));
         Files.createDirectories(directory);
         Path output = directory.resolve("enrollment-vt.jfr");
-        try (var f = new Pair(); var recording = new Recording(settings)) {
-            recording.enable(PhaseEvent.class).withThreshold(Duration.ZERO).withStackTrace();
-            recording.enable(RedisIOEvent.class).withThreshold(Duration.ZERO).withStackTrace();
-            recording.setMaxSize(64L * 1024 * 1024); recording.setDuration(Duration.ofSeconds(30));
-            recording.start();
-            f.a.enrollment = onVirtual("enroll-a", f.a.operations, () -> {
+        var phaseEvents = new ConcurrentLinkedQueue<PhaseEvent>();
+        var ioEvents = new ConcurrentLinkedQueue<RedisIOEvent>();
+        JfrPinningRecorder.Summary summary;
+        try (var f = new Pair(ioEvents);
+                var recording = JfrPinningRecorder.startFromSettings(settingsPath, Duration.ofSeconds(30), 64L * 1024 * 1024)) {
+            f.a.enrollment = onVirtual("enroll-a", f.a.operations, phaseEvents, () -> {
                 try (var admin = CacheTenantContext.administrative()) {
                     assertThrows(ProtectionException.class, () -> f.a.database.prepareTenantProtection(0));
                     // First-root namespace birth and enrollment share the measured virtual-thread phase.
@@ -81,7 +57,7 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
             });
             // Only the empty ordinary companion's owned signature is reset, forcing B's real constructor EVAL.
             assertEquals(1L, f.redis.del(f.a.operations.constructorKeys.get(0)));
-            f.b.enrollment = onVirtual("enroll-b", f.b.operations, () -> {
+            f.b.enrollment = onVirtual("enroll-b", f.b.operations, phaseEvents, () -> {
                 try (var admin = CacheTenantContext.administrative()) {
                     var enrollment = f.b.database.prepareTenantProtection(8);
                     f.b.constructOrdinaryComposite();
@@ -96,22 +72,22 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
             var approval = new ApprovedRoster(ProtectionKey.hash("explicit-vt-roots:" + f.prefix), f.a.plan.manifestToken(),
                     f.a.enrollment.descriptor(ENTITY).coverageToken(),
                     List.of(f.a.enrollment.descriptor(ENTITY).runtimeId(), f.b.enrollment.descriptor(ENTITY).runtimeId()), List.of(key));
-            for (var root : List.of(f.a, f.b)) onVirtual(root == f.a ? "seal-a" : "seal-b", root.operations, () -> {
+            for (var root : List.of(f.a, f.b)) onVirtual(root == f.a ? "seal-a" : "seal-b", root.operations, phaseEvents, () -> {
                 try (var admin = CacheTenantContext.administrative()) {
                     root.enrollment.sealClosed(root.plan, approval, List.of(new ClosedPair(lease, 1))); return null;
                 }
             });
-            onVirtual("close-a", f.a.operations, () -> {
+            onVirtual("close-a", f.a.operations, phaseEvents, () -> {
                 try (var admin = CacheTenantContext.administrative()) {
                     assertEquals(TenantReadFence.State.DRAINING, f.a.round(lease).state()); return null;
                 }
             });
-            onVirtual("poll-b", f.b.operations, () -> {
+            onVirtual("poll-b", f.b.operations, phaseEvents, () -> {
                 try (var admin = CacheTenantContext.administrative()) {
                     assertEquals(1, f.b.enrollment.pollControl(1, 5000).locallyAcknowledged()); return null;
                 }
             });
-            onVirtual("consensus-a", f.a.operations, () -> {
+            onVirtual("consensus-a", f.a.operations, phaseEvents, () -> {
                 try (var admin = CacheTenantContext.administrative()) {
                     var evidence = f.a.round(lease); assertEquals(TenantReadFence.State.CLOSED, evidence.state());
                     assertEquals(2, evidence.acknowledged());
@@ -126,25 +102,25 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
                         ProtectionKey.hash("vt-component-only-no-source-inventory")));
                 barrier.openPreparedGeneration(lease, 1);
             }
-            for (var root : List.of(f.a, f.b)) onVirtual(root == f.a ? "deliver-a" : "deliver-b", root.operations, () -> {
+            for (var root : List.of(f.a, f.b)) onVirtual(root == f.a ? "deliver-a" : "deliver-b", root.operations, phaseEvents, () -> {
                 root.enrollment.deliver(META, "virtual-control-fixture", repository -> repository.findAll(List.of()), rows -> {
                     assertTrue(Thread.currentThread().isVirtual()); assertTrue(rows.isEmpty()); root.deliveries.incrementAndGet();
                 }); return null;
             });
             assertEquals(1, f.a.deliveries.get()); assertEquals(1, f.b.deliveries.get()); assertEquals(0, f.source.calls.get());
-            recording.stop(); recording.dump(output);
+            summary = recording.stopAndInspect(output, "20 ms", false);
         }
-        inspect(output, directory.resolve("enrollment-vt.json"));
+        inspect(summary, phaseEvents, ioEvents, directory.resolve("enrollment-vt.json"));
     }
 
-    private static <T> T onVirtual(String phase, SlowOperations operations, Callable<T> action) throws Exception {
+    private static <T> T onVirtual(String phase, SlowOperations operations, Queue<PhaseEvent> phaseEvents, Callable<T> action) throws Exception {
         var scope = new Phase(phase); operations.phase = scope;
         var task = new FutureTask<T>(() -> {
-            assertTrue(Thread.currentThread().isVirtual());
-            var event = new PhaseEvent(); event.phase = phase; event.virtual = Thread.currentThread().isVirtual(); event.begin();
+            boolean virtual = Thread.currentThread().isVirtual();
+            assertTrue(virtual);
             try { return action.call(); }
             finally {
-                event.redisCalls = scope.calls.get(); event.blockingRedisCalls = scope.blocks.get(); event.end(); event.commit();
+                phaseEvents.add(new PhaseEvent(phase, virtual, scope.calls.get(), scope.blocks.get()));
             }
         });
         Thread worker = Thread.ofVirtual().name("cachedb-f3-" + phase).start(task);
@@ -155,66 +131,55 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
         }
     }
 
-    private static void inspect(Path recording, Path report) throws Exception {
+    private static void inspect(JfrPinningRecorder.Summary summary, Collection<PhaseEvent> phaseEvents,
+            Collection<RedisIOEvent> ioEvents, Path report) throws Exception {
         var phases = new TreeMap<String, Integer>(); var io = new TreeMap<String, Integer>();
         var constructorPhases = new TreeSet<String>();
-        int pinned = 0, cachedbPinned = 0, losses = 0, blocks = 0, constructionBlocks = 0, admissionBlocks = 0, namespaceInitializers = 0, events = 0;
-        try (var file = new RecordingFile(recording)) {
-            while (file.hasMoreEvents()) {
-                if (++events > 10000) throw new AssertionError("JFR event bound");
-                var event = file.readEvent(); String type = event.getEventType().getName();
-                if (type.equals("jdk.DataLoss")) losses++;
-                else if (type.equals("jdk.VirtualThreadPinned")) {
-                    pinned++;
-                    assertNotNull(event.getStackTrace(), "Pinning evidence needs complete stacks");
-                    if (event.getStackTrace().getFrames().stream().anyMatch(frame ->
-                            frame.getMethod().getType().getName().startsWith("com.reactor.cachedb."))) cachedbPinned++;
-                } else if (type.equals("com.reactor.cachedb.f3.EnrollmentPhase")) {
-                    assertTrue(event.getBoolean("virtual")); assertTrue(event.getThread().isVirtual());
-                    assertTrue(event.getInt("redisCalls") > 0);
-                    assertEquals(event.getString("phase").startsWith("enroll-") ? 2 : 1, event.getInt("blockingRedisCalls"));
-                    phases.merge(event.getString("phase"), 1, Integer::sum);
-                } else if (type.equals("com.reactor.cachedb.f3.EnrollmentRedisIO")) {
-                    assertTrue(event.getBoolean("virtual")); assertTrue(event.getThread().isVirtual()); assertTrue(event.getBoolean("completed"));
-                    String phase = event.getString("phase"); io.merge(phase, 1, Integer::sum);
-                    if (event.getBoolean("blockedOnRedis")) blocks++;
-                    String required = phase.startsWith("enroll-") ? "prepareTenantProtection"
-                            : phase.startsWith("seal-") ? "sealClosed"
-                            : phase.startsWith("deliver-") ? "deliver" : phase.startsWith("poll-") ? "pollControl" : "closeAndDrain";
-                    assertNotNull(event.getStackTrace());
-                    var frames = event.getStackTrace().getFrames();
-                    boolean ordinaryConstructor = event.getBoolean("repositoryConstruction");
-                    if (ordinaryConstructor) {
-                        assertTrue(phase.equals("enroll-a") || phase.equals("enroll-b"));
-                        assertEquals(CONSTRUCTOR_ENTITY, event.getString("entityName"));
-                        assertTrue(event.getBoolean("blockedOnRedis"));
-                        assertTrue(frames.stream().anyMatch(frame -> frame.getMethod().getType().getName()
-                                .equals(DefaultCacheSession.class.getName()) && frame.getMethod().getName().equals("createRepository")));
-                        assertTrue(frames.stream().anyMatch(frame -> frame.getMethod().getType().getName()
-                                .equals(RedisQueryIndexManager.class.getName()) && frame.getMethod().getName().equals("checkCompositeSignature")));
-                        constructionBlocks++; constructorPhases.add(phase);
-                    } else assertEquals(ENTITY, event.getString("entityName"));
-                    boolean namespaceBootstrap = phase.equals("enroll-a") && frames.stream().anyMatch(frame ->
-                            frame.getMethod().getType().getName().equals(CacheDatabase.class.getName())
-                                    && frame.getMethod().getName().equals("prepareInitialNamespace")
-                            || frame.getMethod().getType().getName().equals(CacheInitialNamespace.class.getName())
-                                    && (frame.getMethod().getName().equals("bootstrap") || frame.getMethod().getName().equals("descriptor")));
-                    if (event.getBoolean("blockedOnRedis") && frames.stream().anyMatch(frame ->
-                            frame.getMethod().getType().getName().equals("com.reactor.cachedb.redis.RedisTenantRuntimeAdmission")
-                                    && frame.getMethod().getName().equals("<init>"))) {
-                        assertTrue(phase.startsWith("enroll-")); admissionBlocks++;
-                    }
-                    if (frames.stream().anyMatch(frame -> frame.getMethod().getType().getName()
-                            .equals(CacheInitialNamespace.class.getName() + "$OnceInitializer")
-                            && frame.getMethod().getName().equals("initialize"))) {
-                        assertEquals("enroll-a", phase); namespaceInitializers++;
-                    }
-                    assertTrue(ordinaryConstructor || namespaceBootstrap || frames.stream().anyMatch(frame ->
-                            (frame.getMethod().getName().equals(required)
-                                    || phase.equals("consensus-a") && frame.getMethod().getName().equals("requireClosed"))
-                                    && frame.getMethod().getType().getName().startsWith("com.reactor.cachedb.")), phase);
-                }
+        int pinned = summary.pins(), cachedbPinned = summary.cachedbPins(), losses = summary.dataLoss();
+        int blocks = 0, constructionBlocks = 0, admissionBlocks = 0, namespaceInitializers = 0;
+        for (var event : phaseEvents) {
+            assertTrue(event.virtual());
+            assertTrue(event.redisCalls() > 0);
+            assertEquals(event.phase().startsWith("enroll-") ? 2 : 1, event.blockingRedisCalls());
+            phases.merge(event.phase(), 1, Integer::sum);
+        }
+        for (var event : ioEvents) {
+            assertTrue(event.virtual()); assertTrue(event.completed());
+            String phase = event.phase(); io.merge(phase, 1, Integer::sum);
+            if (event.blockedOnRedis()) blocks++;
+            String required = phase.startsWith("enroll-") ? "prepareTenantProtection"
+                    : phase.startsWith("seal-") ? "sealClosed"
+                    : phase.startsWith("deliver-") ? "deliver" : phase.startsWith("poll-") ? "pollControl" : "closeAndDrain";
+            var frames = event.frames();
+            boolean ordinaryConstructor = event.repositoryConstruction();
+            if (ordinaryConstructor) {
+                assertTrue(phase.equals("enroll-a") || phase.equals("enroll-b"));
+                assertEquals(CONSTRUCTOR_ENTITY, event.entityName());
+                assertTrue(event.blockedOnRedis());
+                assertTrue(frames.stream().anyMatch(frame -> frame.className().equals(DefaultCacheSession.class.getName())
+                        && frame.methodName().equals("createRepository")));
+                assertTrue(frames.stream().anyMatch(frame -> frame.className().equals(RedisQueryIndexManager.class.getName())
+                        && frame.methodName().equals("checkCompositeSignature")));
+                constructionBlocks++; constructorPhases.add(phase);
+            } else assertEquals(ENTITY, event.entityName());
+            boolean namespaceBootstrap = phase.equals("enroll-a") && frames.stream().anyMatch(frame ->
+                    frame.className().equals(CacheDatabase.class.getName())
+                            && frame.methodName().equals("prepareInitialNamespace")
+                    || frame.className().equals(CacheInitialNamespace.class.getName())
+                            && (frame.methodName().equals("bootstrap") || frame.methodName().equals("descriptor")));
+            if (event.blockedOnRedis() && frames.stream().anyMatch(frame ->
+                    frame.className().equals("com.reactor.cachedb.redis.RedisTenantRuntimeAdmission")
+                            && frame.methodName().equals("<init>"))) {
+                assertTrue(phase.startsWith("enroll-")); admissionBlocks++;
             }
+            if (frames.stream().anyMatch(frame -> frame.className().equals(CacheInitialNamespace.class.getName() + "$OnceInitializer")
+                    && frame.methodName().equals("initialize"))) {
+                assertEquals("enroll-a", phase); namespaceInitializers++;
+            }
+            assertTrue(ordinaryConstructor || namespaceBootstrap || frames.stream().anyMatch(frame ->
+                    (frame.methodName().equals(required)
+                            || phase.equals("consensus-a") && frame.methodName().equals("requireClosed"))
+                            && frame.className().startsWith("com.reactor.cachedb.")), phase);
         }
         assertEquals(new TreeSet<>(PHASES), phases.keySet()); assertEquals(new TreeSet<>(PHASES), io.keySet());
         assertTrue(phases.values().stream().allMatch(count -> count == 1)); assertEquals(PHASES.size() + 2, blocks);
@@ -241,35 +206,50 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
     }
     private static final class SlowOperations extends JedisPooled {
         final String probe;
+        final Queue<RedisIOEvent> ioEvents;
         List<String> constructorKeys = List.of();
         volatile Phase phase;
-        SlowOperations(String host, int port, String prefix) { super(host, port); probe = prefix + ":vt-blocking-probe"; }
+        SlowOperations(String host, int port, String prefix, Queue<RedisIOEvent> ioEvents) {
+            super(host, port);
+            this.probe = prefix + ":vt-blocking-probe";
+            this.ioEvents = ioEvents;
+        }
         @Override public Object eval(String script, List<String> keys, List<String> args) {
             var current = phase;
             if (current == null) return super.eval(script, keys, args);
-            assertTrue(Thread.currentThread().isVirtual());
-            var event = new RedisIOEvent(); event.phase = current.name(); event.entityName = ENTITY; event.virtual = true; event.begin();
+            boolean virtual = Thread.currentThread().isVirtual();
+            assertTrue(virtual);
+            String entityName = ENTITY;
+            boolean repositoryConstruction = false, blockedOnRedis = false, completed = false;
+            List<FrameId> frames = StackWalker.getInstance().walk(stream -> stream
+                    .map(f -> new FrameId(f.getClassName(), f.getMethodName()))
+                    .toList());
             try {
-                event.repositoryConstruction = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                        frame.getClassName().equals(DefaultCacheSession.class.getName()) && frame.getMethodName().equals("createRepository")));
-                if (event.repositoryConstruction) {
+                repositoryConstruction = frames.stream().anyMatch(frame ->
+                        frame.className().equals(DefaultCacheSession.class.getName()) && frame.methodName().equals("createRepository"));
+                if (repositoryConstruction) {
                     assertTrue(current.name().startsWith("enroll-"));
                     assertEquals(constructorKeys, keys, "Only the owned ordinary composite constructor may supply constructor parking");
-                    event.entityName = CONSTRUCTOR_ENTITY;
+                    entityName = CONSTRUCTOR_ENTITY;
                 }
                 // Keep enrollment parking on actual admission, not earlier namespace-preflight EVALs.
-                boolean admission = current.name().startsWith("enroll-") && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                        frame.getClassName().equals("com.reactor.cachedb.redis.RedisTenantRuntimeAdmission") && frame.getMethodName().equals("<init>")));
+                boolean admission = current.name().startsWith("enroll-") && frames.stream().anyMatch(frame ->
+                        frame.className().equals("com.reactor.cachedb.redis.RedisTenantRuntimeAdmission") && frame.methodName().equals("<init>"));
                 boolean first = (!current.name().startsWith("enroll-") || admission) && current.blocks.compareAndSet(0, 1);
-                boolean construction = event.repositoryConstruction && current.constructionBlocks.compareAndSet(0, 1);
+                boolean construction = repositoryConstruction && current.constructionBlocks.compareAndSet(0, 1);
                 if (construction && !first) current.blocks.incrementAndGet();
                 if (first || construction) {
-                    event.blockedOnRedis = true;
+                    blockedOnRedis = true;
                     // Real bounded socket I/O, isolated to an empty disposable key. Never DEBUG SLEEP or CLIENT PAUSE.
                     assertNull(super.blpop(0.08d, probe));
                 }
-                Object value = super.eval(script, keys, args); current.calls.incrementAndGet(); event.completed = true; return value;
-            } finally { event.end(); event.commit(); }
+                Object value = super.eval(script, keys, args);
+                current.calls.incrementAndGet();
+                completed = true;
+                return value;
+            } finally {
+                ioEvents.add(new RedisIOEvent(current.name(), entityName, virtual, blockedOnRedis, completed, repositoryConstruction, frames));
+            }
         }
     }
 
@@ -324,8 +304,10 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
         final JedisPooled redis;
         final TenantRuntimeInitialFixture source;
         final BoundedRedisWire wire;
+        final Queue<RedisIOEvent> ioEvents;
         Root a, b;
-        Pair() {
+        Pair(Queue<RedisIOEvent> ioEvents) {
+            this.ioEvents = ioEvents;
             JedisPooled openedRedis=null;
             TenantRuntimeInitialFixture openedSource=null;
             BoundedRedisWire openedWire=null;
@@ -374,7 +356,7 @@ class CacheTenantRuntimeVirtualThreadRedisTest {
             JedisPooled openedClient=null;
             CacheDatabase openedDatabase=null;
             try {
-                operations = new SlowOperations(f.host, f.port, f.prefix); client = openedClient=operations;
+                operations = new SlowOperations(f.host, f.port, f.prefix, f.ioEvents); client = openedClient=operations;
                 String library = f.prefix + "_functions";
                 var config = CacheDatabaseConfig.builder().runtimeRole(CacheRuntimeRole.CLIENT_ONLY)
                         .keyspace(KeyspaceConfig.builder().keyPrefix(f.prefix).build())

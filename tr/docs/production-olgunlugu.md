@@ -38,8 +38,9 @@ canlıya geçiş kontrolleri ayrı kalır.
 
 ## Production GA Framework Kontrolleri
 
-`0.14.0`, numaralandırılmış bir framework paket sürümüdür. Yeni fiziksel Data Guard
-testinin çalıştırılamadığı, sürüm notlarında açıkça belirtilir. Kararlı sürüm numarası
+`0.19.1`, numaralandırılmış bir framework paket sürümüdür. Sürüm notlarında ham T4
+(`PASS_BY_ACCEPTANCE_EXCEPTION`) ve ayrı fiziksel Data Guard / topoloji doğrulama
+sınırları açıkça belirtilir. Kararlı sürüm numarası
 veya başarılı `FrameworkPackage` dağıtım kontrolü, tam GA onayı olarak sunulamaz.
 Varsayılan hazırlık kapsamı `ProductionGA` olarak kalır; aynı commit üzerindeki
 Data Guard workflow'u başarılı değilse bu kontrol başarısız olur.

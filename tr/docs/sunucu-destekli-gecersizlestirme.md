@@ -1,5 +1,7 @@
 # Sunucu Destekli Yakın Önbellek Geçersizleştirmesi
 
+English version: [../../docs/server-assisted-invalidation.md](../../docs/server-assisted-invalidation.md)
+
 Yakın önbellek geçersizleştirmesinin üç modu vardır. Bu mekanizma asenkron önbellek tutarlılığı sağlar; doğrusallaştırılabilir yazma sonrası okuma garantisi vermez. Redis okumaları, kesin TTL, nedensellik ve sürüm denetimleri, kiracı (tenant) kontrolleri ve veri boyutu sınırları belirleyici olmaya devam eder.
 
 | Yapılandırılan mod | Kullanılabilir geçersizleştirme kanalı |

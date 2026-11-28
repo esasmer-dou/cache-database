@@ -1,5 +1,7 @@
 # Production Yayına Çıkma Kararı
 
+English version: [../../docs/final-production-go-no-go-report.md](../../docs/final-production-go-no-go-report.md)
+
 Bu sayfa artık bağımsız bir hazırlık kararı tutmaz.
 
 Framework için güncel karar kaynağı [Production Olgunluğu](production-olgunlugu.md),

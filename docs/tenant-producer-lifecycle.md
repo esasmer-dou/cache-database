@@ -1,5 +1,7 @@
 # Tenant Producer Lifecycle
 
+Turkish version: [../tr/docs/tenant-producer-lifecycle.md](../tr/docs/tenant-producer-lifecycle.md)
+
 Tenant protection is scoped to one registered entity namespace and one tenant. It does not erase other entities, generic Spring Cache method results, backups, or undeclared external stores.
 
 ## Configuration

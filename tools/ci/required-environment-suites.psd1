@@ -286,11 +286,16 @@
         'RedisReadPhysicalCapacityClusterTest', 'RedisServerTrackingClusterTest',
         'NearCacheTrackingClusterWiringTest', 'RedisT4IndexBatchClusterTest', 'RedisCompositeRangeClusterTest',
         'RedisCompositeLong53Test', 'CacheDbCacheClusterRedisTest', 'RedisBulkDeleteClusterTest',
-        'EncryptedBulkDeleteClusterTest', 'RedisStandaloneCountFacetPipelineRedisTest'
+        'EncryptedBulkDeleteClusterTest', 'RedisStandaloneCountFacetPipelineRedisTest',
+        'CacheInitialProfileSafetyRedisTest'
     )
     ClusterMethods = @{
         RedisCausalReadsTest = @('liveClusterReadsCoLocatedAndSplitTriplesWithoutCrossSlotCommands')
         RedisCompositeLong53Test = @('domainProofAndWriterPoisonShareTheCompositeClusterSlot')
         RedisStandaloneCountFacetPipelineRedisTest = @('realClusterAbove512DeclinesCountAndFacetPhasesWithoutInvokingAnyWindowFactory')
+        CacheInitialProfileSafetyRedisTest = @(
+            'actualSixNodeClusterAdapterRejectsBeforeSqlOrLibraryLoad',
+            'actualClusterNodeCannotMasqueradeAsSupportedPooledStandalone'
+        )
     }
 }

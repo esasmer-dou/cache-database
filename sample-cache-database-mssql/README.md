@@ -1,15 +1,13 @@
 # CacheDB SQL Server Sample
 
-> This sample requires matching CacheDB 0.19.0 artifacts. [Published releases](https://github.com/esasmer-dou/cache-database/releases) | [Maven repository](https://esasmer-dou.github.io/cache-database/maven2). Verify that the complete required artifact set is available before starting.
+> Uses published CacheDB **0.19.1**: [release and JARs](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.1) | [public Maven repository](https://esasmer-dou.github.io/cache-database/maven2). Java 21+; no token or local framework build required.
 
 English | [Türkçe](README.tr.md)
 
-> **Release documentation: 0.19.0. Java 21+ is required.** The release page is authoritative for actual availability and checksums.
-> Acceptance is determined by CI for the exact release commit and artifact-bound evidence, not this README.
-> Use matching artifacts and the matching sample tag; changing only a dependency version does not port these APIs.
-> `FrameworkPackage != universalGA`: application routes, protection onboarding, HA and restore need separate qualification.
+> **Release documentation: 0.19.1. Java 21+ is required.** The release page is authoritative for actual availability and checksums.
+> Use matching 0.19.1 artifacts. Package publication does not certify your application's route coverage, HA or restore procedures.
 
-[Start here](#start-here) | [Quick start](#quick-start) | [API catalog](#api-catalog) |
+[0.19.0 feature guide](#cachedb-0190-feature-guide) | [Start here](#start-here) | [Quick start](#quick-start) | [API catalog](#api-catalog) |
 [Tuning by use case](#tuning-by-use-case) | [Postman](#postman)
 
 ## Bounded Audit Notes: Bulk Delete and Retention
@@ -626,7 +624,7 @@ Never point this destructive example flow at production data.
 
 ## Version and Read Transport
 
-This sample uses matching 0.19.0 provider, BOM, processor and plugin artifacts.
+This sample uses matching 0.19.1 provider, BOM, processor and plugin artifacts.
 Use the same version for cachedb-reactor and cachedb-spring-data. Install or obtain
 that complete artifact set before starting the application; mixing older generated
 bindings with newer runtime modules is not supported.
@@ -741,16 +739,14 @@ Limits are 100 identities, 4 MiB and 2000 stream fields. Cluster requires one
 hash-tag scope; bounded tenant admission cannot be bypassed with atomic batches.
 
 [![Consumer build](https://github.com/esasmer-dou/sample-cache-database-mssql/actions/workflows/consumer-build.yml/badge.svg?branch=main)](https://github.com/esasmer-dou/sample-cache-database-mssql/actions/workflows/consumer-build.yml)
-[![CacheDB 0.19.0 documentation](https://img.shields.io/badge/CacheDB-0.19.0_docs-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases)
+[![CacheDB 0.19.0 documentation](https://img.shields.io/badge/CacheDB-0.19.1_docs-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases)
 
 A production-oriented Spring Boot REST API that demonstrates CacheDB with Redis
 8 and SQL Server. The sample is intentionally explicit: operational routes use
 a bounded Redis active data set, durable history stays in SQL Server, and
 growing lists use projections instead of full aggregates.
 
-> This sample uses CacheDB `0.19.0`. Obtain the complete matching artifact set
-> from your configured Maven repository or approved package source. Availability
-> of an earlier release does not establish availability of the 0.19.0 artifacts.
+> CacheDB `0.19.1` is available from the public Maven repository configured in this POM. Keep all framework artifacts on the same version.
 
 After the quick start, you will have proved one complete production-shaped
 route: seed durable SQL Server rows, read the bounded archive route, warm the
@@ -761,7 +757,7 @@ miss.
 ## CacheDB 0.19.0 Upgrade
 
 The sample POM aligns the BOM, provider starter, annotation processor and doctor
-plugin at `0.19.0`. Rebuild the sample to regenerate its bindings.
+plugin at `0.19.1`. Rebuild the sample to regenerate its bindings.
 The POM also sets `jedis.version=5.2.0`; the Spring Boot parent would otherwise
 select an older driver that lacks the required pipeline API.
 
@@ -937,7 +933,7 @@ sources as part of the sample build.
 ```xml
 <properties>
     <java.version>21</java.version>
-<cachedb.version>0.19.0</cachedb.version>
+<cachedb.version>0.19.1</cachedb.version>
 <jedis.version>5.2.0</jedis.version>
 </properties>
 
@@ -1021,16 +1017,13 @@ lists, so the public CacheDB repository appears in both sections:
 
 `repositories` resolves the BOM, starters, and libraries.
 `pluginRepositories` resolves `cachedb-maven-plugin`. The public endpoint requires
-no credentials, but its configuration does not establish availability of 0.19.0.
-Use the complete approved artifact set from your configured package source.
+no credentials. Published 0.19.0 artifacts are available there; no local framework build is required.
 
 ## Quick Start
 
 ### 1. Resolve the matching CacheDB artifact set
 
-After the complete approved 0.19.0 artifact set is available, validate the sample
-directly. Maven must resolve the matching BOM, starter, annotation processor and
-doctor plugin from your configured repository; publication is not asserted here:
+Validate the sample directly. Maven resolves the published 0.19.1 BOM, starter, annotation processor and doctor plugin from the configured public repository:
 
 ```powershell
 mvn -U -DskipTests validate
@@ -1553,6 +1546,7 @@ the Redis memory headroom needed during rewarm or failover.
 | Support | `GET /api/tickets/open`, `POST /api/tickets`, `PATCH /api/tickets/{id}/status` | Bounded entity read and commands |
 | Reporting | `GET /api/reports/jobs/live`, `GET /api/reports/audit/security`, `GET /api/reports/audit/archive` | Active rows and durable archive |
 | Dashboards | `GET /api/dashboard/commerce`, `GET /api/dashboard/operations` | Pre-shaped Redis data |
+| Stock summary (0.19.0) | `GET /api/examples/v019/stock-dashboard`, `GET .../fresh`, `POST .../refresh` | Tenant-isolated SQL totals published explicitly; Redis-only reads |
 | Catalog snapshots | `GET /api/catalog/items/{id}`, `GET /api/catalog/items?ids=...`, `GET /api/catalog/categories/{category}` | Typed Redis-only snapshot reads and cursor pages |
 | Catalog preparation and imports | `POST /api/catalog/refresh`, `POST /api/catalog/imports` | Bounded demo jobs; inspect both job outcome and SQL durability |
 | Warm | `POST /api/warm/customers/active`, `/orders/customer/{id}`, `/orders/{id}/lines`, `/orders/high-value`, `/orders/highlighted`, `/products/active`, `/products/low-stock`, `/tickets/open`, `/shipments/active`, `/shipments/customer/{id}`, `/shipments/exceptions`, `/shipments/{id}/events`, `/reports/live`, `/reports/type/{type}`, `/audit/security` | Bounded SQL Server-to-Redis jobs; poll `/api/warm/jobs/{jobId}` after every submission |
@@ -1562,6 +1556,11 @@ than being silently clamped. Queue saturation returns `429 Too Many Requests`.
 Optimistic conflicts and not-yet-durable parent references return `409 Conflict`.
 
 ## Postman
+
+For the 0.19.0 stock summary, import
+[the stock dashboard collection](postman/stock-dashboard-v019.postman_collection.json).
+It uses this sample's default port. Read the [feature guide](#cachedb-0190-feature-guide)
+before running it: refresh is explicit, and a missing summary is not zero.
 
 Import:
 
@@ -1697,7 +1696,7 @@ never copy placeholder evidence and mark it as passed.
 ## CacheDB 0.18: Running Scenarios
 
 This section uses real classes in this sample, not pseudocode. Obtain matching
-CacheDB **0.19.0** artifacts first, then use the existing Quick Start and `demo`
+CacheDB **0.19.1** artifacts first, then use the existing Quick Start and `demo`
 profile. Run the Postman collection
 `postman/cache-database-mssql-v018.postman_collection.json` in its saved order.
 
@@ -2376,7 +2375,7 @@ The framework's 50 ms codec gate is not a guarantee for these REST/SQL requests.
 
 ## Declarative Catalog Scenarios
 
-These scenarios use **CacheDB 0.19.0**. Existing commerce,
+These scenarios use **CacheDB 0.19.1**. Existing commerce,
 support, logistics and archive routes are unchanged. Unlike a release-note link,
 the classes below are actual sample sources. Each complete Java block matches
 the file at the path printed above it.
@@ -2586,10 +2585,10 @@ public class CatalogConfiguration {
 
 The sample explicitly pins Gson **2.13.2**, because the Spring Boot parent can
 otherwise select an older Gson without `Strictness`. The POM includes
-`cachedb-json`, the annotation dependency and the 0.19.0 processor. Do not remove
+`cachedb-json`, the annotation dependency and the 0.19.1 processor. Do not remove
 the Gson override or mix framework versions.
 
-With the 0.19.0 BOM and annotation processor already configured, these are the
+With the 0.19.1 BOM and annotation processor already configured, these are the
 additional runtime dependencies used by the compiled sample:
 
 ```xml
@@ -3168,6 +3167,164 @@ the run: after `warn-age`, `STALE_WARNING` is an intentional freshness signal,
 not a missing row or a reason to fetch SQL implicitly.
 <!-- END COMPILED FEATURE EXAMPLES -->
 
+## CacheDB 0.19.0 Feature Guide
+
+CacheDB **0.19.0 is published**. This sample's project version, BOM, provider starter,
+processor and doctor plugin all use `0.19.1`. Java 21+ and Maven 3.9+ are required.
+The public Maven repository needs no GitHub token and no local CacheDB build.
+
+### Find the right example
+
+| Feature / real-world need | Runnable entry point | Contract to keep |
+| --- | --- | --- |
+| Concurrent product point reads | `application.yml`: `SAMPLE_READ_COALESCING_ENABLED=true` | Opt-in; combine eligible concurrent Redis reads, not unrelated SQL queries. Benchmark your load first. |
+| Stock updates across application pods | [TenantStock](src/main/java/com/example/cachedb/sample/domain/TenantStock.java), [ControlsScenarios](src/test/java/com/example/cachedb/sample/controls/ControlsScenarios.java) | L1 is bounded; tracking must be connected. Keep legacy publication for mixed-mode clients. |
+| Async supplier operations | [CacheApiOperations](src/main/java/com/example/cachedb/sample/cacheapi/CacheApiOperations.java), [controller](src/main/java/com/example/cachedb/sample/cacheapi/CacheApiController.java) | CompletionStage is bounded; a Redis receipt is not SQL durability. Response timeout is not rollback. |
+| Reactive tenant stock API | Same controller: `/api/examples/v019/reactive/stock` | Mono/Flux use the framework adapter; tenant/causal scope must reach the subscription. |
+| Spring method cache | [MethodCacheService](src/main/java/com/example/cachedb/sample/cacheapi/MethodCacheService.java) | Synchronous `@Cacheable` example; not a JPA query cache or an async method-cache adapter. |
+| Active-set COUNT/FACET | [ControlsStore.dashboard](src/main/java/com/example/cachedb/sample/controls/ControlsStore.java) | Raw aggregation describes the admitted Redis set, not all database history. No universal 2x guarantee. |
+| Full-source dashboard with declared freshness | [StockDashboard](src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java), [controller](src/main/java/com/example/cachedb/sample/dashboard/StockDashboardController.java) | Explicit SQL refresh; Redis-only reads; missing/stale states and tenant isolation. See below. |
+| Timeline/range and seek pagination | [RangeDataController](src/main/java/com/example/cachedb/sample/rangedata/RangeDataController.java) | Bounded page/window; stable ordering and cursor, not unbounded offset scanning. |
+| Spring Data CRUD and bounded delete | [AuditNoteController](src/main/java/com/example/cachedb/sample/audit/AuditNoteController.java) | Finite selection budget; refuse uncertain/exact-cap selections rather than silently deleting a partial set. |
+| Retention | Same audit example | EVICT removes active cache data; DELETE is a durable business deletion. Neither is backup erasure. |
+| Sensitive notes | [EncryptedNoteController](src/encryption/java/com/example/cachedb/sample/encryption/EncryptedNoteController.java), `encrypted-demo` profile | Redis field encryption; this example deliberately leaves SQL plaintext. Keys are external. |
+| Tenant erasure | [TenantPurgeRuntime](src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java), `tenant-purge-demo` profile | Separate opt-in protected runtime; writes remain closed after purge. Never expose this as a public demo admin API. |
+| Idempotent catalog import | [CatalogImportService](src/main/java/com/example/cachedb/sample/catalog/CatalogImportService.java) | Retain the batch ID, payload and order when retrying. New receipts bind logical intent; changed business data needs a new ID. |
+| Typed snapshot / empty catalog | [CatalogConfiguration](src/main/java/com/example/cachedb/sample/catalog/CatalogConfiguration.java), [CatalogFeatureTest](src/test/java/com/example/cachedb/sample/catalog/CatalogFeatureTest.java) | Prepare and publish explicitly. Missing/unprepared is not a successfully published empty generation. |
+| Observation and bounded runtime | `application.yml`, [runtime tuning](https://github.com/esasmer-dou/cache-database/blob/main/docs/cache-observation.md) | No-op without a recorder/registry; exporters and handlers add cost. Avoid tenant/ID metric labels. |
+| Java 21 lifecycle / performance tools | `pom.xml`, [upgrade guide](https://github.com/esasmer-dou/cache-database/blob/main/docs/upgrading-to-0.19.md) | Virtual threads do not enlarge pools. RSS, throughput and request latency measure different things. |
+
+All code links are relative to this standalone sample. The same examples are
+provided for PostgreSQL, SQL Server and Oracle with provider-specific SQL.
+
+### Stock dashboard: database totals without a SQL query per screen refresh
+
+A warehouse needs AVAILABLE/HELD counts for one authorized tenant across the
+**whole SQL table**, including rows outside the entity cache. A 15-second observation
+age is acceptable. Use this read model, not a raw active-set aggregate.
+
+1. Start the sample using the existing Quick Start and `demo` profile. This
+   enables `sample.stock-dashboard.enabled=true`; normal startup keeps it off.
+2. Commit stock through your normal application, or use the demo stock API.
+   Its `202` receipt is Redis acceptance: wait for the write-behind row to reach SQL
+   before expecting it in the SQL-derived dashboard. Demo data remains synthetic.
+3. Call `POST /api/examples/v019/stock-dashboard/refresh` with a tenant credential.
+   This performs **one** parameterized, tenant-filtered SQL GROUP BY, excludes
+   logically deleted rows and publishes one Redis generation. SQL Server uses
+   `COUNT_BIG(*)`; the other providers use `COUNT(*)`.
+4. Call `GET /api/examples/v019/stock-dashboard` to inspect Redis only.
+   `GET .../fresh` returns `409` for MISSING/STALE, never an implicit SQL fallback.
+5. An external SQL change is visible only after the next explicit refresh.
+   The example does not install a timer or claim CDC/instant freshness.
+
+The configuration is real code in [StockDashboard](src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java):
+
+```java
+new CountFacetDefinition("stock-status-v1",
+        Duration.ofSeconds(15),  // maximum accepted observation age
+        Duration.ofMinutes(5),  // retain a published generation in Redis
+        Duration.ofSeconds(30)); // distributed refresh lease
+```
+
+The source entity is registered through the generated binding. The framework owns
+the Redis lease and snapshot storage; application code owns the SQL contract:
+
+```java
+TenantStockCacheBinding.repository(database);
+CountFacetReadModel model = database.countFacetReadModel(
+        TenantStockCacheBinding.METADATA, StockDashboard.DEFINITION);
+
+// Only after authentication maps this request to its authorized tenant:
+try (var tenant = CacheTenantContext.withTenant("shop-a")) {
+    CountFacetRead view = model.inspect(); // Redis only; no SQL supplier
+}
+// The runnable service implements the explicit SQL supplier:
+// StockDashboard.refresh() -> model.refresh(this::loadValues)
+```
+
+Imports are in the linked, compiled classes. Do not take `shop-a` from a free-form
+request parameter: [ControlsAccess](src/main/java/com/example/cachedb/sample/controls/ControlsAccess.java)
+maps the authenticated demo credential to it.
+
+| Result | What the client should do |
+| --- | --- |
+| MISSING, `snapshot: null` | No retained result; do not display it as zero. Request an explicit refresh. |
+| FRESH | Use the count and groups; timestamps bound the observation, not a SQL/Redis transaction. |
+| STALE | Show a freshness warning or use `/fresh` to reject it. Refresh is explicit. |
+| PUBLISHED | This refresh published a generation; it can already be stale if SQL took too long. |
+| BUSY, HTTP 409 | Another pod holds the lease; this request did not run SQL. Respect `Retry-After`; do not spin. |
+| LEASE_LOST, HTTP 503 | SQL ran but this result was not published. No success or automatic retry is claimed. |
+| Infrastructure failure, HTTP 503 | No fake empty result; inspect server metrics/logs and retry only within an application budget. |
+
+The SQL query has a 5-second statement timeout, at most three known groups and
+a fourth-row drift check. Connection acquisition uses the configured 2-second
+pool timeout. A slow/network-failed driver still needs its own JDBC/socket
+timeouts. All readers of a tenant must be entitled to the same totals.
+`X-CacheDB-Causal` requirements are rejected: this snapshot is not a causal
+point-read guarantee. Source scan cost grows with tenant data; inspect the
+tenant-leading SQL index/query plan. At high volume use a source-side rollup or
+materialized view instead of refreshing an enormous tenant partition frequently.
+No business-row payload is copied into this aggregate model; only totals/groups.
+
+### Copy-paste verification
+
+After starting the demo, use the application's configured port:
+
+```powershell
+$base = 'http://127.0.0.1:8092'
+$headers = @{ Authorization = 'Bearer demo-shop-a' }
+Invoke-RestMethod "$base/api/examples/v019/stock-dashboard" -Headers $headers
+Invoke-RestMethod "$base/api/examples/v019/stock-dashboard/refresh" -Method Post -Headers $headers
+Invoke-RestMethod "$base/api/examples/v019/stock-dashboard/fresh" -Headers $headers
+```
+
+Import [the nine-request Postman collection](postman/stock-dashboard-v019.postman_collection.json).
+Set `baseUrl` and credentials. It checks both tenants, explicit refresh, fresh
+reads, anonymous/incorrect-role refusal and causal-token refusal. Run refresh
+then fresh immediately (15-second budget). It does not prove SQL durability,
+a multi-pod failover or performance.
+
+### Enable only what the workload needs
+
+Add these keys under the existing `cachedb` section; do not create a second YAML
+root. They are optional, independent of the dashboard:
+
+```yaml
+cachedb:
+  redis:
+    read-coalescing:
+      enabled: true
+  near-cache:
+    invalidation-mode: SERVER_TRACKING
+    publish-legacy-invalidations: true
+  observation:
+    enabled: true
+```
+
+Keep coalescing off until the workload benefits. SERVER_TRACKING requires
+supported Redis topology and tracking readiness, not just a configured enum.
+Legacy invalidations stay enabled for mixed clients. Observation needs a real
+registry/recorder and handler/exporter to produce useful data; enabling a flag
+does not make handler cost zero. See the existing [cache API examples](#api-catalog)
+for request/response examples and `CacheApiExternalIT` for async/reactive scope checks.
+
+### Run only the new example tests
+
+In a disposable Kubernetes namespace with the documented `CACHEDB_TEST_*`
+credentials and SQL/Redis service URLs, run:
+
+```bash
+mvn -B -ntp -Pprovider-integration \
+  -Dtest=StockDashboardContractTest \
+  -Dit.test=StockDashboardExternalIT verify
+```
+
+This command consumes the published `0.19.1` SDK. It does not compile CacheDB,
+rerun its release acceptance or include the separate encryption/purge profiles.
+The external test requires a fresh disposable sample schema and isolated
+`SAMPLE_REDIS_PREFIX`; it checks actual SQL/Redis HTTP behavior, including
+logical deletion, tenant isolation and the explicit refresh boundary.
+
 ## 0.19 sample qualification boundary
 
 <!-- BEGIN V019 PENDING COVERAGE -->
@@ -3244,14 +3401,13 @@ Evaluate baseline, feature and release scopes separately; missing or skipped req
 is not PASS. Historical candidate results do not automatically qualify changed artifacts.
 <!-- END V019 PENDING COVERAGE -->
 
-## Opt-in native tenant purge (F3)
+## Tenant Purge (Separate Opt-in Example)
 
-This opt-in companion has an independent qualification scope, governed by exact
-release-commit CI and artifact-bound evidence. It does not certify the baseline,
-full sample, real-application onboarding or release. The commands below require an
-approved isolated Kubernetes fixture, sequential execution, Java 21+, one CPU and
-512 MiB test heap. Use the hash-qualified matching `0.19.0` SDK/private Maven cache
-via `SDK_REPO`; offline mode must fail rather than fall back to an older public SDK.
+This example permanently deletes one tenant's owned hot and cold rows while
+preserving another tenant's data. It uses the published `0.19.1` dependencies from
+the POM, not a private SDK cache or a local framework build. Use only a fresh,
+disposable Kubernetes database/schema and isolated Redis. Run sequentially with
+Java 21+, one CPU and a 512 MiB test heap; never target existing production data.
 
 The `tenant-purge-demo` Maven profile adds only `src/purge` and `src/purge-test`.
 Its separate `TenantPurgeApplication` does not scan the legacy global encrypted
@@ -3269,11 +3425,11 @@ Successful purge retains SQL and Redis CLOSED generation/security metadata.
 There is no reopen endpoint or automatic reopen; reopening requires the separately
 reviewed explicit administrative lifecycle. Startup is fresh-only, not a crash-resume demo.
 
-For the separate supported administrative flow, see [explicit EMPTY reopening](../docs/tenant-data-protection.md#explicit-empty-reopening).
+For the separate supported administrative flow, see [explicit EMPTY reopening](https://github.com/esasmer-dou/cache-database/blob/main/docs/tenant-data-protection.md#explicit-empty-reopening).
 EMPTY does not restore erased ID ownership. New Long IDs require an exclusive domain
 provisioned during INITIAL and a later, non-overlapping range through
-[`reserveAndAdmitFreshRange`](../docs/tenant-protection-components.md#prepare-a-bounded-new-record-range).
-[`refillVersionRange`](../docs/tenant-protection-components.md#refill-write-versions-explicitly)
+[`reserveAndAdmitFreshRange`](https://github.com/esasmer-dou/cache-database/blob/main/docs/tenant-protection-components.md#prepare-a-bounded-new-record-range).
+[`refillVersionRange`](https://github.com/esasmer-dou/cache-database/blob/main/docs/tenant-protection-components.md#refill-write-versions-explicitly)
 replenishes write versions, not record IDs. Neither operation is an HTTP endpoint in this companion.
 
 **Disposable SQL Server fixture:** Use a precreated disposable database/schema with CREATE TABLE, schema ALTER and CRUD/metadata access on its objects. The fixture DBA must enable ALLOW_SNAPSHOT_ISOLATION ON before launch; the sample does not change database settings.
@@ -3293,7 +3449,7 @@ Both fixture URLs must contain `.<namespace>.svc.cluster.local`.
 The test creates its own run/admin/encryption values without printing them.
 From this sample directory:
 ```sh
-mvn -o -Dmaven.repo.local="$SDK_REPO" \
+mvn -B -ntp \
   -Ptenant-purge-demo,provider-integration \
   -Dtest=TenantPurgeOptInTest,TenantPurgeContractTest -Dit.test=TenantPurgeExternalIT \
   -Dsurefire.failIfNoSpecifiedTests=true -Dfailsafe.failIfNoSpecifiedTests=true \
@@ -3333,9 +3489,9 @@ the optional password variables preserves standalone no-auth demo behavior; do
 not disable authentication on a shared or production Redis to run the sample.
 
 ```sh
-mvn -o -Dmaven.repo.local="$SDK_REPO" -Ptenant-purge-demo -DskipTests package
-java -XX:ActiveProcessorCount=1 -Xmx512m -jar target/sample-cache-database-mssql-0.19.0.jar --spring.config.name=application-purge
-# In a second shell in the same locked K8s cohort; approved offline Newman 6.2.1 cache required:
+mvn -B -ntp -Ptenant-purge-demo -DskipTests package
+java -XX:ActiveProcessorCount=1 -Xmx512m -jar target/sample-cache-database-mssql-0.19.1.jar --spring.config.name=application-purge
+# In a second shell in the same disposable Kubernetes test environment; Newman 6.2.1 must be available:
 pwsh -NoProfile -File scripts/test-tenant-purge-postman.ps1 -BaseUrl http://127.0.0.1:8080 -RunId "$SAMPLE_PURGE_RUN_ID" -ConfirmDisposableDemo
 ```
 The fixed API root is `/api/examples/v019/tenant-purge`: GET `/status`,

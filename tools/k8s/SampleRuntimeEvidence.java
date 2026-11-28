@@ -140,14 +140,14 @@ public final class SampleRuntimeEvidence {
         }
         need(Files.isDirectory(path("npmCache"))&&Files.isDirectory(repository));
         var expected=new TreeSet<String>();var runtime=new TreeSet<Path>();
-        Element root=pom(source.resolve("pom.xml"));need(direct(root,"groupId").equals("com.reactor.cachedb")&&direct(root,"version").equals("0.19.0"));
+        Element root=pom(source.resolve("pom.xml"));String sdkVersion=direct(root,"version");need(direct(root,"groupId").equals("com.reactor.cachedb")&&sdkVersion.matches("0\\.19\\.\\d+"));
         var modules=children(root,"modules");need(modules.size()==1);
         var paths=new ArrayList<String>();paths.add("");
         for(var module:children(modules.getFirst(),"module"))paths.add(module.getTextContent().trim());
         need(paths.size()==25&&new HashSet<>(paths).size()==paths.size());
         for(String module:paths){
             need(module.isEmpty()||module.matches("[a-z0-9-]+"));Element element=pom(source.resolve(module).resolve("pom.xml"));
-            String artifact=direct(element,"artifactId"),base="com/reactor/cachedb/"+artifact+"/0.19.0/"+artifact+"-0.19.0";
+            String artifact=direct(element,"artifactId"),base="com/reactor/cachedb/"+artifact+"/"+sdkVersion+"/"+artifact+"-"+sdkVersion;
             need(artifact.matches("[a-z0-9-]+"));expected.add(base+".pom");
             if(!direct(element,"packaging").equals("pom")){
                 expected.add(base+".jar");runtime.add(sdk.resolve(base+".jar"));
@@ -252,7 +252,8 @@ public final class SampleRuntimeEvidence {
         env.put("SAMPLE_PURGE_ADMIN_TOKEN",UUID.randomUUID().toString().replace("-","")+UUID.randomUUID().toString().replace("-",""));
         env.put("SAMPLE_PURGE_CONFIRM","CREATE_FRESH_PURGE_DEMO");env.put("SAMPLE_PURGE_BIND_ADDRESS","0.0.0.0");env.put("SAMPLE_PURGE_HTTP_PORT",get("applicationPort"));
         if(purge)env.remove("SPRING_PROFILES_ACTIVE");
-        Path jar=sample.resolve("target/"+sample.getFileName()+"-0.19.0.jar");need(Files.isRegularFile(jar));
+        String sampleVersion=direct(pom(sample.resolve("pom.xml")),"version");
+        Path jar=sample.resolve("target/"+sample.getFileName()+"-"+sampleVersion+".jar");need(Files.isRegularFile(jar));
         var command=new ArrayList<>(List.of(get("java"),"-Xms64m","-Xmx512m","-XX:ActiveProcessorCount=1","-jar",jar.toString()));
         if(purge)command.add("--spring.config.name=application-purge");
         Process app=start(command,env,sample,dir.resolve("app.log"));

@@ -1,5 +1,7 @@
 # Bounded Async and Reactor APIs
 
+Turkish version: [../tr/docs/asenkron-reactor.md](../tr/docs/asenkron-reactor.md)
+
 ## API contracts
 
 Java 21 or later is required. The asynchronous core API has no Reactor or Spring dependency.

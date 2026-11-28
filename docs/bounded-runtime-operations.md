@@ -1,5 +1,7 @@
 # Bounded Runtime Operations
 
+Turkish version: [../tr/docs/sinirli-calisma-islemleri.md](../tr/docs/sinirli-calisma-islemleri.md)
+
 The APIs on this page require 0.13.0 or later. Align the BOM, processor and provider
 starter before recompiling generated bindings. Read the
 [release notes](releases/v0.13.0.md) before changing an existing storage contract.

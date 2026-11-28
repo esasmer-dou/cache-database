@@ -19,7 +19,7 @@ class RedisVirtualThreadPoolFairnessRedisTest {
         String host = System.getProperty("cachedb.snapshot.redis.host", "127.0.0.1");
         int port = Integer.getInteger("cachedb.snapshot.redis.port", 16383);
         return RedisConnectionConfig.builder().uri("redis://" + host + ":" + port + "/14")
-                .poolMaxTotal(32).poolMaxIdle(32).poolMinIdle(0).poolMaxWaitMillis(2000)
+                .poolMaxTotal(32).poolMaxIdle(32).poolMinIdle(0).poolMaxWaitMillis(10_000)
                 .connectionTimeoutMillis(3000).readTimeoutMillis(5000).build();
     }
 

@@ -19,8 +19,18 @@ function Invoke-Bounded([string]$Command, [string[]]$Arguments, [string]$Name, [
     $Seconds=[int][Math]::Min($Seconds,[Math]::Floor(180-$clock.Elapsed.TotalSeconds-2))
     if ($Seconds -lt 1) { throw 'Overall checker-packaging control deadline exceeded.' }
     $start=[Diagnostics.ProcessStartInfo]::new()
-    $application=Get-Command $Command -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $start.FileName=$application.Source
+    if ($IsWindows -and $Command -eq 'tar' -and (Test-Path -LiteralPath 'C:\Windows\System32\tar.exe')) {
+        $start.FileName='C:\Windows\System32\tar.exe'
+    } else {
+        $application=Get-Command $Command -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $application -and $IsWindows -and $Command -eq 'sh' -and (Test-Path -LiteralPath 'C:\Program Files\Git\bin\sh.exe')) {
+            $start.FileName='C:\Program Files\Git\bin\sh.exe'
+        } elseif ($null -ne $application) {
+            $start.FileName=$application.Source
+        } else {
+            throw "Required command not found: $Command"
+        }
+    }
     $start.UseShellExecute=$false; $start.RedirectStandardInput=$true
     $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
@@ -131,7 +141,7 @@ function Snapshot([string]$Runner, [string]$Marker, [string]$Name) {
     $null=New-Item -ItemType Directory -Path $dest
     # Execute only the runners' literal source/tool copy blocks, never their JVM/build paths.
     $script='set -eu' + "`n" + 'source_root=$1; repo=$1; output=$2' + "`n" + $block
-    $result=Invoke-Bounded 'sh' @('-s','--',$RepositoryRoot,$dest) "$Name-copy-block" $script 20
+    $result=Invoke-Bounded 'sh' @('-s','--',$RepositoryRoot.Replace('\','/'),$dest.Replace('\','/')) "$Name-copy-block" $script 20
     if ($result.code) { throw "Actual runner copy failed: $Name / $($result.error)" }
     Pass "$Name-actual-copy-block"
     return $dest
@@ -164,11 +174,11 @@ function Verify-Copy([string]$Kit, [string]$Manifest, [int]$Expected, [string]$N
         'tools/benchmarks/redis/src/main/java/com/cachedb/benchmarks/redis/JmhSampleCompactionProfiler.java',
         'tools/benchmarks/redis/src/test/java/com/cachedb/benchmarks/redis/JmhSampleCompactionProfilerTest.java')
     $expectedPaths=if ($Expected -eq 6) {$t1Paths} elseif ($Expected -eq 25) {$t9Paths} else {throw 'Unknown fixed kit roster.'}
-    $actualPaths=@($lines | ForEach-Object { if ($_ -notmatch '^[a-fA-F0-9]{64}  (.+)$') {throw 'Malformed packaged-source digest.'}; $Matches[1] })
+    $actualPaths=@($lines | ForEach-Object { if ($_ -notmatch '^[a-fA-F0-9]{64} [ *](.+)$') {throw 'Malformed packaged-source digest.'}; $Matches[1] })
     if (($actualPaths -join "`0") -cne ($expectedPaths -join "`0") -or
             @(Get-ChildItem -LiteralPath $Kit -Recurse -Force -File).Count -ne $Expected) { throw "Wrong exact source roster: $Name" }
     foreach ($line in $lines) {
-        if ($line -notmatch '^([a-fA-F0-9]{64})  ([A-Za-z0-9_./-]+)$') { throw 'Malformed packaged-source digest.' }
+        if ($line -notmatch '^([a-fA-F0-9]{64}) [ *]([A-Za-z0-9_./-]+)$') { throw 'Malformed packaged-source digest.' }
         $digest=$Matches[1]; $path=$Matches[2]
         if ($path -match '(^|/)\.\.(/|$)|(^|/)(target|\.m2)(/|$)|\.jar$') { throw 'Checker kit contains runtime artifacts or unsafe paths.' }
         if ((Get-FileHash -LiteralPath (Join-Path $Kit $path)).Hash -ine $digest -or

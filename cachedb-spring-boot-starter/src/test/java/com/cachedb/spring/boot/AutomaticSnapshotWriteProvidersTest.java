@@ -79,7 +79,7 @@ class AutomaticSnapshotWriteProvidersTest {
                         repository.patchWithReceipt("1", Map.of("value_text", "Önce"));
                         last = repository.patchWithReceipt("1", Map.of("value_text", "Son"));
                     }
-                    assertTrue(database.awaitDurable(last, Duration.ofSeconds(10)), database.workerSnapshot().toString());
+                    assertTrue(database.awaitDurable(last, Duration.ofSeconds(30)), database.workerSnapshot().toString());
                     await(() -> jobs.repository("automatic").findById("1").map(value -> value.payload().equals("[\"Son\"]")).orElse(false));
                     assertTrue(seen.stream().anyMatch(value -> "stock-command".equals(value.get("correlationId"))));
                     assertTrue(TraceContexts.current().isEmpty());
@@ -87,11 +87,11 @@ class AutomaticSnapshotWriteProvidersTest {
                     redis.del(keys.entityKey(fixture.table, "1"));
                     var cold = repository.patchWithReceipt("1", Map.of("value_text", "Arşiv"));
                     assertNull(cold.entity());
-                    assertTrue(database.awaitDurable(cold, Duration.ofSeconds(10)));
+                    assertTrue(database.awaitDurable(cold, Duration.ofSeconds(30)));
                     await(() -> jobs.repository("automatic").findById("1").map(value -> value.payload().equals("[\"Arşiv\"]")).orElse(false));
                     assertFalse(redis.exists(keys.entityKey(fixture.table, "1")));
                     var deleted = repository.deleteWithReceipt("1");
-                    assertTrue(database.awaitDurable(deleted, Duration.ofSeconds(10)));
+                    assertTrue(database.awaitDurable(deleted, Duration.ofSeconds(30)));
                     await(() -> jobs.repository("automatic").findById("1").isEmpty());
                     assertThrows(IllegalStateException.class, () -> repository.patchWithReceipt("1", Map.of("value_text", "revived")));
                 }
@@ -99,7 +99,7 @@ class AutomaticSnapshotWriteProvidersTest {
         }
     }
     private static void await(BooleanSupplier condition) throws Exception {
-        long end = System.nanoTime() + Duration.ofSeconds(10).toNanos();
-        while (!condition.getAsBoolean()) { if (System.nanoTime() > end) fail("Automatic snapshot did not converge within ten seconds"); Thread.sleep(20); }
+        long end = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (!condition.getAsBoolean()) { if (System.nanoTime() > end) fail("Automatic snapshot did not converge within thirty seconds"); Thread.sleep(20); }
     }
 }

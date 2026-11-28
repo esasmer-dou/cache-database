@@ -76,18 +76,21 @@ try {
         foreach ($case in $cases) {
             [IO.File]::WriteAllText((Join-Path $fixture $configuration), $case.Source)
             [IO.File]::WriteAllText((Join-Path $fixture $repository), $case.Repository)
+            $lookalike = Join-Path $fixture 'cachedb-spring-boot-starter/src/main/java/com/cachedb/spring/boot/cache/CachedbKeyGenerator.java'
+            if ((Test-Path -LiteralPath $lookalike) -and (Get-Item -LiteralPath $lookalike).Name -ceq 'CachedbKeyGenerator.java') {
+                Remove-Item -LiteralPath $lookalike
+            }
             [IO.File]::WriteAllText((Join-Path $fixture $keyGenerator), $(if ($case.ContainsKey('Spi')) { $case.Spi } else { $keyOriginal }))
             $badLayout = Join-Path $fixture 'tools/source-layout-control/src/test/java/com/reactor/cachedb/Forbidden.java'
             if ($case.ContainsKey('BadLayout')) {
                 $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $badLayout)
                 [IO.File]::WriteAllText($badLayout, 'package com.reactor.cachedb; class Forbidden {}')
             } elseif (Test-Path -LiteralPath $badLayout) { Remove-Item -LiteralPath $badLayout }
-            $lookalike = Join-Path $fixture 'cachedb-spring-boot-starter/src/main/java/com/cachedb/spring/boot/cache/CachedbKeyGenerator.java'
             if ($case.ContainsKey('SpiLookalike')) {
                 $fake = $keyOriginal.Replace('class CacheDbKeyGenerator', 'class CachedbKeyGenerator').Replace(
                     'return key.toString();', 'try { Class.forName("example.Type"); } catch (ClassNotFoundException ignored) {} return key.toString();')
                 [IO.File]::WriteAllText($lookalike, $fake)
-            } elseif (Test-Path -LiteralPath $lookalike) { Remove-Item -LiteralPath $lookalike }
+            }
             $summary = Join-Path $output ($case.Name + '.md')
             & (Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })) -NoProfile -File $checker -SummaryPath $summary *> (Join-Path $output ($case.Name + '.log'))
             if ($case.Name -eq 'baseline') {

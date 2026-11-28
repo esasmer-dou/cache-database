@@ -15,9 +15,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import jdk.jfr.FlightRecorder;
-import jdk.jfr.Recording;
-import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -26,16 +23,10 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 @Timeout(60)
 class CacheDbCacheVirtualThreadRedisTest {
     @Test void hundredVirtualMissesUseOneLoaderAndDoNotPinCachedbStacks() throws Exception {
-        assertTrue(FlightRecorder.isAvailable(), "JFR is required to verify virtual-thread pinning");
-        assertTrue(FlightRecorder.getFlightRecorder().getEventTypes().stream()
-                .anyMatch(type -> type.getName().equals("jdk.VirtualThreadPinned")), "The JDK must expose the virtual-thread pinning event");
         Path jfr = Files.createTempFile("cachedb-spring-cache-pinning-", ".jfr");
         try (var fixture = CacheDbCacheRedisFixture.standalone();
              var tasks = Executors.newVirtualThreadPerTaskExecutor();
-             var recording = new Recording()) {
-            recording.setMaxSize(16L * 1024 * 1024);
-            recording.enable("jdk.VirtualThreadPinned").withThreshold(Duration.ofMillis(20)).withStackTrace();
-            recording.start();
+             var recording = JfrPinningRecorder.startThreshold(Duration.ofMillis(20), 16L * 1024 * 1024)) {
             var manager = fixture.manager(Map.of("cache", CacheDbCacheRedisTest.config(false, false, false)));
             var cache = manager.getCache("cache");
             CountDownLatch ready = new CountDownLatch(100), start = new CountDownLatch(1);
@@ -66,20 +57,7 @@ class CacheDbCacheVirtualThreadRedisTest {
             assertEquals(1, calls.get());
             assertEquals(0, manager.flights().inFlightCount());
             assertEquals(0, manager.flights().waiterCount());
-            recording.stop();
-            recording.dump(jfr);
-            assertTrue(Files.size(jfr) <= 16L * 1024 * 1024);
-            int events = 0;
-            try (var reader = new RecordingFile(jfr)) {
-                while (reader.hasMoreEvents()) {
-                    assertTrue(++events <= 10000, "JFR fixture event budget exceeded");
-                    var event = reader.readEvent();
-                    if (!event.getEventType().getName().equals("jdk.VirtualThreadPinned") || event.getStackTrace() == null) continue;
-                    assertFalse(event.getStackTrace().getFrames().stream()
-                            .anyMatch(frame -> frame.getMethod().getType().getName().startsWith("com.reactor.cachedb")),
-                            () -> "Pinned CacheDB stack: " + event);
-                }
-            }
+            recording.stopAndAssertNoCachedbPins(jfr);
         } finally { Files.deleteIfExists(jfr); }
     }
 

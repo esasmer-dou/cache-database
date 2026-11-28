@@ -203,6 +203,8 @@ cachedb:
     leader-lease-enabled: true
 
 sample:
+  stock-dashboard:
+    enabled: ${SAMPLE_STOCK_DASHBOARD_ENABLED:false}
   audit-api:
     enabled: false
   cache-api:

@@ -1,5 +1,7 @@
 # Production Reçeteleri
 
+English version: [../../docs/production-recipes.md](../../docs/production-recipes.md)
+
 Bu rehber tek bir soruya cevap verir:
 
 Production'da çalışan ekip hangi durumda hangi CacheDB kullanım yüzeyini seçmeli?

@@ -5,12 +5,12 @@ Turkish version: [tr/DOKUMAN_HARITASI.md](tr/DOKUMAN_HARITASI.md)
 This page is the entry point for CacheDB documentation. It is organized by the
 questions a new user or technical lead is likely to ask.
 
-## 0.19.0 Draft
+## 0.19.1 Release
 
-0.19.0 is **UNRELEASED**. Benchmark release acceptance is FAIL / OPEN; protection onboarding is pending.
-Start with the [draft release notes](docs/releases/v0.19.0.md),
+0.19.1 is the current maintenance release on the Java 21 `0.19.x` line (following 0.19.0 on November 14, 2026). Raw COUNT/FACET's 2x target was accepted by exception, not achieved.
+Start with the [0.19.1 release notes](docs/releases/v0.19.1.md), [0.19.0 feature contracts](docs/releases/v0.19.0.md),
 [Java 21 and opt-in migration](docs/upgrading-to-0.19.md), and [release history](docs/release-history.md).
-Package versions, functional tests and guide availability do not establish publication or production acceptance.
+The release page records package availability; application-specific protection onboarding and production cutover require separate qualification.
 
 ## First-Time Reader Path
 
@@ -36,6 +36,20 @@ For bulk L1 reads, soft TTL, causal tokens, facets and composite indexes, see
 | Question | Document |
 | --- | --- |
 | What is CacheDB, and what is it not? | [README](README.md) |
+| How do I upgrade safely to 0.19.0 and Java 21? | [Upgrading to CacheDB 0.19.0](docs/upgrading-to-0.19.md) and [v0.19.0 Release Notes](docs/releases/v0.19.0.md) |
+| How do virtual threads and carrier-pinning safeguards work? | [Java 21 and Virtual-Thread Readiness](docs/virtual-thread-readiness.md) |
+| How do I coalesce concurrent Redis point misses safely? | [Bounded Redis Point Reads](docs/redis-read-coalescing.md) and [Point-Read Configuration](docs/redis-point-read-configuration.md) |
+| How do I configure server-assisted L1 tracking and invalidation? | [Server-Assisted Near-Cache Invalidation](docs/server-assisted-invalidation.md) and [Tracking Configuration](docs/near-cache-tracking-configuration.md) |
+| How do I use bounded async or Reactor APIs? | [Bounded Async and Reactor APIs](docs/async-reactor.md), [Redis Native Async Reads](docs/redis-native-async.md), and [Generated Repository Async Access](docs/generated-repository-async.md) |
+| How do tenant COUNT/FACET queries and explicit read models work? | [Redis Aggregation and Facets](docs/redis-aggregation.md) and [COUNT/FACET Read Models](docs/count-facet-read-model.md) |
+| How do I wire Micrometer or OpenTelemetry observations? | [Cache Observations and Tracing](docs/cache-observation.md) |
+| How are Redis JMH benchmarks and acceptance thresholds evaluated? | [Redis Performance Benchmarks](docs/performance-benchmarks.md) |
+| How do composite sort/range/seek indexes and rebuild fences work? | [Composite Range Indexes](docs/composite-range-indexes.md) and [Standalone Index Snapshots](docs/redis-standalone-index-snapshots.md) |
+| How do I migrate or use compile-time Spring Data repositories? | [Spring Data Migration](docs/spring-data-migration.md) and [Declarative Data Controls](docs/declarative-data-controls.md) |
+| How do I use the synchronous Spring Cache adapter? | [Spring Cache Adapter](docs/spring-cache.md) |
+| How do field encryption, key rotation, and resident re-encryption work? | [Bounded Field Encryption](docs/field-encryption.md), [Encrypted Codecs](docs/encrypted-codecs.md), [Encrypted Storage](docs/encrypted-storage.md), and [Redis Re-encryption](docs/redis-reencryption.md) |
+| How do resident retention and entity-scoped tenant purge work? | [Bounded Retention](docs/retention.md), [Entity-Scoped Tenant Data Protection](docs/tenant-data-protection.md), and [Initial Source Bootstrap](docs/initial-source-bootstrap.md) |
+| How are Redis Functions upgraded side-by-side without downtime? | [Redis Functions Upgrade](docs/redis-functions-upgrade.md) and [Hot-Path Controls](docs/hot-path-controls.md) |
 | How do I run a complete REST API sample? | [PostgreSQL](sample-cache-database-postgresql/README.md), [SQL Server](sample-cache-database-mssql/README.md), or [Oracle](sample-cache-database-oracle/README.md) |
 | How do I add it to a new project? | [Getting Started](docs/getting-started.md) |
 | How do I declare hot, source, warm, and command routes? | [Declarative Repositories](docs/declarative-repositories.md) |
@@ -139,6 +153,58 @@ with evidence.
 | [Production Readiness Contract](PRODUCTION_GA_CRITERIA.md) | Single current maturity and go/no-go contract |
 | [Production Certification](docs/production-certification.md) | Consumer application route, parity, memory, failover, canary, and rollback gate |
 | [Production GA Release Runbook](docs/production-ga-release-runbook.md) | Hard go/no-go flow for stable GA releases |
+| [Upgrading to CacheDB 0.19.0](docs/upgrading-to-0.19.md) | Java 21 migration, opt-in feature review, SQL protection DDL (`V019`..`V019_7`), and rollback boundaries |
+| [Java 21 and Virtual-Thread Readiness](docs/virtual-thread-readiness.md) | Lifecycle-owned virtual threads, monitor-free hot paths, and JFR carrier-pinning verification |
+| [Bounded Redis Point Reads](docs/redis-read-coalescing.md) | Opt-in point-read miss coalescing, memory reservations, and latency trade-offs |
+| [Redis Point-Read Configuration](docs/redis-point-read-configuration.md) | Runtime and Spring properties for point-read coalescing and in-flight limits |
+| [Server-Assisted Near-Cache Invalidation](docs/server-assisted-invalidation.md) | Redis `CLIENT TRACKING` L1 invalidation, Cluster readiness, and mixed-fleet publication safety |
+| [Near-Cache Tracking Configuration](docs/near-cache-tracking-configuration.md) | Configuration properties and ACL requirements for L1 tracking modes |
+| [Bounded Async and Reactor APIs](docs/async-reactor.md) | Async repository contracts, concurrency gates, context propagation, and optional `cachedb-reactor` |
+| [Redis Native Async Reads](docs/redis-native-async.md) | Non-offloaded native async point and windowed bulk read execution |
+| [Generated Repository Async Access](docs/generated-repository-async.md) | Compile-time generated `*Async` methods and error/cancellation contracts |
+| [Redis Aggregation and Facets](docs/redis-aggregation.md) | Tenant-isolated `COUNT` and `FACET` Lua execution, ownership checks, and Cluster fallback |
+| [COUNT/FACET Read Models](docs/count-facet-read-model.md) | Explicit lease-refreshed aggregate/facet read models with `MISSING`/`FRESH`/`STALE` states |
+| [Cache Observations and Tracing](docs/cache-observation.md) | Zero-dependency observation hooks plus optional Micrometer/OpenTelemetry integration |
+| [Redis Performance Benchmarks](docs/performance-benchmarks.md) | Paired JMH benchmark methodology, candidate ratios, raw T4 exception, and smoke tooling |
+| [Composite Range Indexes](docs/composite-range-indexes.md) | Sorted composite indexes, Long53 score guards, fenced rebuilds, and exact residual evaluation |
+| [Standalone Redis Index Snapshots](docs/redis-standalone-index-snapshots.md) | Standalone index snapshot consistency and pipeline contracts |
+| [Spring Data Migration](docs/spring-data-migration.md) | Optional compile-time Spring Data CRUD, derived queries, capacity bounds, and bulk delete |
+| [Declarative Data Controls](docs/declarative-data-controls.md) | Route-level declarative data controls, query capacity, and admission fences |
+| [Hot-Path Controls](docs/hot-path-controls.md) | Active-set guardrails, hot-entity limits, and runtime profile behavior |
+| [Bounded Runtime Operations](docs/bounded-runtime-operations.md) | Operational limits for bulk L1, soft-TTL refresh, causal tokens, and JDBC regrouping |
+| [Redis Functions Upgrade](docs/redis-functions-upgrade.md) | Side-by-side versioned Redis Function libraries (`cachedb_v019`) and rolling upgrade rules |
+| [Spring Cache Adapter](docs/spring-cache.md) | Opt-in synchronous `@Cacheable`/`@CachePut`/`@CacheEvict` with zero-RTT L1 and generation fencing |
+| [Bounded Field Encryption](docs/field-encryption.md) | JCA `AES/GCM` `@CacheEncrypted` envelopes, AAD framing (`|` exclusion), and blind indexes |
+| [Generated Encrypted Codecs and Queued Writes](docs/encrypted-codecs.md) | Compile-time encrypted codecs, `REDIS_ONLY` vs `REDIS_AND_SOURCE`, and stream/DLQ safety |
+| [Encrypted Storage Boundaries](docs/encrypted-storage.md) | Cryptographic scope boundaries across Redis, SQL, backups, replicas, and logs |
+| [Bounded Redis Resident Re-encryption](docs/redis-reencryption.md) | Key rotation and bounded online re-encryption of resident Redis payloads |
+| [Bounded Retention](docs/retention.md) | Resident-set TTL/age retention sweeps (`EVICT_CACHE` vs `DELETE`) |
+| [Entity-Scoped Tenant Data Protection](docs/tenant-data-protection.md) | Restartable `purgeTenant`, durable guards, `reenableEmptyTenant`, and SQL `V019`..`V019_7` |
+| [Initial Source Bootstrap](docs/initial-source-bootstrap.md) | Bounded first-time population (`CacheInitialNamespace`) for protected standalone namespaces |
+| [Existing-Identity Ownership Preparation](docs/source-owner-onboarding.md) | Administrative ownership inventory preparation before opening protected admission |
+| [Tenant Generation Runtime Contracts](docs/tenant-generation-runtime.md) | Generation epochs, replay rejection, and durable highwater invariants |
+| [Tenant Producer Lifecycle](docs/tenant-producer-lifecycle.md) | Producer registration, lease renewal, and fence drain semantics |
+| [Tenant Protection Components](docs/tenant-protection-components.md) | Guards, journals, participants, and bounded fresh identity/version allocators |
+| [Tenant Read Fencing](docs/tenant-read-fencing.md) | Distributed L1/read/fill route fencing during purge and bootstrap transitions |
+| [Explicit Tenant Runtime Enrollment](docs/tenant-runtime-enrollment.md) | Multi-runtime roster registration and coverage verification |
+| [Declarative Snapshot Projections](docs/snapshot-projections.md) | Declarative `SnapshotPlan` refresh, spooling, leases, and atomic catalog publication |
+| [Snapshot Sources and Relationships](docs/snapshot-source-reference.md) | Typed `@CacheSourceRecord` bindings, `SnapshotPredicate`, and `SnapshotRelation` |
+| [Typed Snapshots, Runtime Roles and Consumer Tests](docs/typed-snapshots-runtime-testing.md) | `SnapshotRepository`, `CLIENT_ONLY`/`WORKER_ONLY`, and `InMemoryCacheRepository` |
+| [Near Cache, Facets and Composite Indexes](docs/near-cache-facets-indexes.md) | Bulk L1, soft-TTL, causal reads, grouped facets, and composite index overview |
+| [Durable Write Fences](docs/durable-write-fences.md) | Persistent SQL entity/tombstone version fences across worker restarts |
+| [Database-Aware Column Limits](docs/schema-column-limits.md) | Provider-aware identifier, parameter, and column width validation |
+| [Release History](docs/release-history.md) | Version timeline and publication status summary |
+| [v0.19.1 Release Notes](docs/releases/v0.19.1.md) | Oracle `NLSSORT=BINARY` keyset pagination fix, OpenJ9/HotSpot JFR portability, three-provider `StockDashboard` samples, and CI/documentation hardening |
+| [v0.19.0 Release Notes](docs/releases/v0.19.0.md) | Java 21 baseline, virtual threads, coalescing, L1 tracking, async/Reactor, Spring Data/Cache, encryption, retention, and tenant purge |
+| [v0.18.1 Release Notes](docs/releases/v0.18.1.md) | Composite schema guards, per-slot causal reads, runtime refresh pools, and Java 17 maintenance baseline |
+| [v0.18.0 Release Notes](docs/releases/v0.18.0.md) | Bulk L1, soft-TTL refresh, causal tokens, tenant batches, facets, and composite indexes |
+| [v0.17.0 Release Notes](docs/releases/v0.17.0.md) | Jackson-free generated JSON codecs, strict cold/warm latency gates, and zero-reflection payloads |
+| [v0.16.0 Release Notes](docs/releases/v0.16.0.md) | Tenant isolation, schema upcasting, payload compression, and watcher enhancements |
+| [v0.15.1 Release Notes](docs/releases/v0.15.1.md) | Patch hardening for snapshot cursor isolation and provider packaging |
+| [v0.15.0 Release Notes](docs/releases/v0.15.0.md) | Numeric deltas, conditional mutations, and active-set operational controls |
+| [v0.14.0 Release Notes](docs/releases/v0.14.0.md) | Typed snapshots, client/worker runtime roles, durable write fences, and in-memory test kit |
+| [v0.13.0 Release Notes](docs/releases/v0.13.0.md) | Extended scalar source types, snapshot pagination, partitioned outbox, atomic write batches, pooled SQL sequences, and Redis Cluster adapters |
+| [v0.12.0 Release Notes](docs/releases/v0.12.0.md) | Compile-time `@CacheSourceRecord` decoders and parameterized snapshot predicates |
 | [v0.11.0 Release Notes](docs/releases/v0.11.0.md) | First-class Oracle provider, provider-aware schema DDL, live evidence, and runnable Oracle sample |
 | [v0.10.1 Release Notes](docs/releases/v0.10.1.md) | Anonymous sample dependency parity and fail-closed consumer certification |
 | [v0.10.0 Release Notes](docs/releases/v0.10.0.md) | Compile-ready migration projections, SQL Server batched writes, application certification, and anonymous Maven distribution |

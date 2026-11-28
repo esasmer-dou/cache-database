@@ -1,25 +1,17 @@
-# Upgrading To CacheDB 0.19.0 - UNRELEASED
+# Upgrading To CacheDB 0.19.0
 
-[Türkçe](../tr/docs/upgrading-to-0.19.md) | [Draft release notes](releases/v0.19.0.md)
+[Türkçe](../tr/docs/upgrading-to-0.19.md) | [Release notes](releases/v0.19.0.md)
 
-**UNRELEASED migration draft. Bounded F3 candidate acceptance is complete; final-artifact binding,
-general acceptance and private evidence import remain PENDING. This is not approval to migrate
-production or evidence that 0.19.0 packages are published.**
-Do not activate a feature simply because its classes compile. The final matching artifacts,
-provider/topology evidence and feature-specific migration contract must be approved first.
+**0.19.0 was published on November 14, 2026.** Obtain matching modules from the
+[release page](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.0)
+or the public Maven repository. Publication does not approve an application's production migration.
+Before enabling a feature, verify its migration contract and the application's provider,
+topology, restore and rollback requirements. Private evidence transfer is not a package-installation prerequisite.
 
-On November 10, 2026, candidate `long-acceptance-20261110e` passed F3 188/188 and the declared
-four-feature sample scope: nine PostgreSQL/MSSQL/Oracle cells, 141 Java tests and 381 HTTP assertions
-(zero failures/skips). See the [candidate hashes and qualification boundary](releases/v0.19.0.md#bounded-candidate-acceptance).
-This is not baseline HTTP, general feature acceptance or application-specific existing-data onboarding.
-Only raw COUNT/FACET's mandatory 2x throughput target (`rawT4target`) was waived by explicit user
-acceptance on November 9, 2026: PASS BY ACCEPTANCE EXCEPTION, not a numeric pass. Historical failures
-are preserved; correctness/isolation/bounds, final-artifact regressions and all other performance gates remain required.
-
-The native-thread fixture defect was corrected by replacing orphaning BusyBox timeout readiness
-watchdogs with fork-free TCP readiness, not by raising NPROC (256/256). Authenticated Service PING
-remains mandatory; TCP readiness alone is not Redis acceptance. E's original outside-`target` report
-failure remains recorded; independent qualification accepted the immutable evidence without replay.
+Raw COUNT/FACET does not carry a measured 2x throughput guarantee. Its correctness,
+tenant isolation and bounded-work contracts remain unchanged. For high-traffic
+dashboards that accept declared snapshot freshness, use the separate
+[COUNT/FACET read model](count-facet-read-model.md) with explicit refresh.
 
 ## 1. Upgrade The Java Toolchain
 
@@ -44,18 +36,17 @@ CacheDB-owned async, refresh and invalidation executors have their own bounded l
 `spring.threads.virtual.enabled` controls Spring behavior; it does not remove CacheDB admission limits
 or switch off those owned virtual threads. A virtual thread is not an unlimited connection or CPU budget.
 Keep JVM-vendor-specific flags separate: HotSpot ZGC options are not portable OpenJ9 settings, and
-no collector improvement is established by this release draft.
+no collector improvement is established by this release.
 
 ## 2. Align Artifacts And Runtime Options
 
-After release approval, align the BOM, annotations, processor, chosen provider starter, workers and
-optional modules to the same approved version. Keep only the selected SQL provider and JDBC driver;
+Align the BOM, annotations, processor, chosen provider starter, workers and
+optional modules to the published 0.19.0 version. Keep only the selected SQL provider and JDBC driver;
 there is no silent fallback to another provider. Optional `cachedb-reactor` and `cachedb-spring-data`
-do not become core dependencies. Their examples do not assert current package availability.
+do not become core dependencies. Both are available as matching 0.19.0 artifacts.
 
-Existing 0.18.1 quick-start coordinates and download references remain valid as examples of that
-line, not as proof of 0.19.0 availability. Verify the actual release manifest and checksums before
-changing dependency coordinates. Do not invent a future download link or reuse an older candidate's JAR.
+Older 0.18.1 coordinates describe that release only. Use the published 0.19.0
+manifest and checksums when upgrading; do not relabel an older candidate's JAR.
 
 New options belong to the immutable `CacheRuntimeOptions`, with `builder()` / `toBuilder()` and the
 `CacheDatabase(..., baseConfig, options)` overload or the Spring runtime-options integration.
@@ -72,8 +63,8 @@ sidecar maps, or replace the existing configured trace propagator.
 | Observations | Core no-op; Spring adapter conditional on registry/configuration | Configure bounded handlers/exporters and allowlisted low-cardinality tags. `cachedb.observation.enabled=false` disables auto-configuration. |
 | Sorted composites | Explicit `sortBy` declaration and generated contracts | Upgrade all writers, rebuild, verify completeness/score domain; keep exact bounded fallback and typed residuals. |
 | Spring Data | Optional module and generated repository | Advertise/forward effective query capacity, use Pageable/Limit, and qualify bulk ownership/partial-failure behavior. |
-| Spring Cache | `cachedb.spring-cache.enabled=true`, `@EnableCaching`, declared caches | Finite TTL/value/L1/load budgets, tenant scope, explicit value codecs; synchronous annotation results only. |
-| Encryption / retention / tenant purge | Explicit annotations and runtime/schema registration | Keys and compatible data first; review source scope, all participants and onboarding. Do not turn on protection over legacy data without approved migration. |
+| Spring Cache | `cachedb.spring-cache.enabled=true`, `@EnableCaching`, declared caches | Finite TTL/value/L1/load budgets, tenant scope, explicit value codecs; synchronous annotation results only (`CompletableFuture` and reactive `@Cacheable` via `Cache.retrieve`, even with `sync=true`, fail fast). If a custom `CachingConfigurer` bean exists, wire `cacheDbKeyGenerator` explicitly (`@CacheConfig(keyGenerator = "cacheDbKeyGenerator")` or `CachingConfigurer#keyGenerator()`) because nonempty opaque `SimpleKey` is rejected without reflection. |
+| Encryption / retention / tenant purge | Explicit annotations and runtime/schema registration | Keys and compatible data first; entity IDs, namespaces and column names in `@CacheEncrypted` types must not contain `|`, C0 controls or DEL; review source scope, all participants and onboarding. Do not turn on protection over legacy data without approved migration. |
 
 Read the [point-read](redis-read-coalescing.md), [native async](redis-native-async.md),
 [tracking configuration](near-cache-tracking-configuration.md), [observation](cache-observation.md),
@@ -123,7 +114,7 @@ Concurrent writes are not frozen by selection. Qualify nontransactional behavior
 
 ## 6. Do Not Open Protected Admission Before Qualification
 
-Production onboarding of existing data into tenant-generation protection remains pending in this draft.
+Production onboarding of existing data into tenant-generation protection requires application-specific qualification.
 An annotation, a configured producer or a successful component test does not open a verified generation.
 Do not copy test fixtures that seed owner markers or generation/range state into production.
 
@@ -142,15 +133,20 @@ make onboarding pass; keep the affected protected namespace closed until its req
 
 For encryption, supply an approved `CacheKeyProvider` before registration, retain required read keys
 through rotation, and plan bounded data migration/reindexing separately. Annotated legacy plaintext is
-rejected, not auto-upgraded. REDIS_ONLY still leaves plaintext SQL; REDIS_AND_SOURCE needs compatible
-text columns and approved source codecs/loaders. Equality blind indexes leak equality relationships;
-range, sorting, arbitrary raw SQL and unsupported source behavior remain rejected. Do not bypass
-encrypted cursor/filter contracts with unkeyed hashes or treat a cursor as authorization.
+rejected, not auto-upgraded. Because authenticated AAD frames `namespace|id|column`, `@CacheEncrypted`
+entity IDs, namespaces and column names must never contain the pipe character (`|`), C0 control characters
+or DEL; migrate composite `|`-delimited String keys before enabling field encryption. REDIS_ONLY still
+leaves plaintext SQL; REDIS_AND_SOURCE needs compatible text columns and approved source codecs/loaders.
+Equality blind indexes leak equality relationships; range, sorting, arbitrary raw SQL and unsupported
+source behavior remain rejected. Do not bypass encrypted cursor/filter contracts with unkeyed hashes or
+treat a cursor as authorization.
 
 Protection requires the selected provider's `V019__tenant_protection.sql`, `V019_1__purge_facade.sql`
 and `V019_2__purge_list_scan_kind.sql` in order through the application's migration system; there is
-no runtime DDL. INITIAL also requires `V019_3__source_owner_onboarding.sql`,
-`V019_4__initial_source_bootstrap.sql` and `V019_5__namespace_bootstrap_once.sql`, in that order.
+no runtime DDL. Owner onboarding and INITIAL bootstrap also require `V019_3__source_owner_onboarding.sql`,
+`V019_4__initial_source_bootstrap.sql` and `V019_5__namespace_bootstrap_once.sql`, and explicit EMPTY
+reopening plus bounded fresh identity/version allocation require `V019_6__empty_tenant_activation.sql`
+and `V019_7__fresh_identity_allocator.sql`, in that exact order (`V019` through `V019_7`).
 Migrations alone do not supply ownership inventory, original-generation stamping,
 safe version-range recovery or distributed read/fill closure. Guard closure must fence actual JDBC
 business transactions; all writers, replay sources, read paths and declared stores must participate.
@@ -193,4 +189,4 @@ They do not constitute legal compliance certification or an approved legacy-data
   active, keeping the old Function library is not sufficient evidence that old binaries may resume writes.
 
 Keep [release approval](release-checklist.md), artifact checksums and both language versions aligned.
-Until all required gates close, retain the UNRELEASED label and do not announce production readiness.
+Treat package availability and application production readiness as separate decisions.

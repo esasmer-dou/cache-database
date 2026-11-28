@@ -30,7 +30,9 @@ final class GeneratedInitialSqlSandbox implements AutoCloseable {
                 if(provider.equals("postgres")){
                     ddl(c,"CREATE SCHEMA "+name);created=true;
                 }else if(provider.equals("mssql")){
-                    ddl(c,mssqlCreateDatabaseSql(c,name));created=true;
+                    ddl(c,mssqlCreateDatabaseSql(c,name));
+                    ddl(c,"ALTER DATABASE ["+name+"] SET ALLOW_SNAPSHOT_ISOLATION ON");
+                    created=true;
                 }else{
                     oracleStorage=new OracleStorage(name);
                     try(var query=c.createStatement()){

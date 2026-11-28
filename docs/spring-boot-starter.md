@@ -1,5 +1,7 @@
 # Spring Boot Starter
 
+Turkish version: [../tr/docs/spring-boot-starter.md](../tr/docs/spring-boot-starter.md)
+
 For multi-table, ID-addressed response catalogs, see [Declarative Snapshot Projections](snapshot-projections.md). The development API moves scheduling, disk spooling and fenced publication into the framework; applications declare a plan and its settings.
 
 This project can be used in two ways:

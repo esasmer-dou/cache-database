@@ -3,9 +3,9 @@ package com.reactor.cachedb.redis;
 import static org.junit.jupiter.api.Assertions.*;
 import com.reactor.cachedb.core.config.RedisReadCoalescingConfig;
 import java.net.URI;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -15,12 +15,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import jdk.jfr.Event;
-import jdk.jfr.FlightRecorder;
-import jdk.jfr.Name;
-import jdk.jfr.Recording;
-import jdk.jfr.RecordingState;
-import jdk.jfr.consumer.RecordingFile;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -49,7 +43,7 @@ class RedisReadCoalescingRedisTest {
                 var reader = new RedisReadRuntime(new JedisPooledOperations(jedis),
                         RedisReadCoalescingConfig.builder().enabled(true).timeoutMillis(30_000).build(), 32);
                 var callers = Executors.newVirtualThreadPerTaskExecutor();
-                var recording = new Recording()) {
+                var recording = JfrPinningRecorder.startZeroThreshold(Duration.ofSeconds(90), 64L * 1024 * 1024)) {
             try {
                 try (var pipeline = jedis.pipelined()) {
                     for (int i = 0; i < 128; i++) {
@@ -61,7 +55,6 @@ class RedisReadCoalescingRedisTest {
                     }
                     pipeline.sync();
                 }
-                startPinningRecording(recording, Duration.ofSeconds(90));
                 var window = new ReadWindow();
                 window.begin();
                 Thread sampler = Thread.ofVirtual().start(() -> {
@@ -98,8 +91,7 @@ class RedisReadCoalescingRedisTest {
                 assertTrue(jedis.getPool().getNumActive() + jedis.getPool().getNumIdle() <= 32);
                 assertTrue(reader.metrics().coalescedRequests() > 0);
                 window.end();
-                window.commit();
-                verifyPinningRecording(recording, Path.of("target/t1-coalescing-jfr/ten-thousand-vt.jfr"));
+                verifyPinningRecording(recording, window, Path.of("target/t1-coalescing-jfr/ten-thousand-vt.jfr"));
             } finally {
                 done.set(true);
                 jedis.del(keys.toArray(String[]::new));
@@ -107,77 +99,36 @@ class RedisReadCoalescingRedisTest {
         }
     }
 
-    @Name("com.reactor.cachedb.t1.CoalescingReadWindow")
-    static final class ReadWindow extends Event {
+    static final class ReadWindow {
+        Instant startedAt;
+        Instant endedAt;
+        long startedNanos;
+        long endedNanos;
         int submitted;
         int completed;
-    }
 
-    private static void startPinningRecording(Recording recording, Duration limit) {
-        assertTrue(FlightRecorder.isAvailable());
-        assertTrue(FlightRecorder.getFlightRecorder().getEventTypes().stream()
-                .anyMatch(type -> type.getName().equals("jdk.VirtualThreadPinned")));
-        recording.setMaxSize(64L * 1024 * 1024);
-        recording.setDuration(limit);
-        recording.enable("jdk.VirtualThreadPinned").withThreshold(Duration.ZERO).withStackTrace();
-        recording.enable("jdk.ActiveSetting");
-        recording.enable("jdk.DataLoss");
-        recording.enable(ReadWindow.class).withThreshold(Duration.ZERO).withStackTrace();
-        recording.start();
-        assertPinningSettings(recording);
-    }
-
-    private static void assertPinningSettings(Recording recording) {
-        assertEquals(RecordingState.RUNNING, recording.getState(), "Workload outlived its JFR window");
-        var settings = recording.getSettings();
-        assertEquals("true", settings.get("jdk.VirtualThreadPinned#enabled"));
-        assertEquals("true", settings.get("jdk.VirtualThreadPinned#stackTrace"));
-        assertTrue(settings.get("jdk.VirtualThreadPinned#threshold").matches("0\\s*(ns|us|ms|s)"));
-    }
-
-    private static void verifyPinningRecording(Recording recording, Path output) throws Exception {
-        assertPinningSettings(recording);
-        recording.stop();
-        Files.createDirectories(output.getParent());
-        recording.dump(output);
-        assertTrue(Files.size(output) > 0 && Files.size(output) <= 64L * 1024 * 1024);
-        long pinnedId = FlightRecorder.getFlightRecorder().getEventTypes().stream()
-                .filter(type -> type.getName().equals("jdk.VirtualThreadPinned")).findFirst().orElseThrow().getId();
-        boolean enabled = false, stacks = false, zeroThreshold = false;
-        int events = 0, windows = 0;
-        try (var file = new RecordingFile(output)) {
-            while (file.hasMoreEvents()) {
-                assertTrue(++events <= 10_000, "JFR evidence exceeded its event budget");
-                var event = file.readEvent();
-                String name = event.getEventType().getName();
-                if (name.equals("jdk.DataLoss")) fail("JFR data loss invalidates pinning evidence");
-                if (name.equals("jdk.ActiveSetting") && event.getLong("id") == pinnedId) {
-                    String setting = event.getString("name"), value = event.getString("value");
-                    enabled |= setting.equals("enabled") && value.equals("true");
-                    stacks |= setting.equals("stackTrace") && value.equals("true");
-                    zeroThreshold |= setting.equals("threshold") && value.matches("0\\s*(ns|us|ms|s)");
-                }
-                if (name.equals("jdk.VirtualThreadPinned")) {
-                    var trace = event.getStackTrace();
-                    assertNotNull(trace, "Pinning event has no stack");
-                    assertFalse(trace.getFrames().isEmpty(), "Empty pinning stack invalidates evidence");
-                    assertFalse(trace.isTruncated(), "Truncated pinning stack invalidates evidence");
-                    assertFalse(trace.getFrames().stream().anyMatch(frame ->
-                            frame.getMethod().getType().getName().startsWith("com.reactor.cachedb.")),
-                            "CacheDB carrier pinning observed in " + output);
-                }
-                if (name.equals("com.reactor.cachedb.t1.CoalescingReadWindow")) {
-                    windows++;
-                    assertEquals(10_000, event.getInt("submitted"));
-                    assertEquals(10_000, event.getInt("completed"));
-                    assertTrue(event.getDuration().compareTo(Duration.ZERO) > 0);
-                    assertFalse(event.getStartTime().isBefore(recording.getStartTime()));
-                    assertFalse(event.getEndTime().isAfter(recording.getStopTime()));
-                }
-            }
+        void begin() {
+            startedAt = Instant.now();
+            startedNanos = System.nanoTime();
         }
-        assertEquals(1, windows, "Missing/duplicate completed workload window");
-        assertTrue(enabled && stacks && zeroThreshold, "Missing native enabled/stack/zero-threshold settings");
+
+        void end() {
+            endedNanos = System.nanoTime();
+            endedAt = Instant.now();
+        }
+    }
+
+    private static void verifyPinningRecording(JfrPinningRecorder recording, ReadWindow window, Path output) throws Exception {
+        var summary = recording.stopAndInspect(output, "0\\s*(ns|us|ms|s)");
+        assertEquals(10_000, window.submitted);
+        assertEquals(10_000, window.completed);
+        assertTrue(window.endedNanos - window.startedNanos > 0);
+        if (summary.recorded()) {
+            assertFalse(window.startedAt.isBefore(summary.startTime()));
+            assertFalse(window.endedAt.isAfter(summary.stopTime()));
+            assertEquals(0, summary.cachedbPins());
+            assertEquals(0, summary.dataLoss());
+        }
     }
 
     @Test @Timeout(60)

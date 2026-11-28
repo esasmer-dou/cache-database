@@ -1,5 +1,7 @@
 # CacheDB As An ORM Alternative
 
+Turkish version: [../tr/docs/orm-alternative.md](../tr/docs/orm-alternative.md)
+
 This page is the short external-facing answer to one question:
 
 When should a team choose CacheDB instead of a traditional JPA/Hibernate-style ORM?

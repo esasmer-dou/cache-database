@@ -1,5 +1,7 @@
 # Redis Performance Benchmarks
 
+Turkish version: [../tr/docs/performans-olcumleri.md](../tr/docs/performans-olcumleri.md)
+
 The Redis JMH tool measures the framework's public repository paths. It is not a
 claim about an application's end-to-end latency or SQL commit time. Benchmark
 results apply only to the recorded JVM, CPU limits, Redis deployment and network.
@@ -482,3 +484,9 @@ the same runner, sequentially, before applying these thresholds. The committed
 JSON is a historical reference, not a substitute for matching hardware. Comparing
 Kubernetes measurements directly with a different GitHub-hosted machine would
 confuse infrastructure differences with a framework regression.
+
+For local workstations and standard GitHub-hosted CI runners (`ubuntu-latest` / Windows + Docker),
+run `pwsh ./tools/ci/run-benchmark-smoke.ps1` to validate JMH/T-9 measurement gates, package
+both in-memory and Redis benchmark JARs, and execute a bounded 1-fork diagnostic smoke run into
+`target/benchmark-smoke/` (never `tools/benchmarks/baseline/`). Official paired release baselines
+remain governed exclusively by `performance-gate.yml` on `[self-hosted, linux, cachedb-ematech-control]`.

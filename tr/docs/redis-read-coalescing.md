@@ -1,5 +1,7 @@
 # Sınırlandırılmış Redis Tekil Okumaları
 
+English version: [../../docs/redis-read-coalescing.md](../../docs/redis-read-coalescing.md)
+
 Redis tekil okuma birleştirmesi, uygun önbellek kaçırmalarını yapay bir bekleme süresi eklemeden gruplar.
 Java 21 gerektirir. Yakın önbellekte bulunan kayıtlar Redis taşıma katmanına girmez.
 Okuma birleştirme, düşük yükte gecikmeyi artırmamak için varsayılan olarak kapalıdır.

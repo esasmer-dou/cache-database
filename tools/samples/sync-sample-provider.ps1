@@ -54,9 +54,12 @@ function Convert-ProviderBoundJava {
 
     $purgeContract = "src/purge-test/java/com/example/cachedb/purge/TenantPurgeContractTest.java"
     $purgeRuntime = "src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java"
+    $stockDashboard = "src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java"
+    $stockDashboardContract = "src/test/java/com/example/cachedb/sample/dashboard/StockDashboardContractTest.java"
     $path = $RelativePath.Replace([char]92, [char]47)
-    if ($path -cnotin @($purgeContract, $purgeRuntime)) { return $Content }
+    if ($path -cnotin @($purgeContract, $purgeRuntime, $stockDashboard, $stockDashboardContract)) { return $Content }
     $dialects = @{ postgresql = "postgres"; mssql = "mssql"; oracle = "oracle" }
+    $countFn = @{ postgresql = "COUNT(*)"; mssql = "COUNT_BIG(*)"; oracle = "COUNT(*)" }
     # Only explicit provider bindings may differ; all other bytes remain exact.
     $bindings = if ($path -ceq $purgeRuntime) {
         $constants = @{ postgresql = "POSTGRES"; mssql = "MSSQL"; oracle = "ORACLE" }
@@ -64,6 +67,18 @@ function Convert-ProviderBoundJava {
             Pattern = 'private static final JdbcTenantPurgeDialect DIALECT = JdbcTenantPurgeDialect\.(?:POSTGRES|MSSQL|ORACLE);'
             From = 'private static final JdbcTenantPurgeDialect DIALECT = JdbcTenantPurgeDialect.' + $constants[$FromProvider] + ';'
             To = 'private static final JdbcTenantPurgeDialect DIALECT = JdbcTenantPurgeDialect.' + $constants[$ToProvider] + ';'
+        })
+    } elseif ($path -ceq $stockDashboard) {
+        @(@{
+            Pattern = 'SELECT dashboard\.status_group, COUNT(?:_BIG)?\(\*\) AS row_count'
+            From = 'SELECT dashboard.status_group, ' + $countFn[$FromProvider] + ' AS row_count'
+            To = 'SELECT dashboard.status_group, ' + $countFn[$ToProvider] + ' AS row_count'
+        })
+    } elseif ($path -ceq $stockDashboardContract) {
+        @(@{
+            Pattern = 'verify\(connection\)\.prepareStatement\(argThat\(sql -> sql\.contains\("COUNT(?:_BIG)?\(\*\)"\)'
+            From = 'verify(connection).prepareStatement(argThat(sql -> sql.contains("' + $countFn[$FromProvider] + '")'
+            To = 'verify(connection).prepareStatement(argThat(sql -> sql.contains("' + $countFn[$ToProvider] + '")'
         })
     } else { @(
         @{
@@ -105,7 +120,9 @@ foreach ($file in $canonicalFiles) {
         }
         if ($file.RelativePath.Replace([char]92, [char]47) -cin @(
             "src/purge-test/java/com/example/cachedb/purge/TenantPurgeContractTest.java",
-            "src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java")) {
+            "src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java",
+            "src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java",
+            "src/test/java/com/example/cachedb/sample/dashboard/StockDashboardContractTest.java")) {
             $canonicalContent = Convert-ProviderBoundJava -Content (Get-Content -LiteralPath $file.FullName -Raw) `
                 -RelativePath $file.RelativePath -FromProvider postgresql -ToProvider postgresql
             $targetContent = Convert-ProviderBoundJava -Content (Get-Content -LiteralPath $targetPath -Raw) `
@@ -127,7 +144,9 @@ foreach ($file in $canonicalFiles) {
     }
     if ($file.RelativePath.Replace([char]92, [char]47) -cin @(
         "src/purge-test/java/com/example/cachedb/purge/TenantPurgeContractTest.java",
-        "src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java")) {
+        "src/purge/java/com/example/cachedb/purge/TenantPurgeRuntime.java",
+        "src/main/java/com/example/cachedb/sample/dashboard/StockDashboard.java",
+        "src/test/java/com/example/cachedb/sample/dashboard/StockDashboardContractTest.java")) {
         $targetContent = Convert-ProviderBoundJava -Content (Get-Content -LiteralPath $file.FullName -Raw) `
             -RelativePath $file.RelativePath -FromProvider postgresql -ToProvider $TargetProvider
         [IO.File]::WriteAllText($targetPath, $targetContent, [Text.UTF8Encoding]::new($false))

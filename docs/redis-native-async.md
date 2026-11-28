@@ -1,5 +1,7 @@
 # Redis Native Async Reads
 
+Turkish version: [../tr/docs/redis-native-async.md](../tr/docs/redis-native-async.md)
+
 Redis entity repositories provide native asynchronous point and ID-list reads through the runtime-owned
 `CacheAsyncExecutor`. The raw transport queues work without parking one executor worker per request.
 Java 21 is required. An async API does not make Jedis nonblocking: bounded virtual-thread batches still perform socket I/O.

@@ -1,5 +1,7 @@
 # Konumlandırma Duyurusu Taslağı
 
+English version: [../../docs/positioning-announcement.md](../../docs/positioning-announcement.md)
+
 CacheDB, Redis merkezli sistemler için tasarlanmış düşük ek yüklü bir Java
 persistence kütüphanesidir. Amaç, ekipleri her yerde düşük seviye repository
 koduna zorlamadan, düşük gecikmeli veri akışlarını açık ve ölçülebilir tutmaktır.

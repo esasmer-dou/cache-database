@@ -1,5 +1,7 @@
 # Sınırlı Çalışma İşlemleri
 
+English version: [../../docs/bounded-runtime-operations.md](../../docs/bounded-runtime-operations.md)
+
 Bu sayfadaki yeni API'ler için 0.13.0 veya üzeri gerekir. Üretilmiş binding'leri
 yeniden derlemeden önce BOM, processor ve sağlayıcı starter'ını aynı sürümde tutun.
 Mevcut saklama biçimini değiştirmeden önce

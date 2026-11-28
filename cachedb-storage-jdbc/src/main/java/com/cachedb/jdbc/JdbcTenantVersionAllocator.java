@@ -229,7 +229,7 @@ public final class JdbcTenantVersionAllocator {
     private Status scanDurableIn(Connection c,Lease lease,int limit)throws SQLException {
         Row row=inventory(c,lease);if(row.complete)return status(row);
         String where=row.cursor.equals("-")?"":" WHERE fence_key>"+InitialSqlTokens.char64(dialect);
-        String sql=limited("fence_key,entity_version","cachedb_write_fence",where,"fence_key",limit);
+        String sql=limited("fence_key,entity_version","cachedb_write_fence",where,InitialSqlTokens.binaryOrder(dialect,"fence_key"),limit);
         long maximum=row.sql;String cursor=row.cursor;int count=0;
         try(var q=prepare(c,sql)){
             if(!row.cursor.equals("-"))q.setString(1,row.cursor);q.setFetchSize(128);

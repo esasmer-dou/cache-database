@@ -62,6 +62,8 @@ class InitialSqlSupplementContractTest {
         assertFalse(InitialSqlCleanupPlan.stores().stream().anyMatch(s->s.table().equals("cachedb_namespace_bootstrap")
                 ||s.table().equals("cachedb_tenant_allocator")||s.table().equals("cachedb_empty_activation")));
         assertTrue(InitialSqlCleanupPlan.stores().getFirst().deleteSelected(JdbcTenantPurgeDialect.MSSQL).contains("CAST(? AS VARCHAR(64))"));
+        assertTrue(InitialSqlCleanupPlan.stores().getFirst().selectFirst(JdbcTenantPurgeDialect.ORACLE).contains("ORDER BY page_no FETCH FIRST 1 ROWS ONLY"));
+        assertTrue(InitialSqlCleanupPlan.stores().getFirst().selectOperation(JdbcTenantPurgeDialect.ORACLE, true).contains("ORDER BY NLSSORT(operation_id,'NLS_SORT=BINARY') FETCH FIRST 1 ROWS ONLY"));
     }
     private static List<Object> activationValues(com.reactor.cachedb.core.protection.InitialTenantBootstrap.Activation a){
         var r=a.range();

@@ -1,5 +1,7 @@
 # Encrypted Storage Boundaries
 
+Turkish version: [../tr/docs/sifreli-depolama.md](../tr/docs/sifreli-depolama.md)
+
 ## Configuration
 
 Supply a key provider explicitly. No default key is generated, loaded from a

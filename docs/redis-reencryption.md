@@ -1,5 +1,7 @@
 # Bounded Redis Resident Re-encryption
 
+Turkish version: [../tr/docs/redis-yeniden-sifreleme.md](../tr/docs/redis-yeniden-sifreleme.md)
+
 AES rotation changes the current key; it does not rewrite previously stored values.
 `RedisReencryptionRunner<T, ID>` performs an explicit, resumable maintenance pass over
 Redis entity payloads. Reads use the bound codec's known old keys; replacement values

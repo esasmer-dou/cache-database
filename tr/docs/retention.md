@@ -1,5 +1,7 @@
 # Sınırlı Saklama Süresi
 
+English version: [../../docs/retention.md](../../docs/retention.md)
+
 `RetentionSweeper`, kayıtlı saklama hedeflerinde sonlu yönetim turları yürütür.
 Yerel Redis uygulaması olan `RedisRetentionAdapter`, sıralı ZSET penceresi başına en çok 128 aday
 seçer; çağrı başına en çok 10.000 adayı inceler. Zamanlayıcı, iş parçacığı havuzu veya SQL bağlantısı oluşturmaz.

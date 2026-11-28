@@ -1,25 +1,17 @@
-# CacheDB 0.19.0 Geçişi - UNRELEASED
+# CacheDB 0.19.0'a Geçiş
 
-[English](../../docs/upgrading-to-0.19.md) | [Taslak sürüm notları](releases/v0.19.0.md)
+[English](../../docs/upgrading-to-0.19.md) | [Sürüm notları](releases/v0.19.0.md)
 
-**Yayımlanmamış UNRELEASED geçiş taslağıdır. Sınırlı F3 aday kabulü tamamdır; nihai paket eşleştirmesi,
-genel kabul ve özel depodan kanıt aktarımı BEKLEMEDEDİR. Üretime geçiş onayı veya 0.19.0 paketlerinin
-yayım kanıtı değildir.**
-Bir özelliği yalnızca sınıfları derleniyor diye etkinleştirmeyin. Önce nihai ve birbiriyle uyumlu
-paketler, sağlayıcı/topoloji kanıtı ve özelliğe özgü geçiş sözleşmesi onaylanmalıdır.
+**0.19.0, 14 Kasım 2026'da yayımlandı.** Birbiriyle uyumlu modülleri
+[sürüm sayfasından](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.0)
+veya herkese açık Maven deposundan edinin. Paketin yayımlanması, uygulamanızın üretime geçiş onayı değildir.
+Bir özelliği etkinleştirmeden önce geçiş koşullarını; uygulamanızın veritabanı, altyapı,
+geri yükleme ve geri dönüş gereksinimleriyle birlikte doğrulayın. Paket kurulumu için özel kanıt aktarımı gerekmez.
 
-10 Kasım 2026 tarihli `long-acceptance-20261110e` adayı F3 188/188 ve bildirilen dört özelliklik örnek
-kapsamını geçti: PostgreSQL/MSSQL/Oracle üzerinde dokuz hücre, 141 Java testi ve 381 HTTP doğrulaması
-(hata/skip sıfır). [Aday özetlerini ve kabul sınırını](releases/v0.19.0.md#sınırlı-aday-kabulü) inceleyin.
-Bu sonuç; ana HTTP senaryoları, genel özellik kabulü veya uygulamanın mevcut veriyi korumaya alma onayı değildir.
-Yalnız ham COUNT/FACET için zorunlu iki kat işlem hacmi hedefi (`rawT4target`), 9 Kasım 2026 tarihli
-açık kullanıcı kararıyla kaldırıldı: PASS / KABUL İSTİSNASI, sayısal başarı değil. Geçmiş başarısızlıklar;
-doğruluk, yalıtım, sınırlar, nihai paket regresyonları ve diğer performans koşulları korunur.
-
-Native-thread fixture hatası, sahipsiz kalan BusyBox timeout readiness watchdog'ları yerine fork-free
-TCP readiness kullanılarak giderildi; NPROC 256/256 yükseltilmedi. Kimlik doğrulamalı Service PING
-zorunludur; yalnız TCP readiness Redis kabulü değildir. E'nin `target` dışına rapor yazma hatası korunur;
-bağımsız doğrulama, değişmez kanıtları testleri tekrarlamadan kabul etti.
+Ham COUNT/FACET için ölçülmüş iki kat işlem hacmi garantisi yoktur. Doğruluk,
+tenant yalıtımı ve işlem sınırları korunur. Belirli bir güncellik aralığını kabul eden,
+yoğun kullanılan paneller için açık yenileme kullanan ayrı
+[COUNT/FACET özet modelini](count-facet-read-model.md) değerlendirin.
 
 ## 1. Java Araç Zincirini Yükseltin
 
@@ -44,19 +36,17 @@ CacheDB'nin asenkron, yenileme ve geçersizleştirme yürütücülerinin kendile
 vardır. `spring.threads.virtual.enabled`, Spring davranışını ayarlar; CacheDB kabul sınırlarını kaldırmaz
 ve bu sanal thread'leri kapatmaz. Sanal thread, sınırsız bağlantı veya CPU bütçesi değildir.
 JVM üreticisine özgü ayarları ayrı değerlendirin: HotSpot ZGC seçenekleri OpenJ9'a taşınamaz;
-bu taslak herhangi bir çöp toplayıcının performans üstünlüğünü kanıtlamaz.
+bu sürüm herhangi bir çöp toplayıcının performans üstünlüğünü kanıtlamaz.
 
 ## 2. Paketleri Ve Çalışma Zamanı Seçeneklerini Eşitleyin
 
-Yayım onayından sonra BOM, annotation'lar, processor, seçili sağlayıcı starter'ı, worker'lar ve isteğe
-bağlı modüller aynı onaylı sürümde olmalıdır. Yalnız seçili SQL sağlayıcısını ve JDBC sürücüsünü kullanın;
+BOM, annotation'lar, processor, seçili sağlayıcı starter'ı, worker'lar ve isteğe
+bağlı modüller yayımlanmış 0.19.0 sürümünde olmalıdır. Yalnız seçili SQL sağlayıcısını ve JDBC sürücüsünü kullanın;
 başka sağlayıcıya sessiz geçiş yoktur. İsteğe bağlı `cachedb-reactor` ve `cachedb-spring-data`, core'un
-zorunlu bağımlılığı olmaz. Örneklerinin bulunması, paketlerin bugün yayımlanmış olduğu anlamına gelmez.
+zorunlu bağımlılığı olmaz. Her iki modülün de eşleşen 0.19.0 paketleri yayımlanmıştır.
 
-Mevcut 0.18.1 hızlı başlangıç koordinatları ve indirme başvuruları o sürümün örnekleri olarak korunur;
-0.19.0'ın erişilebilir olduğunu kanıtlamaz. Bağımlılık sürümünü değiştirmeden önce gerçek yayım
-bildirimini ve sağlama toplamlarını doğrulayın. Henüz oluşmamış indirme adresi uydurmayın veya eski
-adayın JAR'ını nihai paket yerine kullanmayın.
+Eski 0.18.1 koordinatları yalnız o sürümü anlatır. Yükseltirken yayımlanmış 0.19.0
+paket listesini ve sağlama toplamlarını kullanın; eski aday JAR'ını yeniden etiketlemeyin.
 
 Yeni seçenekler değişmez `CacheRuntimeOptions` üzerinden; `builder()` / `toBuilder()`,
 `CacheDatabase(..., baseConfig, options)` veya Spring çalışma zamanı seçenekleri entegrasyonuyla verilir.
@@ -73,8 +63,8 @@ oluşturmayın ve mevcut izleme bağlamı taşıyıcısını değiştirmeyin.
 | Gözlem | Core etkisiz; Spring uyarlayıcısı registry/ayarlara bağlı | Sınırlı işleyici/dışa aktarıcı ve izinli, düşük çeşitlilikte etiketler kullanın. `cachedb.observation.enabled=false` otomatik yapılandırmayı kapatır. |
 | Sıralı bileşik indeksler | Açık `sortBy` tanımı ve üretilmiş sözleşmeler | Bütün yazıcıları güncelleyin, indeksi yeniden kurun, kapsamı/skor alanını doğrulayın; kesin ve sınırlı geri dönüş ile tipli koşulları koruyun. |
 | Spring Data | İsteğe bağlı modül ve üretilen repository | Etkin sorgu kapasitesini bildirin/devredin, Pageable/Limit kullanın, toplu sahiplik ve kısmi hata davranışını doğrulayın. |
-| Spring Cache | `cachedb.spring-cache.enabled=true`, `@EnableCaching`, tanımlı önbellekler | Sonlu TTL/değer/L1/yükleme bütçeleri, kiracı kapsamı ve açık değer codec'leri; annotation sonuçları yalnız eşzamanlı olabilir. |
-| Şifreleme / saklama süresi / kiracı temizleme | Açık annotation, çalışma zamanı ve şema kaydı | Önce anahtarlar ve uyumlu veri; sonra kaynak kapsamı, tüm katılımcılar ve güvenli devreye alma. Onaylı geçiş olmadan eski veride korumayı açmayın. |
+| Spring Cache | `cachedb.spring-cache.enabled=true`, `@EnableCaching`, tanımlı önbellekler | Sonlu TTL/değer/L1/yükleme bütçeleri, kiracı kapsamı ve açık değer codec'leri; annotation sonuçları yalnız eşzamanlı olabilir (`CompletableFuture` ve reaktif `@Cacheable` dönüşleri `sync=true` olsa bile `Cache.retrieve` üzerinden kaynak çağrılmadan reddedilir). Uygulamada özel `CachingConfigurer` bean'i varsa `cacheDbKeyGenerator` açıkça bağlanmalıdır (`@CacheConfig(keyGenerator = "cacheDbKeyGenerator")` veya `CachingConfigurer#keyGenerator()`); dolu `SimpleKey` reflection kullanılmadan reddedilir. |
+| Şifreleme / saklama süresi / kiracı temizleme | Açık annotation, çalışma zamanı ve şema kaydı | Önce anahtarlar ve uyumlu veri; `@CacheEncrypted` türlerinde kimlik, namespace ve kolon adları `|`, C0 denetim karakteri veya DEL içeremez; kaynak kapsamı, tüm katılımcılar ve güvenli devreye alma incelenmelidir. Onaylı geçiş olmadan eski veride korumayı açmayın. |
 
 Kesin sınırlar için [tekil okuma](redis-read-coalescing.md), [yerel asenkron](redis-native-async.md),
 [takip yapılandırması](yakin-onbellek-izleme-yapilandirmasi.md), [gözlem](cache-gozlemlenebilirlik.md),
@@ -125,7 +115,7 @@ Daralan indekste sayfalayarak silmek, geniş SQL sahiplik taraması veya N+1 sah
 
 ## 6. Korunan Erişimi Doğrulamadan Açmayın
 
-Mevcut üretim verisini kiracı nesli korumasına alma süreci bu taslakta hâlâ beklemededir. Annotation,
+Mevcut üretim verisini kiracı nesli korumasına alma süreci uygulamanıza özel planlama gerektirir. Annotation,
 yapılandırılmış producer veya başarılı bileşen testi, doğrulanmış nesli açmaz. Testlerdeki sahiplik
 işareti ya da nesil/sürüm aralığı hazırlama adımlarını üretime kopyalamayın.
 
@@ -145,15 +135,21 @@ erişimi kapalı tutun.
 
 Şifreleme için kayıttan önce onaylı `CacheKeyProvider` sağlayın; dönüşüm boyunca gerekli eski okuma
 anahtarlarını tutun. Sınırlı veri geçişini ve yeniden indekslemeyi ayrı planlayın. Şifreli olarak
-işaretlenen eski düz metin reddedilir; kendiliğinden taşınmaz. REDIS_ONLY SQL'de düz metin bırakır;
+işaretlenen eski düz metin reddedilir; kendiliğinden taşınmaz. Kimlik doğrulamalı AAD çerçevesi
+`namespace|id|column` biçiminde kurulduğundan `@CacheEncrypted` kullanan entity kimlikleri, namespace
+ve kolon adları `|` karakteri, C0 denetim karakterleri veya DEL içeremez; şifrelemeyi açmadan önce `|`
+ayraçlı bileşik String kimlikleri dönüştürün. REDIS_ONLY SQL'de düz metin bırakır;
 REDIS_AND_SOURCE uyumlu metin kolonları ve onaylı kaynak codec/loader'ları ister. Kör indeksler eşitlik
 ilişkilerini açığa çıkarır. Aralık, sıralama, serbest SQL ve desteklenmeyen kaynak davranışı reddedilir.
 Şifreli imleç/filtre sözleşmesini anahtarsız özetle aşmayın; imleci yetki kanıtı saymayın.
 
 Koruma; seçili sağlayıcının `V019__tenant_protection.sql`, `V019_1__purge_facade.sql` ve
 `V019_2__purge_list_scan_kind.sql` dosyalarının uygulamanın geçiş sistemiyle sırayla kurulmasını ister;
-çalışma zamanı DDL çalıştırmaz. INITIAL için ayrıca sırasıyla `V019_3__source_owner_onboarding.sql`,
-`V019_4__initial_source_bootstrap.sql` ve `V019_5__namespace_bootstrap_once.sql` gerekir.
+çalışma zamanı DDL çalıştırmaz. Sahiplik envanteri ve INITIAL ilk doldurma için sırasıyla
+`V019_3__source_owner_onboarding.sql`, `V019_4__initial_source_bootstrap.sql` ve
+`V019_5__namespace_bootstrap_once.sql`; açık EMPTY yeniden açılışı ile sınırlı yeni kimlik/sürüm aralığı
+tahsisi için ise `V019_6__empty_tenant_activation.sql` ve `V019_7__fresh_identity_allocator.sql` gerekir
+(`V019` .. `V019_7` tam sırayla).
 Şema geçişleri tek başına sahiplik envanteri, özgün nesil damgası,
 güvenli sürüm aralığı kurtarması veya dağıtık okuma/doldurma kapanışı sağlamaz. Koruma kapanışı gerçek
 JDBC iş transaction'larını çevrelemelidir; bütün yazıcılar, yeniden oynatma kaynakları, okumalar ve
@@ -197,4 +193,4 @@ rehberlerini izleyin. Bunlar hukuki uyumluluk sertifikası veya onaylı eski ver
   protokolü etkinse eski Function kitaplığını tutmak, eski binary'lerin yeniden yazabileceğini kanıtlamaz.
 
 [Yayım onayını](release-checklist.md), sağlama toplamlarını ve iki dildeki belgeleri uyumlu tutun.
-Bütün zorunlu kapılar kapanana kadar UNRELEASED etiketini koruyun; üretime hazır olunduğunu duyurmayın.
+Paketin kullanılabilirliğini ve uygulamanın üretime hazır oluşunu ayrı değerlendirin.

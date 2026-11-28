@@ -1,5 +1,7 @@
 # Production Olgunluğu
 
+English version: [../../docs/production-readiness-report.md](../../docs/production-readiness-report.md)
+
 CacheDB'nin güncel olgunluk ölçütleri ve yayına çıkma kararı
 [Production Olgunluğu](production-olgunlugu.md) belgesinde tutulur.
 

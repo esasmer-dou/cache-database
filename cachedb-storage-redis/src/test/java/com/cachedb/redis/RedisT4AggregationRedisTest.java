@@ -103,16 +103,24 @@ class RedisT4AggregationRedisTest {
         void seed(List<Row> rows) {
             indexes.reindexBatch(rows);
             cleanup.add(keys.indexAllKey("t4_rows"));
-            for (Row row : rows) {
-                redis.set(entity(row.id()), CODEC.toRedisValue(row));
-                redis.set(owner(row.id()), row.tenant());
-                cleanup.add(entity(row.id())); cleanup.add(owner(row.id()));
-                cleanup.add(tombstone(row.id())); cleanup.add(keys.indexMetaKey("t4_rows", row.id()));
-                for (var column : CODEC.toColumns(row).entrySet()) {
-                    String raw = column.getValue() == null ? "__NULL__" : column.getValue().toString();
-                    cleanup.add(keys.indexExactKey("t4_rows", column.getKey(), RedisIndexKeySpace.encodeKeyPart(raw)));
-                    cleanup.add(keys.indexSortKey("t4_rows", column.getKey()));
+            try (var pipeline = redis.pipelined()) {
+                int pending = 0;
+                for (Row row : rows) {
+                    pipeline.set(entity(row.id()), CODEC.toRedisValue(row));
+                    pipeline.set(owner(row.id()), row.tenant());
+                    cleanup.add(entity(row.id())); cleanup.add(owner(row.id()));
+                    cleanup.add(tombstone(row.id())); cleanup.add(keys.indexMetaKey("t4_rows", row.id()));
+                    for (var column : CODEC.toColumns(row).entrySet()) {
+                        String raw = column.getValue() == null ? "__NULL__" : column.getValue().toString();
+                        cleanup.add(keys.indexExactKey("t4_rows", column.getKey(), RedisIndexKeySpace.encodeKeyPart(raw)));
+                        cleanup.add(keys.indexSortKey("t4_rows", column.getKey()));
+                    }
+                    if (++pending == 512) {
+                        pipeline.sync();
+                        pending = 0;
+                    }
                 }
+                if (pending > 0) pipeline.sync();
             }
         }
         String entity(long id) { return keys.entityKey("t4_rows", id); }
@@ -129,7 +137,13 @@ class RedisT4AggregationRedisTest {
                     null, null, RelationConfig.defaults(), QueryIndexConfig.defaults(), null, PageCacheConfig.defaults(),
                     ReadShapeGuardrailConfig.defaults(), pages, new QueryEvaluator(), manager, null, client, null, null);
         }
-        public void close() { for (String key : cleanup) redis.unlink(key); }
+        public void close() {
+            if (cleanup.isEmpty()) return;
+            var all = new ArrayList<>(cleanup);
+            for (int start = 0; start < all.size(); start += 512) {
+                redis.unlink(all.subList(start, Math.min(all.size(), start + 512)).toArray(String[]::new));
+            }
+        }
     }
 
     private static Row row(long id, String category, String amount, String label) {

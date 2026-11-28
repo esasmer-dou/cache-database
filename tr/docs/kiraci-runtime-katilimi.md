@@ -1,5 +1,7 @@
 # Açık Kiracı Çalışma Zamanı Kaydı
 
+English version: [../../docs/tenant-runtime-enrollment.md](../../docs/tenant-runtime-enrollment.md)
+
 Bu kayıt, gerçek `CacheDatabase` üreticilerini, okumalarını ve yerel önbelleklerini açıkça
 onaylanmış bir dağıtım listesine bağlar. Uygulamanın tamamında kişisel veri keşfi veya
 kaynak sahipliği hazırlığı yapmaz. İlk desteklenen profil, `CLIENT_ONLY` ve `REDIS_ONLY`

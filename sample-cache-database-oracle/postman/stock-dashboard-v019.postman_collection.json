@@ -1,0 +1,248 @@
+{
+  "info": {
+    "name": "CacheDB 0.19.1 oracle stock dashboard",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Explicit SQL refresh and tenant-isolated Redis COUNT/FACET inspection. Disposable demo only. Run refresh then fresh immediately; no automatic retries."
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8093"
+    },
+    {
+      "key": "tenantAToken",
+      "value": "demo-shop-a"
+    },
+    {
+      "key": "tenantBToken",
+      "value": "demo-shop-b"
+    },
+    {
+      "key": "supplierToken",
+      "value": "demo-supplier"
+    }
+  ],
+  "item": [
+    {
+      "name": "Inspect tenant A",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantAToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Dashboard contract\", function () { pm.expect(pm.response.json()).to.have.property('status'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Refresh tenant A from SQL",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantAToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard/refresh"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Dashboard contract\", function () { pm.expect(pm.response.json().status).to.eql('PUBLISHED'); pm.expect(pm.response.json().snapshot.values.count).to.be.at.least(0); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Require fresh tenant A",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantAToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard/fresh"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Dashboard contract\", function () { pm.expect(pm.response.json().status).to.eql('FRESH'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Inspect tenant B independently",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantBToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Dashboard contract\", function () { pm.expect(['MISSING','FRESH','STALE']).to.include(pm.response.json().status); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Refresh tenant B from SQL",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantBToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard/refresh"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Dashboard contract\", function () { pm.expect(pm.response.json().status).to.eql('PUBLISHED'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Require fresh tenant B",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantBToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard/fresh"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Dashboard contract\", function () { pm.expect(pm.response.json().status).to.eql('FRESH'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject anonymous reader",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(401); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject supplier credential",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{supplierToken}}"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard/refresh"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject causal token",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{tenantAToken}}"
+          },
+          {
+            "key": "X-CacheDB-Causal",
+            "value": "required"
+          }
+        ],
+        "url": "{{baseUrl}}/api/examples/v019/stock-dashboard"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Expected HTTP status\", function () { pm.response.to.have.status(409); });"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
