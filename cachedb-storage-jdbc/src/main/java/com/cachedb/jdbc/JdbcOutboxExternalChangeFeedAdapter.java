@@ -103,8 +103,12 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
                 int accepted = 0;
                 boolean ensuredCheckpoint = false;
                 try {
-                    connection.setAutoCommit(false);
-                    connection.setTransactionIsolation(transactionIsolation);
+                    if (previousAutoCommit) {
+                        connection.setAutoCommit(false);
+                    }
+                    if (previousIsolation != transactionIsolation) {
+                        connection.setTransactionIsolation(transactionIsolation);
+                    }
                     ensuredCheckpoint = ensureCheckpoint(connection);
                     checkpoint = readCheckpointForUpdate(connection);
                     List<OutboxRow> rows = readBatch(connection, checkpoint);
@@ -301,9 +305,10 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
         try (PreparedStatement statement =
                 connection.prepareStatement(dialect.readBatchSql(mapping, batchSize, partition))) {
             statement.setQueryTimeout(30);
+            statement.setFetchSize(Math.min(batchSize, 1_000));
             dialect.bindReadBatch(statement, checkpoint, batchSize);
             try (ResultSet resultSet = statement.executeQuery()) {
-                ArrayList<OutboxRow> rows = new ArrayList<>();
+                ArrayList<OutboxRow> rows = new ArrayList<>(Math.min(batchSize, 128));
                 while (resultSet.next()) {
                     long id = resultSet.getLong(1);
                     rows.add(

@@ -52,16 +52,33 @@ public final class JsonValues {
     }
 
     private static void boundedExponent(String value, JsonCodecLimits limits) throws IOException {
-        int start = Math.max(value.indexOf('e'), value.indexOf('E'));
-        if (start < 0) return;
+        int len = value.length();
+        int expStart = -1;
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (c == 'e' || c == 'E') {
+                expStart = i;
+                break;
+            }
+        }
+        if (expStart < 0) return;
         int magnitude = 0;
-        for (int i = start + 1; i < value.length(); i++) {
+        for (int i = expStart + 1; i < len; i++) {
             char c = value.charAt(i);
             if (c == '+' || c == '-') continue;
             magnitude = magnitude * 10 + c - '0';
             if (magnitude > limits.maxNumberDigits())
                 throw new IOException("JSON exponent budget exceeded");
         }
+    }
+
+    private static boolean isSimpleIntegerToken(String value) {
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (c == '.' || c == 'e' || c == 'E') return false;
+        }
+        return true;
     }
 
     public static BigDecimal decimal(JsonReader reader, JsonCodecLimits limits) throws IOException {
@@ -74,7 +91,7 @@ public final class JsonValues {
         String value = number(reader, limits);
         if (value == null) return null;
         // Do not expand an attacker-controlled decimal exponent into an unbounded integer.
-        if (value.indexOf('.') >= 0 || value.indexOf('e') >= 0 || value.indexOf('E') >= 0)
+        if (!isSimpleIntegerToken(value))
             throw new IOException("BigInteger requires an integer JSON token");
         return new BigInteger(value);
     }
@@ -83,14 +100,14 @@ public final class JsonValues {
         String value = number(reader, limits);
         return value == null
                 ? null
-                : fractional(value) ? new BigDecimal(value).longValueExact() : Long.valueOf(value);
+                : !isSimpleIntegerToken(value) ? new BigDecimal(value).longValueExact() : Long.valueOf(value);
     }
 
     public static Integer integer(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         return value == null
                 ? null
-                : fractional(value)
+                : !isSimpleIntegerToken(value)
                         ? new BigDecimal(value).intValueExact()
                         : Integer.valueOf(value);
     }
@@ -98,7 +115,7 @@ public final class JsonValues {
     public static Short shortValue(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         if (value == null) return null;
-        if (fractional(value)) return new BigDecimal(value).shortValueExact();
+        if (!isSimpleIntegerToken(value)) return new BigDecimal(value).shortValueExact();
         int parsed = Integer.parseInt(value);
         if (parsed < Short.MIN_VALUE || parsed > Short.MAX_VALUE)
             throw new ArithmeticException("Short overflow");
@@ -108,7 +125,7 @@ public final class JsonValues {
     public static Byte byteValue(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         if (value == null) return null;
-        if (fractional(value)) return new BigDecimal(value).byteValueExact();
+        if (!isSimpleIntegerToken(value)) return new BigDecimal(value).byteValueExact();
         int parsed = Integer.parseInt(value);
         if (parsed < Byte.MIN_VALUE || parsed > Byte.MAX_VALUE)
             throw new ArithmeticException("Byte overflow");
@@ -118,19 +135,19 @@ public final class JsonValues {
     public static int intPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         if (value == null) return 0;
-        return fractional(value) ? new BigDecimal(value).intValueExact() : Integer.parseInt(value);
+        return !isSimpleIntegerToken(value) ? new BigDecimal(value).intValueExact() : Integer.parseInt(value);
     }
 
     public static long longPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         if (value == null) return 0L;
-        return fractional(value) ? new BigDecimal(value).longValueExact() : Long.parseLong(value);
+        return !isSimpleIntegerToken(value) ? new BigDecimal(value).longValueExact() : Long.parseLong(value);
     }
 
     public static short shortPrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         if (value == null) return 0;
-        if (fractional(value)) return new BigDecimal(value).shortValueExact();
+        if (!isSimpleIntegerToken(value)) return new BigDecimal(value).shortValueExact();
         int parsed = Integer.parseInt(value);
         if (parsed < Short.MIN_VALUE || parsed > Short.MAX_VALUE)
             throw new ArithmeticException("Short overflow");
@@ -140,7 +157,7 @@ public final class JsonValues {
     public static byte bytePrimitive(JsonReader reader, JsonCodecLimits limits) throws IOException {
         String value = number(reader, limits);
         if (value == null) return 0;
-        if (fractional(value)) return new BigDecimal(value).byteValueExact();
+        if (!isSimpleIntegerToken(value)) return new BigDecimal(value).byteValueExact();
         int parsed = Integer.parseInt(value);
         if (parsed < Byte.MIN_VALUE || parsed > Byte.MAX_VALUE)
             throw new ArithmeticException("Byte overflow");

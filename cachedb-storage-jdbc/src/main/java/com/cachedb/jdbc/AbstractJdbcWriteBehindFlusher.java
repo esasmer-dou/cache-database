@@ -428,43 +428,74 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         return end;
     }
 
+    private static final java.util.regex.Pattern QUALIFIED_IDENT =
+            java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){0,2}");
+    private static final java.util.regex.Pattern SIMPLE_IDENT =
+            java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+
     protected static boolean sameWriteShape(QueuedWriteOperation left, QueuedWriteOperation right) {
-        return left.type() == right.type()
-                && Objects.equals(left.entityName(), right.entityName())
-                && Objects.equals(left.tableName(), right.tableName())
-                && Objects.equals(left.idColumn(), right.idColumn())
-                && Objects.equals(left.versionColumn(), right.versionColumn())
-                && Objects.equals(left.deletedColumn(), right.deletedColumn())
-                && new ArrayList<>(left.columns().keySet()).equals(new ArrayList<>(right.columns().keySet()));
+        if (left == right) {
+            return true;
+        }
+        if (left.type() != right.type()
+                || !Objects.equals(left.entityName(), right.entityName())
+                || !Objects.equals(left.tableName(), right.tableName())
+                || !Objects.equals(left.idColumn(), right.idColumn())
+                || !Objects.equals(left.versionColumn(), right.versionColumn())
+                || !Objects.equals(left.deletedColumn(), right.deletedColumn())) {
+            return false;
+        }
+        var leftKeys = left.columns().keySet();
+        var rightKeys = right.columns().keySet();
+        if (leftKeys.size() != rightKeys.size()) {
+            return false;
+        }
+        var leftIt = leftKeys.iterator();
+        var rightIt = rightKeys.iterator();
+        while (leftIt.hasNext()) {
+            if (!Objects.equals(leftIt.next(), rightIt.next())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     protected final void patchBatch(Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
         if (operations.isEmpty()) return;
         QueuedWriteOperation operation = operations.get(0);
-        var changes = new ArrayList<>(operation.columns().entrySet());
-        changes.removeIf(entry -> entry.getKey().equals(operation.idColumn()) || entry.getKey().equals(operation.versionColumn()));
-        if (changes.isEmpty()) throw new IllegalArgumentException("PATCH has no changed columns");
+        ArrayList<String> changeColumns = new ArrayList<>(operation.columns().size());
+        for (String key : operation.columns().keySet()) {
+            if (!key.equals(operation.idColumn()) && !key.equals(operation.versionColumn())) {
+                changeColumns.add(key);
+            }
+        }
+        if (changeColumns.isEmpty()) throw new IllegalArgumentException("PATCH has no changed columns");
         String table = checkedIdentifier(operation.tableName(), true);
         String version = checkedIdentifier(operation.versionColumn(), false);
         String id = checkedIdentifier(operation.idColumn(), false);
         var sql = new StringBuilder("UPDATE ").append(table).append(" SET ");
-        for (var change : changes) {
-            if (change.getKey().equals(operation.deletedColumn()))
+        for (String changeCol : changeColumns) {
+            if (changeCol.equals(operation.deletedColumn()))
                 throw new IllegalArgumentException("PATCH cannot change the deletion marker");
-            sql.append(checkedIdentifier(change.getKey(), false)).append("=?,");
+            sql.append(checkedIdentifier(changeCol, false)).append("=?,");
         }
         sql.append(version).append("=? WHERE ").append(id).append("=? AND (")
                 .append(version).append(" IS NULL OR ").append(version).append("<=?)");
+        String[] changeTypes = new String[changeColumns.size()];
+        for (int i = 0; i < changeColumns.size(); i++) {
+            changeTypes[i] = JdbcWriteBehindSupport.columnType(entityRegistry, operation, changeColumns.get(i));
+        }
+        String idType = JdbcWriteBehindSupport.columnType(entityRegistry, operation, operation.idColumn());
         try (var statement = connection.prepareStatement(sql.toString())) {
             statement.setQueryTimeout(statementTimeoutSeconds);
             for (QueuedWriteOperation member : operations) {
                 if (!sameWriteShape(operation, member)) throw new IllegalArgumentException("Mixed PATCH shapes");
                 int index = 1;
-                for (var change : changes)
-                    bindPatchValue(statement, index++, member.columns().get(change.getKey()),
-                            JdbcWriteBehindSupport.columnType(entityRegistry, member, change.getKey()));
+                for (int i = 0; i < changeColumns.size(); i++) {
+                    bindPatchValue(statement, index++, member.columns().get(changeColumns.get(i)), changeTypes[i]);
+                }
                 statement.setLong(index++, member.version());
-                bindPatchValue(statement, index++, member.id(), JdbcWriteBehindSupport.columnType(entityRegistry, member, member.idColumn()));
+                bindPatchValue(statement, index++, member.id(), idType);
                 statement.setLong(index, member.version());
                 statement.addBatch();
             }
@@ -474,15 +505,13 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     }
 
     protected void bindPatchValue(java.sql.PreparedStatement statement, int index, String value, String type) throws SQLException {
-        Object converted = JdbcWriteBehindSupport.convertValue(value, type == null ? "java.lang.String" : type);
-        if (converted instanceof java.time.Instant instant) converted = java.sql.Timestamp.from(instant);
-        else if (converted instanceof java.time.LocalDateTime local) converted = java.sql.Timestamp.valueOf(local);
-        else if (converted instanceof java.time.LocalDate local) converted = java.sql.Date.valueOf(local);
-        statement.setObject(index, converted);
+        JdbcWriteBehindSupport.ColumnKind kind =
+                JdbcWriteBehindSupport.ColumnKind.fromTypeName(type == null ? "java.lang.String" : type);
+        JdbcWriteBehindSupport.bindTypedValue(statement, index, value, kind);
     }
 
     private static String checkedIdentifier(String value, boolean qualified) {
-        if (value == null || !value.matches(qualified ? "[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){0,2}" : "[A-Za-z_][A-Za-z0-9_]*"))
+        if (value == null || !(qualified ? QUALIFIED_IDENT : SIMPLE_IDENT).matcher(value).matches())
             throw new IllegalArgumentException("Invalid SQL identifier for PATCH");
         return value;
     }

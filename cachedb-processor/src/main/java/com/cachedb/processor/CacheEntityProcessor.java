@@ -3125,13 +3125,19 @@ public final class CacheEntityProcessor extends AbstractProcessor {
     }
 
     private String binaryReadExpression(FieldModel field, int ordinal, String readerVar) {
+        return binaryReadExpression(field, ordinal, readerVar, false);
+    }
+
+    private String binaryReadExpression(FieldModel field, int ordinal, String readerVar, boolean useEnumCache) {
         if (field.codecTypeName() != null) {
             String rawVar = readerVar + ".readString(" + ordinal + ")";
             return "!" + readerVar + ".isPresent(" + ordinal + ") ? " + defaultFieldLiteral(field.typeName())
                     + " : " + field.fieldName().toUpperCase() + "_CODEC.decode(" + rawVar + ")";
         }
         if (field.enumType()) {
-            return readerVar + ".readEnum(" + ordinal + ", " + field.typeName() + ".class)";
+            return useEnumCache
+                    ? readerVar + ".readEnum(" + ordinal + ", ENUM_VALUES_" + ordinal + ")"
+                    : readerVar + ".readEnum(" + ordinal + ", " + field.typeName() + ".class)";
         }
         return switch (field.typeName()) {
             case "boolean" -> readerVar + ".readPrimitiveBoolean(" + ordinal + ")";
@@ -3184,6 +3190,13 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         }
         int fieldCount = model.persistedFields().size();
         builder.append("    private static final class Codec implements EntityCodec<").append(model.simpleName()).append("> {\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.enumType() && field.codecTypeName() == null) {
+                builder.append("        private static final ").append(field.typeName()).append("[] ENUM_VALUES_")
+                        .append(i).append(" = ").append(field.typeName()).append(".values();\n");
+            }
+        }
         renderColumnAccessor(builder, model);
         builder.append("        @Override\n")
                 .append("        public boolean binaryWireCodec() { return true; }\n\n")
@@ -3206,7 +3219,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             for (int i = 0; i < fieldCount; i++) {
                 FieldModel field = model.persistedFields().get(i);
                 builder.append("            ").append(field.typeName()).append(" val").append(i).append(" = ")
-                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, i, "reader", true)).append(";\n");
             }
             builder.append("            reader.finish();\n")
                     .append("            return new ").append(model.simpleName()).append("(");
@@ -3220,7 +3233,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             for (int i = 0; i < fieldCount; i++) {
                 FieldModel field = model.persistedFields().get(i);
                 builder.append("            entity.").append(field.fieldName()).append(" = ")
-                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, i, "reader", true)).append(";\n");
             }
             builder.append("            reader.finish();\n")
                     .append("            return entity;\n");
@@ -3245,7 +3258,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             for (int i = 0; i < fieldCount; i++) {
                 FieldModel field = model.persistedFields().get(i);
                 builder.append("            ").append(field.typeName()).append(" val").append(i).append(" = ")
-                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, i, "reader", true)).append(";\n");
             }
             builder.append("            reader.finish();\n")
                     .append("            return new ").append(model.simpleName()).append("(");
@@ -3259,7 +3272,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             for (int i = 0; i < fieldCount; i++) {
                 FieldModel field = model.persistedFields().get(i);
                 builder.append("            entity.").append(field.fieldName()).append(" = ")
-                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, i, "reader", true)).append(";\n");
             }
             builder.append("            reader.finish();\n")
                     .append("            return entity;\n");
@@ -3337,6 +3350,53 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             builder.append("            return entity;\n");
         }
         builder.append("        }\n\n");
+        if (!hasEncryption(model)) {
+            builder.append("        @Override\n");
+            builder.append("        public boolean directResultSetAccess() { return true; }\n\n");
+            builder.append("        @Override\n");
+            builder.append("        public int[] resolveResultSetOrdinals(String[] columnLabels) {\n");
+            builder.append("            int[] ordinals = new int[").append(fieldCount).append("];\n");
+            builder.append("            java.util.Arrays.fill(ordinals, -1);\n");
+            builder.append("            for (int i = 0; i < columnLabels.length; i++) {\n");
+            builder.append("                String label = columnLabels[i];\n");
+            builder.append("                if (label == null) continue;\n");
+            builder.append("                switch (label.toLowerCase(java.util.Locale.ROOT)) {\n");
+            for (int index = 0; index < fieldCount; index++) {
+                FieldModel field = model.persistedFields().get(index);
+                builder.append("                    case ")
+                        .append(javaStringLiteral(field.columnName().toLowerCase(java.util.Locale.ROOT)))
+                        .append(" -> { if (ordinals[").append(index).append("] < 0) ordinals[")
+                        .append(index).append("] = i + 1; }\n");
+            }
+            builder.append("                    default -> { }\n");
+            builder.append("                }\n");
+            builder.append("            }\n");
+            builder.append("            return ordinals;\n");
+            builder.append("        }\n\n");
+            builder.append("        @Override\n");
+            builder.append("        public ").append(model.simpleName())
+                    .append(" fromResultSet(java.sql.ResultSet rs, int[] ordinals) throws java.sql.SQLException {\n");
+            for (int index = 0; index < fieldCount; index++) {
+                FieldModel field = model.persistedFields().get(index);
+                builder.append(resultSetReadStatement(field, index));
+            }
+            if (model.recordType()) {
+                builder.append("            return new ").append(model.simpleName()).append("(");
+                for (int index = 0; index < fieldCount; index++) {
+                    if (index > 0) builder.append(", ");
+                    builder.append("rsVal").append(index);
+                }
+                builder.append(");\n");
+            } else {
+                builder.append("            ").append(model.simpleName()).append(" entity = new ").append(model.simpleName()).append("();\n");
+                for (int index = 0; index < fieldCount; index++) {
+                    FieldModel field = model.persistedFields().get(index);
+                    builder.append("            entity.").append(field.fieldName()).append(" = rsVal").append(index).append(";\n");
+                }
+                builder.append("            return entity;\n");
+            }
+            builder.append("        }\n\n");
+        }
         builder.append("        @Override\n");
         builder.append("        public Map<String, Object> toColumns(").append(model.simpleName()).append(" entity) {\n");
         builder.append("            LinkedHashMap<String, Object> columns = new LinkedHashMap<>(").append(fieldCount * 4 / 3 + 2).append(");\n");
@@ -4631,12 +4691,75 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         };
     }
 
+    private String resultSetReadStatement(FieldModel field, int index) {
+        String ord = "ordinals[" + index + "]";
+        String var = "rsVal" + index;
+        if (field.codecTypeName() != null || field.enumType()) {
+            String raw = "rsRaw" + index;
+            return "            Object " + raw + " = " + ord + " > 0 ? rs.getObject(" + ord + ") : null;\n"
+                    + "            " + field.typeName() + " " + var + " = " + fromColumnExpression(raw, field) + ";\n";
+        }
+        return switch (field.typeName()) {
+            case "java.lang.String" ->
+                    "            String " + var + " = " + ord + " > 0 ? rs.getString(" + ord + ") : null;\n";
+            case "int" ->
+                    "            int " + var + " = " + ord + " > 0 ? rs.getInt(" + ord + ") : 0;\n";
+            case "java.lang.Integer" ->
+                    "            Integer " + var + ";\n"
+                    + "            if (" + ord + " > 0) { int _v" + index + " = rs.getInt(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Integer.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "long" ->
+                    "            long " + var + " = " + ord + " > 0 ? rs.getLong(" + ord + ") : 0L;\n";
+            case "java.lang.Long" ->
+                    "            Long " + var + ";\n"
+                    + "            if (" + ord + " > 0) { long _v" + index + " = rs.getLong(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Long.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "double" ->
+                    "            double " + var + " = " + ord + " > 0 ? rs.getDouble(" + ord + ") : 0D;\n";
+            case "java.lang.Double" ->
+                    "            Double " + var + ";\n"
+                    + "            if (" + ord + " > 0) { double _v" + index + " = rs.getDouble(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Double.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "float" ->
+                    "            float " + var + " = " + ord + " > 0 ? rs.getFloat(" + ord + ") : 0F;\n";
+            case "java.lang.Float" ->
+                    "            Float " + var + ";\n"
+                    + "            if (" + ord + " > 0) { float _v" + index + " = rs.getFloat(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Float.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "short" ->
+                    "            short " + var + " = " + ord + " > 0 ? rs.getShort(" + ord + ") : (short) 0;\n";
+            case "java.lang.Short" ->
+                    "            Short " + var + ";\n"
+                    + "            if (" + ord + " > 0) { short _v" + index + " = rs.getShort(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Short.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "byte" ->
+                    "            byte " + var + " = " + ord + " > 0 ? rs.getByte(" + ord + ") : (byte) 0;\n";
+            case "java.lang.Byte" ->
+                    "            Byte " + var + ";\n"
+                    + "            if (" + ord + " > 0) { byte _v" + index + " = rs.getByte(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Byte.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "boolean" ->
+                    "            boolean " + var + " = " + ord + " > 0 && rs.getBoolean(" + ord + ");\n";
+            case "java.lang.Boolean" ->
+                    "            Boolean " + var + ";\n"
+                    + "            if (" + ord + " > 0) { boolean _v" + index + " = rs.getBoolean(" + ord + "); "
+                    + var + " = rs.wasNull() ? null : Boolean.valueOf(_v" + index + "); } else { " + var + " = null; }\n";
+            case "java.math.BigDecimal" ->
+                    "            java.math.BigDecimal " + var + " = " + ord + " > 0 ? rs.getBigDecimal(" + ord + ") : null;\n";
+            default -> {
+                String raw = "rsRaw" + index;
+                yield "            Object " + raw + " = " + ord + " > 0 ? rs.getObject(" + ord + ") : null;\n"
+                        + "            " + field.typeName() + " " + var + " = " + fromColumnExpression(raw, field) + ";\n";
+            }
+        };
+    }
+
     private String fromColumnExpression(String source, FieldModel field) {
         if (field.codecTypeName() != null) {
             return source + " == null ? null : " + field.fieldName().toUpperCase() + "_CODEC.decode(String.valueOf(" + source + "))";
         }
         if (field.enumType()) {
-            return source + " == null ? null : " + field.typeName() + ".valueOf(String.valueOf(" + source + "))";
+            return source + " instanceof " + field.typeName() + " enumVal ? enumVal : (" + source + " == null ? null : " + field.typeName() + ".valueOf(String.valueOf(" + source + ")))";
         }
         return switch (field.typeName()) {
             case "java.lang.String" -> source + " == null ? null : String.valueOf(" + source + ")";
@@ -4648,7 +4771,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             case "java.lang.Boolean" -> source + " instanceof Boolean bool ? bool : (" + source + " == null ? null : Boolean.valueOf(String.valueOf(" + source + ")))";
             case "double" -> source + " instanceof Number number ? number.doubleValue() : (" + source + " == null ? 0D : Double.parseDouble(String.valueOf(" + source + ")))";
             case "java.lang.Double" -> source + " instanceof Number number ? Double.valueOf(number.doubleValue()) : (" + source + " == null ? null : Double.valueOf(String.valueOf(" + source + ")))";
-             case "java.math.BigDecimal" -> source + " == null ? null : new java.math.BigDecimal(String.valueOf(" + source + "))";
+             case "java.math.BigDecimal" -> source + " instanceof java.math.BigDecimal bd ? bd : (" + source + " == null ? null : new java.math.BigDecimal(String.valueOf(" + source + ")))";
              case "java.util.UUID" -> source + " instanceof java.util.UUID uuid ? uuid : (" + source + " == null ? null : java.util.UUID.fromString(String.valueOf(" + source + ")))";
             case "float" -> source + " instanceof Number number ? number.floatValue() : (" + source + " == null ? 0F : Float.parseFloat(String.valueOf(" + source + ")))";
             case "java.lang.Float" -> source + " instanceof Number number ? Float.valueOf(number.floatValue()) : (" + source + " == null ? null : Float.valueOf(String.valueOf(" + source + ")))";

@@ -41,7 +41,7 @@ flowchart LR
 
 ## 5-Minute Quick Start
 
-CacheDB **0.19.3** requires **Java 21+** (applications still on Java 17 can use the `0.18.1` maintenance line). Packages are served directly from the public Maven repository — **no GitHub token, `settings.xml`, or local framework build is needed.**
+CacheDB **0.19.4** requires **Java 21+** (applications still on Java 17 can use the `0.18.1` maintenance line). Packages are served directly from the public Maven repository — **no GitHub token, `settings.xml`, or local framework build is needed.**
 
 ### 1. Add Maven Coordinates (`pom.xml`)
 
@@ -49,7 +49,7 @@ Import `cachedb-bom`, select your SQL provider starter, and register `cachedb-pr
 
 ```xml
 <properties>
-    <cachedb.version>0.19.3</cachedb.version>
+    <cachedb.version>0.19.4</cachedb.version>
 </properties>
 
 <dependencyManagement>
@@ -276,7 +276,7 @@ Full index: [**Documentation Map**](DOCUMENTATION_MAP.md)
 | **Performance & Indexing** | [Near Cache, Facets & Indexes](docs/near-cache-facets-indexes.md) · [Composite Range Indexes](docs/composite-range-indexes.md) · [COUNT/FACET Read Models](docs/count-facet-read-model.md) · [Redis Read Coalescing](docs/redis-read-coalescing.md) |
 | **Spring, Async & Security** | [Spring Boot Starter](docs/spring-boot-starter.md) · [Spring Data](docs/spring-data-migration.md) · [Spring Cache](docs/spring-cache.md) · [Async & Reactor](docs/async-reactor.md) · [Tenant Data Protection](docs/tenant-data-protection.md) |
 | **Migration & Operations** | [Migration Planner](docs/migration-planner.md) · [Production Tuning Guide](docs/production-tuning-guide.md) · [Tuning Parameters](docs/tuning-parameters.md) · [Production Certification](docs/production-certification.md) · [Observability & Tracing](docs/cache-observation.md) |
-| **Providers & Releases** | [Database Provider SPI](docs/database-provider-spi.md) · [Oracle Provider](docs/oracle-provider.md) · [Upgrading to 0.19](docs/upgrading-to-0.19.md) · [v0.19.3 Release Notes](docs/releases/v0.19.3.md) · [Release History](docs/release-history.md) |
+| **Providers & Releases** | [Database Provider SPI](docs/database-provider-spi.md) · [Oracle Provider](docs/oracle-provider.md) · [Upgrading to 0.19](docs/upgrading-to-0.19.md) · [v0.19.4 Release Notes](docs/releases/v0.19.4.md) · [Release History](docs/release-history.md) |
 
 ---
 

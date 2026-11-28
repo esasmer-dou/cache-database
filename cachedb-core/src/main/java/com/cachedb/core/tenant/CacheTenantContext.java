@@ -8,6 +8,8 @@ import java.util.function.Supplier;
 /** Explicit lexical ownership; never inheritable across executor threads. */
 public final class CacheTenantContext {
     private static final ThreadLocal<Scope> CURRENT = new ThreadLocal<>();
+    private static final Captured EMPTY = new Captured(null, false);
+    private static final Captured ADMIN = new Captured(null, true);
     private CacheTenantContext() {}
     private record Captured(String tenant, boolean administrative) {}
     public static Optional<String> currentTenant() {
@@ -20,10 +22,15 @@ public final class CacheTenantContext {
     }
     public static Scope withTenant(String tenant) { return bind(new Captured(checked(tenant), false)); }
     /** Masks ambient tenant AND administrative authority for a lexical bridge invocation. */
-    public static Scope empty() { return bind(new Captured(null, false)); }
+    public static Scope empty() { return bind(EMPTY); }
     /** Trusted maintenance entry point; never derive this permission from request data. */
-    public static Scope administrative() { return bind(new Captured(null, true)); }
-    private static Captured capture() { return new Captured(currentTenant().orElse(null), isAdministrative()); }
+    public static Scope administrative() { return bind(ADMIN); }
+    private static Captured capture() {
+        Scope scope = CURRENT.get();
+        if (scope == null) return EMPTY;
+        if (scope.tenant == null) return scope.administrative ? ADMIN : EMPTY;
+        return new Captured(scope.tenant, scope.administrative);
+    }
     private static Scope bind(Captured captured) {
         Scope previous = CURRENT.get();
         if (previous != null && previous.depth >= 64) throw new IllegalStateException("Tenant scope nesting exceeds 64");

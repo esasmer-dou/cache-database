@@ -151,9 +151,14 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                 return;
             }
 
-            // Oracle stops a JDBC batch at the first failure. The transaction is rolled back,
-            // then each operation is replayed independently so a rare insert race does not
-            // degrade the normal batched path.
+            // Oracle stops a JDBC batch at the first failure. Bisect batches instead of
+            // falling back to 1-by-1 transactions so a single insert race costs O(log N) RTTs.
+            if (operations.size() > 4) {
+                int mid = operations.size() >>> 1;
+                executeWithDuplicateRecovery(operations.subList(0, mid), retriesRemaining);
+                executeWithDuplicateRecovery(operations.subList(mid, operations.size()), retriesRemaining);
+                return;
+            }
             for (QueuedWriteOperation operation : operations) {
                 executeWithDuplicateRecovery(List.of(operation), retriesRemaining - 1);
             }
@@ -210,14 +215,30 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
     private void executeGroup(
             Connection connection, StatementKey key, List<QueuedWriteOperation> operations)
             throws SQLException {
+        QueuedWriteOperation template = operations.get(0);
+        boolean isDelete = key.type() == OperationType.DELETE;
+        String idType = isDelete ? columnType(template, template.idColumn()) : null;
+        ArrayList<String> colNames = isDelete ? null : new ArrayList<>(template.columns().keySet());
+        String[] colTypes = null;
+        if (!isDelete) {
+            colTypes = new String[colNames.size()];
+            for (int i = 0; i < colNames.size(); i++) {
+                colTypes[i] = columnType(template, colNames.get(i));
+            }
+        }
         try (PreparedStatement statement = connection.prepareStatement(key.sql())) {
             statement.setQueryTimeout(options.queryTimeoutSeconds());
             for (QueuedWriteOperation operation : operations) {
                 statement.clearParameters();
                 if (operation.type() == OperationType.DELETE) {
-                    bindDelete(statement, operation);
+                    OracleValueBinder.bind(statement, 1, operation.id(), idType, options.emptyStringPolicy());
+                    statement.setLong(2, operation.version());
                 } else {
-                    bindUpsert(statement, operation, entries(operation));
+                    Map<String, String> cols = operation.columns();
+                    for (int i = 0; i < colNames.size(); i++) {
+                        OracleValueBinder.bind(
+                                statement, i + 1, cols.get(colNames.get(i)), colTypes[i], options.emptyStringPolicy());
+                    }
                 }
                 statement.addBatch();
             }

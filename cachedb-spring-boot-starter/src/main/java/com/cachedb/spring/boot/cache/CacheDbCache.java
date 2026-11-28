@@ -16,7 +16,9 @@ import org.springframework.cache.support.SimpleValueWrapper;
 /** Synchronous method cache: local hits do not contact Redis; misses are atomically validated. */
 public final class CacheDbCache implements Cache {
     private static final int MAX_ATTEMPTS = 3;
-    private record Lookup(CacheDbCacheStore.State state, String payload) {}
+    private record Lookup(CacheDbCacheStore.State state, String payload, CacheDbCacheInvalidationCoordinator.Cached nearEntry) {
+        Lookup(CacheDbCacheStore.State state, String payload) { this(state, payload, null); }
+    }
     public record Statistics(long hits, long nearHits, long misses, long puts, long evictions, long clears,
             long failures, long fencedLoads, int inFlight, int waiters, boolean invalidationConnected) {}
 
@@ -46,7 +48,10 @@ public final class CacheDbCache implements Cache {
     @Override public ValueWrapper get(Object key) {
         var scope = scope();
         String encoded = CacheDbCacheKeys.encode(key);
-        return operation(() -> wrapper(read(scope, encoded).payload));
+        return operation(() -> {
+            Lookup lookup = read(scope, encoded);
+            return wrapper(lookup.payload, lookup.nearEntry);
+        });
     }
     @Override public <T> T get(Object key, Class<T> type) {
         ValueWrapper wrapper = get(key);
@@ -63,7 +68,7 @@ public final class CacheDbCache implements Cache {
         String encoded = CacheDbCacheKeys.encode(key);
         Callable<T> contextual = CacheCausalContext.wrap(CacheTenantContext.wrapCallable(valueLoader));
         Lookup hit = operation(() -> local(scope, encoded));
-        if (hit != null) return operation(() -> decoded(hit.payload));
+        if (hit != null) return operation(() -> decoded(hit.payload, hit.nearEntry));
         // Register before Redis so a delayed miss can consume an already-finished concurrent load.
         try (var call = manager.enterLoad(scope.stem() + ":" + encoded)) {
             Lookup initial = operation(() -> read(scope, encoded));
@@ -156,7 +161,7 @@ public final class CacheDbCache implements Cache {
         var entry = near.lookup(scope.hash(), encoded);
         if (entry == null) return null;
         nearHits.increment(); hits.increment();
-        return new Lookup(entry.state(), entry.payload());
+        return new Lookup(entry.state(), entry.payload(), entry);
     }
     private Lookup read(CacheDbCacheStore.Scope scope, String encoded) {
         Lookup cached = local(scope, encoded);
@@ -236,15 +241,43 @@ public final class CacheDbCache implements Cache {
             throw new IllegalStateException("Stored null is incompatible with this Spring cache configuration");
     }
     private <T> T decoded(String wire) {
+        return decoded(wire, null);
+    }
+    private <T> T decoded(String wire, CacheDbCacheInvalidationCoordinator.Cached nearEntry) {
         if (wire.equals("0")) return null;
+        if (nearEntry != null) {
+            Object cached = nearEntry.decodedScalar();
+            if (cached != null) {
+                @SuppressWarnings("unchecked") T reused = (T) cached;
+                return reused;
+            }
+        }
         // L1 and single-flight wire values are immutable and were validated before admission/publication.
         try {
             @SuppressWarnings("unchecked") T value = (T) Objects.requireNonNull(codec.decodeValue(wire.substring(1)),
                     "Non-null cache wire decoded to null");
+            if (nearEntry != null && isImmutableScalar(value)) {
+                nearEntry.cacheDecodedScalar(value);
+            }
             return value;
         } catch (IOException failure) { throw new IllegalStateException("Spring Cache value decoding failed", failure); }
     }
-    private ValueWrapper wrapper(String wire) { return wire == null ? null : new SimpleValueWrapper(decoded(wire)); }
+    private static boolean isImmutableScalar(Object value) {
+        return value instanceof String
+                || value instanceof Number
+                || value instanceof Boolean
+                || value instanceof java.util.UUID
+                || value instanceof java.time.Instant
+                || value instanceof java.time.LocalDate
+                || value instanceof java.time.LocalDateTime
+                || value instanceof java.time.LocalTime
+                || value instanceof java.time.OffsetDateTime
+                || value instanceof Enum<?>;
+    }
+    private ValueWrapper wrapper(String wire) { return wrapper(wire, null); }
+    private ValueWrapper wrapper(String wire, CacheDbCacheInvalidationCoordinator.Cached nearEntry) {
+        return wire == null ? null : new SimpleValueWrapper(decoded(wire, nearEntry));
+    }
     private <T> T operation(java.util.function.Supplier<T> task) {
         try { return manager.operation(task); }
         catch (RuntimeException failure) { failures.increment(); throw failure; }

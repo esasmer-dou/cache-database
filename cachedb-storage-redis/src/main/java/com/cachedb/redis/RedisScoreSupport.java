@@ -12,6 +12,20 @@ final class RedisScoreSupport {
     private RedisScoreSupport() {
     }
 
+    static boolean mayHaveScoreIndex(Map<String, String> columnTypes, String column) {
+        if (columnTypes == null || column == null) {
+            return true;
+        }
+        String declaredType = columnTypes.get(column);
+        if (declaredType == null) {
+            return true;
+        }
+        return switch (declaredType) {
+            case "java.lang.String", "java.util.UUID", "boolean", "java.lang.Boolean" -> false;
+            default -> true;
+        };
+    }
+
     static Double toScore(Map<String, String> columnTypes, String column, Object value) {
         if (value == null) {
             return null;

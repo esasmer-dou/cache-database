@@ -51,6 +51,18 @@ public interface EntityRegistry {
             EntityProjection<T, P, ID> projection
     );
     Optional<EntityBinding<?, ?>> find(String entityName);
+    /** Optional O(1) type lookup; returns the first binding whose entityType matches {@code entityType}. */
+    default Optional<EntityBinding<?, ?>> findByType(Class<?> entityType) {
+        if (entityType == null) {
+            return Optional.empty();
+        }
+        for (EntityBinding<?, ?> binding : all()) {
+            if (binding.metadata().entityType() == entityType) {
+                return Optional.of(binding);
+            }
+        }
+        return Optional.empty();
+    }
     Optional<EntityProjectionBinding<?, ?, ?>> findProjection(String entityName, String projectionName);
     Collection<EntityProjectionBinding<?, ?, ?>> projections(String entityName);
     Collection<EntityBinding<?, ?>> all();

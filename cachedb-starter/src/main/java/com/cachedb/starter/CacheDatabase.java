@@ -1355,9 +1355,16 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
         return writeBatch(java.util.UUID.randomUUID().toString());
     }
 
+    private volatile CacheTransactionTemplate transactionTemplate;
+
     public com.reactor.cachedb.core.api.CacheWriteBatchReceipt inTransaction(
             java.util.function.Consumer<com.reactor.cachedb.core.api.CacheUnitOfWork> commands) {
-        return new CacheTransactionTemplate(this).execute(commands);
+        CacheTransactionTemplate template = this.transactionTemplate;
+        if (template == null) {
+            template = new CacheTransactionTemplate(this);
+            this.transactionTemplate = template;
+        }
+        return template.execute(commands);
     }
 
     public com.reactor.cachedb.core.api.CacheWriteBatch writeBatch(String batchId) {

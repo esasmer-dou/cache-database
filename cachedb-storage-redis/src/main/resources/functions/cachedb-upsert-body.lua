@@ -64,7 +64,10 @@ local function cachedb_upsert(keys, args)
             return redis.error_reply('CacheDB generation closed or changed')
         end
     end
-    local currentVersion = tonumber(redis.call('GET', versionKey) or '0')
+    local currentVersion = 0
+    if generation or (expectedVersion ~= nil and expectedVersion >= 0) then
+        currentVersion = tonumber(redis.call('GET', versionKey) or '0')
+    end
     local cachedRunId
     if args[trailerIndex+17]~=nil then
         local ri=tonumber(args[trailerIndex+18] or '')
@@ -169,9 +172,11 @@ local function cachedb_upsert(keys, args)
 
     if durableCompaction then
         local payloadExists = redis.call('EXISTS', compactionPayloadKey)
-        if traceMetadata == '' then redis.call('HDEL', compactionPayloadKey, 'traceMetadata') end
-        if not generation then
-            redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
+        if payloadExists == 1 then
+            if traceMetadata == '' then redis.call('HDEL', compactionPayloadKey, 'traceMetadata') end
+            if not generation then
+                redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
+            end
         end
         redis.call('HSET', compactionPayloadKey, unpack(fields))
         if payloadExists == 0 then

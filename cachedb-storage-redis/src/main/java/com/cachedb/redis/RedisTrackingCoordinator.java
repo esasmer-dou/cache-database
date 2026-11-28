@@ -184,6 +184,13 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         for (int i = 1; i < prefixes.size(); i++)
             if (prefixes.get(i).startsWith(prefixes.get(i - 1)))
                 throw new IllegalStateException("Overlapping tracking prefixes");
+        PrefixEntry[] sorted = new PrefixEntry[epoch.prefixSnapshot.size()];
+        int idx = 0;
+        for (var entry : epoch.prefixSnapshot.entrySet()) {
+            sorted[idx++] = new PrefixEntry(entry.getValue(), snapshot.get(entry.getKey()));
+        }
+        Arrays.sort(sorted, Comparator.comparing(PrefixEntry::prefix));
+        epoch.sortedPrefixes = sorted;
         return List.copyOf(prefixes);
     }
     private Epoch build(RedisTrackingConnectionProvider provider, long observed, boolean tracking) throws InterruptedException {
@@ -345,6 +352,41 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         var snapshot = stores.get();
         acceptTrackingPayload(payload, snapshot, keys.entityKeyPrefixes(snapshot.keySet()));
     }
+    private record PrefixEntry(String prefix, RedisNearCacheCoordinator.Store store) {}
+    private final java.util.concurrent.ConcurrentHashMap<String, String> legacyNamespaceCache =
+            new java.util.concurrent.ConcurrentHashMap<>(32);
+
+    private void acceptTrackingPayloadSorted(Object payload, PrefixEntry[] sortedPrefixes) {
+        if (payload instanceof List<?> batch) {
+            if (batch.size() > 64000) throw new IllegalStateException("Invalidation batch exceeds 64000 keys");
+            for (Object key : batch) acceptTrackingKeySorted(key, sortedPrefixes);
+        } else acceptTrackingKeySorted(payload, sortedPrefixes);
+    }
+    private void acceptTrackingKeySorted(Object key, PrefixEntry[] sortedPrefixes) {
+        if (key instanceof byte[] bytes && bytes.length > 32768) return;
+        String message = key == null ? null : RedisTrackingTopology.text(key);
+        if (message == null) { clearAll(); return; }
+        if (message.length() > 8192 || sortedPrefixes.length == 0) return;
+        int lo = 0, hi = sortedPrefixes.length - 1, floor = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int cmp = sortedPrefixes[mid].prefix().compareTo(message);
+            if (cmp <= 0) { floor = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        if (floor >= 0) {
+            PrefixEntry candidate = sortedPrefixes[floor];
+            String prefix = candidate.prefix();
+            if (message.startsWith(prefix) && message.length() - prefix.length() <= 4096) {
+                var store = candidate.store();
+                if (store != null) {
+                    invalidations.incrementAndGet();
+                    store.invalidate(message.substring(prefix.length()));
+                }
+            }
+        }
+    }
+
     private void acceptTrackingPayload(Object payload, Map<String, RedisNearCacheCoordinator.Store> snapshot,
             Map<String, String> prefixes) {
         if (payload instanceof List<?> batch) {
@@ -378,11 +420,20 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         int split = message.indexOf(':');
         if (split < 0) { clearAll(); return; }
         try {
-            String namespace = new String(Base64.getUrlDecoder().decode(message.substring(0, split)), StandardCharsets.UTF_8);
+            String encodedNs = message.substring(0, split);
+            String namespace = legacyNamespaceCache.get(encodedNs);
+            if (namespace == null) {
+                namespace = new String(Base64.getUrlDecoder().decode(encodedNs), StandardCharsets.UTF_8);
+                if (legacyNamespaceCache.size() < 512) {
+                    legacyNamespaceCache.putIfAbsent(encodedNs, namespace);
+                }
+            }
+            var store = snapshot.get(namespace);
+            if (store == null) return;
             String id = new String(Base64.getUrlDecoder().decode(message.substring(split + 1)), StandardCharsets.UTF_8);
             if (id.length() > 4096) { clearAll(); return; }
-            var store = snapshot.get(namespace);
-            if (store != null) { invalidations.incrementAndGet(); store.invalidate(id); }
+            invalidations.incrementAndGet();
+            store.invalidate(id);
         } catch (IllegalArgumentException malformed) { clearAll(); }
     }
     @Override public void close() {
@@ -425,6 +476,7 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         volatile boolean initializing = true;
         final Map<String, RedisNearCacheCoordinator.Store> storeSnapshot = stores.get();
         Map<String, String> prefixSnapshot = Map.of();
+        PrefixEntry[] sortedPrefixes = new PrefixEntry[0];
         String topology;
         Epoch(long revision, boolean tracking, List<RedisTrackingNode> nodes) {
             this.revision = revision; this.tracking = tracking; this.nodes = nodes;
@@ -607,14 +659,18 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                     throw new IllegalStateException("Subscription health lease expired");
                 subscriptionUntil = now + budget;
                 if (first) { first = false; firstRound.countDown(); }
-                // Invalidations arriving after PONG wait at most this interval before the next read round.
                 pause(config.heartbeatMillis());
             }
         }
         long deadline(long now) { return earlierDeadline(subscriptionUntil, controlUntil, now); }
         private void acceptPayload(Object payload) {
             if (epoch.tracking) {
-                acceptTrackingPayload(payload, epoch.storeSnapshot, epoch.prefixSnapshot);
+                PrefixEntry[] sorted = epoch.sortedPrefixes;
+                if (sorted.length > 0) {
+                    acceptTrackingPayloadSorted(payload, sorted);
+                } else {
+                    acceptTrackingPayload(payload, epoch.storeSnapshot, epoch.prefixSnapshot);
+                }
             } else {
                 if (payload instanceof byte[] bytes && bytes.length > 16384) { clearAll(); return; }
                 acceptLegacyMessage(payload == null ? null : RedisTrackingTopology.text(payload), epoch.storeSnapshot);

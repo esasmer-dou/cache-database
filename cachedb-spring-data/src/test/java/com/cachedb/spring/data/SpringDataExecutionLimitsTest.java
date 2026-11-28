@@ -61,10 +61,15 @@ class SpringDataExecutionLimitsTest {
         try (var tenant = CacheTenantContext.withTenant("a")) {
             assertThrows(IllegalArgumentException.class, () -> repo.findAll(PageRequest.of(10_001, 1)));
             assertEquals(0, backend.reads); assertEquals(0, backend.counts);
-            var page = repo.findAll(PageRequest.of(0, QuerySpec.MAX_LIMIT));
-            assertEquals(2, page.getTotalElements()); assertEquals(1, backend.counts);
+            var partialPage = repo.findAll(PageRequest.of(0, QuerySpec.MAX_LIMIT));
+            assertEquals(2, partialPage.getTotalElements());
+            assertEquals(0, backend.counts, "Partial first page skips redundant count round trip");
             assertEquals(QuerySpec.MAX_LIMIT, backend.last.limit());
             assertEquals(30, backend.last.queryTimeoutSeconds());
+            backend.available = QuerySpec.MAX_LIMIT;
+            var fullPage = repo.findAll(PageRequest.of(0, QuerySpec.MAX_LIMIT));
+            assertEquals(QuerySpec.MAX_LIMIT, fullPage.getTotalElements());
+            assertEquals(1, backend.counts, "Full maximum-size page still uses count");
         }
     }
 

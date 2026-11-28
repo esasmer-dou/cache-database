@@ -213,12 +213,16 @@ final class MigrationWarmRunner {
         try (PreparedStatement statement = connection.prepareStatement(childWarmSql)) {
             statement.setFetchSize(Math.max(1, fetchSize));
             try (ResultSet resultSet = statement.executeQuery()) {
+                String[] columnLabels = null;
                 while (resultSet.next()) {
                     scannedRows++;
                     if (scannedRows <= skipRows) {
                         continue;
                     }
-                    Map<String, Object> row = readRow(resultSet);
+                    if (columnLabels == null) {
+                        columnLabels = extractColumnLabels(resultSet.getMetaData());
+                    }
+                    Map<String, Object> row = readRow(resultSet, columnLabels);
                     readRows++;
                     if (isDeleted(row, hydrator)) {
                         skippedDeletedRows++;
@@ -316,8 +320,12 @@ final class MigrationWarmRunner {
                     statement.setObject(index + 1, chunk.get(index));
                 }
                 try (ResultSet resultSet = statement.executeQuery()) {
+                    String[] columnLabels = null;
                     while (resultSet.next()) {
-                        Map<String, Object> row = readRow(resultSet);
+                        if (columnLabels == null) {
+                            columnLabels = extractColumnLabels(resultSet.getMetaData());
+                        }
+                        Map<String, Object> row = readRow(resultSet, columnLabels);
                         readRows++;
                         if (isDeleted(row, hydrator)) {
                             skippedDeletedRows++;
@@ -423,15 +431,23 @@ final class MigrationWarmRunner {
         return builder.toString();
     }
 
-    private Map<String, Object> readRow(ResultSet resultSet) throws SQLException {
-        ResultSetMetaData metadata = resultSet.getMetaData();
-        LinkedHashMap<String, Object> row = new LinkedHashMap<>();
-        for (int index = 1; index <= metadata.getColumnCount(); index++) {
+    private static String[] extractColumnLabels(ResultSetMetaData metadata) throws SQLException {
+        int count = metadata.getColumnCount();
+        String[] labels = new String[count];
+        for (int index = 1; index <= count; index++) {
             String label = metadata.getColumnLabel(index);
             if (label == null || label.isBlank()) {
                 label = metadata.getColumnName(index);
             }
-            row.put(label, resultSet.getObject(index));
+            labels[index - 1] = label;
+        }
+        return labels;
+    }
+
+    private Map<String, Object> readRow(ResultSet resultSet, String[] labels) throws SQLException {
+        LinkedHashMap<String, Object> row = LinkedHashMap.newLinkedHashMap(labels.length);
+        for (int index = 0; index < labels.length; index++) {
+            row.put(labels[index], resultSet.getObject(index + 1));
         }
         return row;
     }

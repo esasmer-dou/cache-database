@@ -57,10 +57,16 @@ public class CacheTransactionAutoConfiguration {
                         if (definition != null) definitions.put(method, definition);
                     }
                 }
+                final java.util.concurrent.atomic.AtomicReference<CacheDatabase> cachedDatabase =
+                        new java.util.concurrent.atomic.AtomicReference<>();
                 MethodInterceptor boundary = invocation -> {
                     var definition = definitions.get(invocation.getMethod());
                     if (definition == null) return invocation.proceed();
-                    var database = databases.getObject();
+                    var database = cachedDatabase.get();
+                    if (database == null) {
+                        database = databases.getObject();
+                        cachedDatabase.compareAndSet(null, database);
+                    }
                     Object result; CacheWriteBatchReceipt receipt;
                     try (var work = CacheUnitOfWork.begin(database.entityRegistry(), database.writeBatch())) {
                         result = invocation.proceed(); receipt = work.commit();

@@ -204,15 +204,15 @@ class RedisGuardedCandidateFetchTest {
         });
         assertEquals(0, client.cardinalities);
         assertTrue(client.setKeys.isEmpty());
-        assertEquals(Collections.nCopies(2, KEYS.indexDegradedKey(NAMESPACE)), client.healthKeys);
+        assertEquals(List.of(KEYS.indexDegradedKey(NAMESPACE)), client.healthKeys);
     }
 
-    @Test void unsupportedCapabilityKeepsLegacyEightHealthReads() {
+    @Test void unsupportedCapabilityDeduplicatesHealthReadsWithinQueryScope() {
         var client = new Client();
         client.result = Optional.empty();
         var manager = manager(client, KEYS, QueryIndexConfig.defaults(), null);
         assertEquals(Set.of("1", "2"), Set.copyOf(manager.indexOnlyCandidates(tenantQuery()).orElseThrow()));
-        assertEquals(Collections.nCopies(8, KEYS.indexDegradedKey(NAMESPACE)), client.healthKeys);
+        assertEquals(List.of(KEYS.indexDegradedKey(NAMESPACE)), client.healthKeys);
         assertEquals(List.of(KEYS.indexExactKey(NAMESPACE, "tenant", RedisIndexKeySpace.encodeKeyPart("a"))), client.setKeys);
         assertEquals(1, client.cardinalities);
         client.healthKeys.clear(); client.setKeys.clear(); client.cardinalities = 0;
@@ -222,7 +222,7 @@ class RedisGuardedCandidateFetchTest {
         assertEquals(1, client.cardinalities);
         client.healthKeys.clear(); client.setKeys.clear(); client.cardinalities = 0;
         assertEquals(Set.of("1", "2"), Set.copyOf(manager.indexOnlyCandidates(QuerySpec.allOf()).orElseThrow()));
-        assertEquals(Collections.nCopies(5, KEYS.indexDegradedKey(NAMESPACE)), client.healthKeys);
+        assertEquals(List.of(KEYS.indexDegradedKey(NAMESPACE)), client.healthKeys);
         assertEquals(List.of(KEYS.indexAllKey(NAMESPACE)), client.setKeys);
         assertEquals(1, client.cardinalities);
     }

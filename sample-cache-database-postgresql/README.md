@@ -1,10 +1,10 @@
 # CacheDB PostgreSQL Sample
 
-**Runnable Spring Boot 3 & Java 21 REST API demonstrating CacheDB `0.19.3` with Redis 8 and PostgreSQL 16.**
+**Runnable Spring Boot 3 & Java 21 REST API demonstrating CacheDB `0.19.4` with Redis 8 and PostgreSQL 16.**
 
 English | [Türkçe](README.tr.md)
 
-[![CacheDB 0.19.3](https://img.shields.io/badge/CacheDB-0.19.3-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.3)
+[![CacheDB 0.19.4](https://img.shields.io/badge/CacheDB-0.19.4-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.4)
 [![Java 21+](https://img.shields.io/badge/Java-21%2B-ed8b00.svg)](https://openjdk.org/projects/jdk/21/)
 
 [Quick Start](#quick-start) · [Maven Setup](#maven-setup) · [Code Walkthrough](#code-walkthrough) · [API & Feature Examples](#api--feature-examples) · [Postman Collections](#postman-collections) · [Split API & Worker Mode](#split-api--worker-mode) · [Configuration & Troubleshooting](#configuration--troubleshooting)
@@ -28,7 +28,7 @@ This standalone sample shows how a real Spring Boot application uses **CacheDB**
 - **Maven 3.9+**
 - **Docker & Docker Compose**
 
-> No GitHub token, custom `settings.xml`, or local CacheDB framework build is required — Maven downloads `0.19.3` directly from the public repository.
+> No GitHub token, custom `settings.xml`, or local CacheDB framework build is required — Maven downloads `0.19.4` directly from the public repository.
 
 ---
 
@@ -108,11 +108,11 @@ docker compose down
 
 ## Maven Setup
 
-[`pom.xml`](pom.xml) aligns `cachedb-bom`, the PostgreSQL starter, `cachedb-processor`, and `cachedb-maven-plugin` (`cachedb:doctor`) at `0.19.3`:
+[`pom.xml`](pom.xml) aligns `cachedb-bom`, the PostgreSQL starter, `cachedb-processor`, and `cachedb-maven-plugin` (`cachedb:doctor`) at `0.19.4`:
 
 ```xml
 <properties>
-    <cachedb.version>0.19.3</cachedb.version>
+    <cachedb.version>0.19.4</cachedb.version>
 </properties>
 
 <dependencyManagement>
