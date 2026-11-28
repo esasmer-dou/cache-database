@@ -25,14 +25,68 @@ final class JsonUtf8Writer extends Writer {
     public void write(String value, int offset, int length) throws IOException {
         Objects.checkFromIndexSize(offset, length, value.length());
         int end = offset + length;
-        for (int i = offset; i < end; i++) emit(value.charAt(i));
+        int i = offset;
+        if (highSurrogate == 0) {
+            while (i < end) {
+                int space = bytes.length - count;
+                if (space < 4) {
+                    flush();
+                    space = bytes.length;
+                }
+                int limit = Math.min(end, i + space);
+                while (i < limit) {
+                    char c = value.charAt(i);
+                    if (c >= 0x80) {
+                        break;
+                    }
+                    bytes[count++] = (byte) c;
+                    i++;
+                }
+                if (i < end && (count <= bytes.length - 4)) {
+                    emit(value.charAt(i++));
+                    if (highSurrogate != 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        while (i < end) {
+            emit(value.charAt(i++));
+        }
     }
 
     @Override
     public void write(char[] value, int offset, int length) throws IOException {
         Objects.checkFromIndexSize(offset, length, value.length);
         int end = offset + length;
-        for (int i = offset; i < end; i++) emit(value[i]);
+        int i = offset;
+        if (highSurrogate == 0) {
+            while (i < end) {
+                int space = bytes.length - count;
+                if (space < 4) {
+                    flush();
+                    space = bytes.length;
+                }
+                int limit = Math.min(end, i + space);
+                while (i < limit) {
+                    char c = value[i];
+                    if (c >= 0x80) {
+                        break;
+                    }
+                    bytes[count++] = (byte) c;
+                    i++;
+                }
+                if (i < end && (count <= bytes.length - 4)) {
+                    emit(value[i++]);
+                    if (highSurrogate != 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        while (i < end) {
+            emit(value[i++]);
+        }
     }
 
     private void emit(char c) throws IOException {

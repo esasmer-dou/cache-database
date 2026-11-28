@@ -4,6 +4,7 @@ import com.reactor.cachedb.jdbc.JdbcWriteBehindSupport;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -26,10 +27,14 @@ final class OracleValueBinder {
                         "CDB03"
                 );
             }
-            statement.setObject(parameterIndex, null);
+            statement.setNull(parameterIndex, Types.VARCHAR);
             return;
         }
         Object value = JdbcWriteBehindSupport.convertValue(encodedValue, javaTypeName);
+        if (value == null) {
+            statement.setNull(parameterIndex, sqlTypeFor(javaTypeName));
+            return;
+        }
         if (value instanceof Boolean booleanValue) {
             statement.setInt(parameterIndex, booleanValue ? 1 : 0);
             return;
@@ -39,5 +44,22 @@ final class OracleValueBinder {
             return;
         }
         statement.setObject(parameterIndex, value);
+    }
+
+    private static int sqlTypeFor(String javaTypeName) {
+        if (javaTypeName == null) return Types.VARCHAR;
+        return switch (javaTypeName) {
+            case "byte", "java.lang.Byte", "short", "java.lang.Short",
+                    "int", "java.lang.Integer", "boolean", "java.lang.Boolean" -> Types.INTEGER;
+            case "long", "java.lang.Long" -> Types.BIGINT;
+            case "float", "java.lang.Float" -> Types.FLOAT;
+            case "double", "java.lang.Double" -> Types.DOUBLE;
+            case "java.math.BigDecimal" -> Types.NUMERIC;
+            case "java.time.LocalDate" -> Types.DATE;
+            case "java.time.LocalTime" -> Types.TIME;
+            case "java.time.LocalDateTime" -> Types.TIMESTAMP;
+            case "java.time.Instant", "java.time.OffsetDateTime" -> Types.TIMESTAMP_WITH_TIMEZONE;
+            default -> Types.VARCHAR;
+        };
     }
 }

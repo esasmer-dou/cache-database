@@ -599,13 +599,13 @@ public interface RedisClientOperations extends AutoCloseable {
 
     default Object eval(String script, List<String> keys, List<String> arguments) {
         requireSameSlot(keys);
-        try { return commands().eval(script, keys, arguments); }
+        try { return RedisScriptCache.eval(commands(), script, keys, arguments); }
         catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
     }
 
     default Object eval(String script, int keyCount, String... arguments) {
         requireSameSlot(Arrays.asList(arguments).subList(0, keyCount));
-        try { return commands().eval(script, keyCount, arguments); }
+        try { return RedisScriptCache.eval(commands(), script, keyCount, arguments); }
         catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
     }
 

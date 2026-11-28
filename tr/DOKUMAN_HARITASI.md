@@ -6,9 +6,9 @@ Bu sayfa, Türkçe dokümanların giriş kapısıdır. Amaç dosya adlarını ez
 değil, kullanıcının sorduğu soruya göre doğru belgeye hızlı gitmesini
 sağlamaktır.
 
-## 0.19.1 Sürümü
+## 0.19.2 Sürümü
 
-`0.19.1`, Java 21 `0.19.x` hattının en güncel sürümüdür. [v0.19.1 Sürüm Notları](docs/releases/v0.19.1.md), [v0.19.0 Sürüm Notları](docs/releases/v0.19.0.md), [CacheDB 0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
+`0.19.2`, Java 21 `0.19.x` hattının en güncel sürümüdür. [v0.19.2 Sürüm Notları](docs/releases/v0.19.2.md), [v0.19.0 Sürüm Notları](docs/releases/v0.19.0.md), [CacheDB 0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
 
 ## İlk Kez Gelen Kullanıcı
 
@@ -195,6 +195,7 @@ kararını kanıtla vermek.
 | [Kalıcı Yazma Sürüm Koruması](docs/kalici-yazma-surumleri.md) | Worker yeniden başlatmalarında korunan kalıcı SQL entity/tombstone sürüm çitleri |
 | [Kolon ve Alan Sınırları](docs/sema-kolon-sinirlari.md) | Sağlayıcıya duyarlı tanımlayıcı, parametre ve kolon genişliği doğrulaması |
 | [Sürüm Geçmişi](docs/surum-gecmisi.md) | Sürüm zaman çizelgesi ve yayım durumu özeti |
+| [v0.19.2 Sürüm Notları](docs/releases/v0.19.2.md) | Kompakt `BINARY_V2` ikili codec'ler, kilitsiz L1 yakın önbellek ve telemetri, havuzlu sıkıştırma ve şifreleme, tembel keyset imleçleri ve toplu Redis/JDBC G/Ç |
 | [v0.19.1 Sürüm Notları](docs/releases/v0.19.1.md) | Oracle `NLSSORT=BINARY` keyset sayfalama düzeltmesi, OpenJ9/HotSpot JFR taşınabilirliği, üç sağlayıcıda `StockDashboard` örnekleri ve CI/dokümantasyon sertleştirmesi |
 | [v0.19.0 Sürüm Notları](docs/releases/v0.19.0.md) | Java 21 tabanı, sanal thread'ler, okuma birleştirme, L1 izleme, asenkron/Reactor, Spring Data/Cache, şifreleme, saklama süresi ve kiracı temizleme |
 | [v0.18.1 Sürüm Notları](docs/releases/v0.18.1.md) | Bileşik şema korumaları, slota göre nedensel okuma, yenileme havuzları ve Java 17 bakım tabanı |

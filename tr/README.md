@@ -41,7 +41,7 @@ flowchart LR
 
 ## 5 Dakikada Spring Boot Kurulumu
 
-CacheDB **0.19.1**, **Java 21+** gerektirir (Java 17 üzerinde kalan projeler `0.18.1` bakım sürümünü kullanabilir). Paketler doğrudan herkese açık Maven deposundan indirilir; **GitHub token'ı, ek `settings.xml` ayarı veya kaynak kod derlemesi gerekmez.**
+CacheDB **0.19.2**, **Java 21+** gerektirir (Java 17 üzerinde kalan projeler `0.18.1` bakım sürümünü kullanabilir). Paketler doğrudan herkese açık Maven deposundan indirilir; **GitHub token'ı, ek `settings.xml` ayarı veya kaynak kod derlemesi gerekmez.**
 
 ### 1. Maven Bağımlılıklarını Ekleyin (`pom.xml`)
 
@@ -49,7 +49,7 @@ CacheDB **0.19.1**, **Java 21+** gerektirir (Java 17 üzerinde kalan projeler `0
 
 ```xml
 <properties>
-    <cachedb.version>0.19.1</cachedb.version>
+    <cachedb.version>0.19.2</cachedb.version>
 </properties>
 
 <dependencyManagement>
@@ -276,7 +276,7 @@ Tam dizin: [**Doküman Haritası**](DOKUMAN_HARITASI.md)
 | **Performans ve İndeksleme** | [Yakın Önbellek, Facet ve İndeksler](docs/yakin-onbellek-facet-bilesik-indeksler.md) · [Bileşik Aralık İndeksleri](docs/bilesik-aralik-indeksleri.md) · [COUNT/FACET Okuma Modeli](docs/count-facet-read-model.md) · [Redis Okuma Birleştirme](docs/redis-read-coalescing.md) |
 | **Spring, Asenkron ve Güvenlik** | [Spring Boot Starter](docs/spring-boot-starter.md) · [Spring Data](docs/spring-data-migration.md) · [Spring Cache](docs/spring-cache.md) · [Asenkron ve Reactor](docs/asenkron-reactor.md) · [Tenant Veri Koruma](docs/tenant-veri-koruma.md) |
 | **Geçiş ve Operasyon** | [Geçiş Planlayıcı](docs/migration-planner.md) · [Production Tuning Rehberi](docs/production-tuning-rehberi.md) · [Tuning Parametreleri](docs/tuning-parameters.md) · [Production Sertifikası](docs/production-sertifikasi.md) · [Gözlemlenebilirlik ve İzleme](docs/cache-gozlemlenebilirlik.md) |
-| **Sağlayıcılar ve Sürümler** | [Veritabanı Sağlayıcı SPI](docs/veritabani-provider-spi.md) · [Oracle Provider](docs/oracle-provider.md) · [0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) · [v0.19.1 Sürüm Notları](docs/releases/v0.19.1.md) · [Sürüm Geçmişi](docs/surum-gecmisi.md) |
+| **Sağlayıcılar ve Sürümler** | [Veritabanı Sağlayıcı SPI](docs/veritabani-provider-spi.md) · [Oracle Provider](docs/oracle-provider.md) · [0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) · [v0.19.2 Sürüm Notları](docs/releases/v0.19.2.md) · [Sürüm Geçmişi](docs/surum-gecmisi.md) |
 
 ---
 

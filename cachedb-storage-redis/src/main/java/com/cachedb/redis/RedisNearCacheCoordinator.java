@@ -175,8 +175,53 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
     }
 
     public static final class Store {
-        public record Entry(String payload, Object decoded, long expiresAt, long softExpiresAt, long bytes, long version) {
+        public static final class Entry {
+            private static final java.lang.invoke.VarHandle PENDING_READS;
+            static {
+                try {
+                    PENDING_READS = java.lang.invoke.MethodHandles.lookup()
+                            .findVarHandle(Entry.class, "pendingReads", int.class);
+                } catch (ReflectiveOperationException impossible) {
+                    throw new ExceptionInInitializerError(impossible);
+                }
+            }
+            private final String payload;
+            private final Object decoded;
+            private final long expiresAt;
+            private final long softExpiresAt;
+            private final long bytes;
+            private final long version;
+            @SuppressWarnings("unused")
+            private int pendingReads;
+
+            public Entry(String payload, Object decoded, long expiresAt, long softExpiresAt, long bytes, long version) {
+                this.payload = payload;
+                this.decoded = decoded;
+                this.expiresAt = expiresAt;
+                this.softExpiresAt = softExpiresAt;
+                this.bytes = bytes;
+                this.version = version;
+            }
+            public String payload() { return payload; }
+            public Object decoded() { return decoded; }
+            public long expiresAt() { return expiresAt; }
+            public long softExpiresAt() { return softExpiresAt; }
+            public long bytes() { return bytes; }
+            public long version() { return version; }
             public boolean softExpired() { return System.nanoTime() - softExpiresAt >= 0; }
+            void recordRead() {
+                int r = (int) PENDING_READS.getOpaque(this);
+                if (r < 15) {
+                    PENDING_READS.setOpaque(this, r + 1);
+                }
+            }
+            int takePendingReads() {
+                int r = (int) PENDING_READS.getOpaque(this);
+                if (r != 0) {
+                    PENDING_READS.setOpaque(this, 0);
+                }
+                return r;
+            }
         }
         private final NearCachePolicy policy;
         private final Segment[] segments;
@@ -196,30 +241,32 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         public Stamp capture(String id) {
             if (id == null || id.length() > 4096) throw new IllegalArgumentException("Invalid near-cache identity");
             var segment = segment(id);
-            synchronized (segment) { return new Stamp(clearEpoch.get(), segment.epoch); }
+            return new Stamp(clearEpoch.get(), segment.epoch);
         }
         public Entry lookup(String id, long minVersion) {
             var segment = segment(id);
-            synchronized (segment) {
-                var entry = segment.entries.get(id);
-                if (entry == null) return null;
-                if (System.nanoTime() - entry.expiresAt >= 0) { segment.remove(id); return null; }
-                segment.incrementFrequency(id);
-                return entry.version < minVersion ? null : entry;
+            var entry = segment.entries.get(id);
+            if (entry == null) return null;
+            if (System.nanoTime() - entry.expiresAt >= 0) {
+                segment.expireIfSame(id, entry);
+                return null;
             }
+            entry.recordRead();
+            return entry.version < minVersion ? null : entry;
         }
         public String get(String id) {
             var entry = lookup(id, 0); return entry == null ? null : entry.payload;
         }
         public Object getDecoded(String id, String expectedPayload) {
             var segment = segment(id);
-            synchronized (segment) {
-                var entry = segment.entries.get(id);
-                if (entry == null || !entry.payload.equals(expectedPayload)) return null;
-                if (System.nanoTime() - entry.expiresAt >= 0) { segment.remove(id); return null; }
-                segment.incrementFrequency(id);
-                return entry.decoded;
+            var entry = segment.entries.get(id);
+            if (entry == null || !entry.payload.equals(expectedPayload)) return null;
+            if (System.nanoTime() - entry.expiresAt >= 0) {
+                segment.expireIfSame(id, entry);
+                return null;
             }
+            entry.recordRead();
+            return entry.decoded;
         }
         public void put(String id, String payload, long redisTtlMillis, long observedEpoch) {
             put(id, payload, null, redisTtlMillis, observedEpoch);
@@ -249,45 +296,101 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             if (decoded != null) bytes += 512L + 4L * payload.length();
             var segment = segment(id);
             if (bytes > segment.maxBytes) return;
-            synchronized (segment) {
+            segment.lock.lock();
+            try {
                 if (stamp == null ? epoch.get() != observedEpoch
                         : clearEpoch.get() != stamp.clearEpoch() || segment.epoch != stamp.segmentEpoch()) return;
                 var previous = segment.entries.get(id);
                 if (previous != null && previous.version > version) return;
-                segment.remove(id);
+                if (previous != null) {
+                    int pending = previous.takePendingReads();
+                    for (int r = 0; r < pending; r++) segment.incrementFrequency(id);
+                    segment.bytes -= previous.bytes;
+                }
                 segment.incrementFrequency(id);
-                while (!segment.entries.isEmpty() && (segment.entries.size() >= segment.capacity
-                        || segment.bytes + bytes > segment.maxBytes))
+                int effectiveSize = previous != null ? segment.entries.size() - 1 : segment.entries.size();
+                while (!segment.accessOrder.isEmpty() && (effectiveSize >= segment.capacity
+                        || segment.bytes + bytes > segment.maxBytes)) {
+                    if (previous != null) {
+                        segment.accessOrder.remove(id);
+                        segment.entries.remove(id);
+                        previous = null;
+                    }
                     segment.evict(id);
+                    effectiveSize = segment.entries.size();
+                }
                 long now = System.nanoTime();
                 long expires = now + ttl * 1_000_000L;
                 long soft = policy.softTtlSeconds() == 0 ? expires : Math.min(expires, now + policy.softTtlSeconds() * 1_000_000_000L);
-                segment.entries.put(id, new Entry(payload, decoded, expires, soft, bytes, version));
+                var inserted = new Entry(payload, decoded, expires, soft, bytes, version);
+                segment.entries.put(id, inserted);
+                segment.accessOrder.put(id, Boolean.TRUE);
                 segment.bytes += bytes;
+            } finally {
+                segment.lock.unlock();
             }
-            if (stamp == null && epoch.get() != observedEpoch) { synchronized (segment) { segment.remove(id); } }
+            if (stamp == null && epoch.get() != observedEpoch) {
+                segment.lock.lock();
+                try { segment.removeLocked(id); }
+                finally { segment.lock.unlock(); }
+            }
         }
         public void invalidate(String id) {
-            epoch.incrementAndGet(); var segment = segment(id);
-            synchronized (segment) { segment.epoch++; segment.remove(id); }
+            epoch.incrementAndGet();
+            var segment = segment(id);
+            segment.lock.lock();
+            try {
+                segment.epoch++;
+                segment.removeLocked(id);
+            } finally {
+                segment.lock.unlock();
+            }
         }
         public void clear() {
             clearEpoch.incrementAndGet();
             epoch.incrementAndGet();
-            for (var segment : segments) synchronized (segment) {
-                segment.entries.clear(); segment.bytes = 0; Arrays.fill(segment.frequencies, 0); segment.samples = 0;
+            for (var segment : segments) {
+                segment.lock.lock();
+                try {
+                    segment.epoch++;
+                    segment.entries.clear();
+                    segment.accessOrder.clear();
+                    segment.bytes = 0;
+                    Arrays.fill(segment.frequencies, 0);
+                    segment.samples = 0;
+                } finally {
+                    segment.lock.unlock();
+                }
             }
         }
         private static final class Segment {
-            final int capacity; final long maxBytes;
-            final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true); long bytes;
+            final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+            final int capacity;
+            final long maxBytes;
+            final ConcurrentHashMap<String, Entry> entries;
+            final LinkedHashMap<String, Boolean> accessOrder = new LinkedHashMap<>(16, 0.75f, true);
+            long bytes;
             final long[] frequencies;
             int samples;
-            long epoch;
+            volatile long epoch;
             Segment(int capacity, long maxBytes) {
-                this.capacity = capacity; this.maxBytes = maxBytes;
-                int size = 16; while (size < capacity && size < 4096) size <<= 1;
+                this.capacity = capacity;
+                this.maxBytes = maxBytes;
+                this.entries = new ConcurrentHashMap<>(Math.min(capacity + 4, 256));
+                int size = 16;
+                while (size < capacity && size < 4096) size <<= 1;
                 frequencies = new long[size];
+            }
+            void expireIfSame(String id, Entry expected) {
+                if (lock.tryLock()) {
+                    try {
+                        if (entries.get(id) == expected) {
+                            removeLocked(id);
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                }
             }
             int counter(String id, int seed) {
                 int hash = id.hashCode() ^ (0x9e3779b9 * seed);
@@ -313,15 +416,45 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 return min;
             }
             void evict(String incoming) {
-                int frequency = estimateFrequency(incoming);
-                for (int probe = 0; probe < 4; probe++) {
-                    String victim = entries.keySet().iterator().next();
-                    if (estimateFrequency(victim) <= frequency + 1) { remove(victim); return; }
-                    entries.get(victim);
+                int maxPromotions = accessOrder.size();
+                for (int promoted = 0; promoted < maxPromotions && !accessOrder.isEmpty(); promoted++) {
+                    String head = accessOrder.keySet().iterator().next();
+                    Entry headEntry = entries.get(head);
+                    int pending = headEntry == null ? 0 : headEntry.takePendingReads();
+                    if (pending <= 0) {
+                        break;
+                    }
+                    for (int r = 0; r < pending; r++) incrementFrequency(head);
+                    accessOrder.get(head);
                 }
-                remove(entries.keySet().iterator().next());
+                int frequency = estimateFrequency(incoming);
+                String bestVictim = null;
+                int bestFreq = Integer.MAX_VALUE;
+                for (int probe = 0; probe < 4 && !accessOrder.isEmpty(); probe++) {
+                    String victim = accessOrder.keySet().iterator().next();
+                    Entry victimEntry = entries.get(victim);
+                    int pending = victimEntry == null ? 0 : victimEntry.takePendingReads();
+                    if (pending > 0) {
+                        for (int r = 0; r < pending; r++) incrementFrequency(victim);
+                    }
+                    int victimFreq = estimateFrequency(victim);
+                    if (victimFreq <= frequency + 1) {
+                        removeLocked(victim);
+                        return;
+                    }
+                    if (victimFreq < bestFreq) {
+                        bestFreq = victimFreq;
+                        bestVictim = victim;
+                    }
+                    accessOrder.get(victim);
+                }
+                removeLocked(bestVictim != null ? bestVictim : accessOrder.keySet().iterator().next());
             }
-            void remove(String id) { var old = entries.remove(id); if (old != null) bytes -= old.bytes; }
+            void removeLocked(String id) {
+                accessOrder.remove(id);
+                var old = entries.remove(id);
+                if (old != null) bytes -= old.bytes;
+            }
         }
     }
 }

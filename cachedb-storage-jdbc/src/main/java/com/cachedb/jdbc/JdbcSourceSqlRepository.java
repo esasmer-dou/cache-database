@@ -45,11 +45,15 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
                 }
                 try (ResultSet resultSet = statement.executeQuery()) {
                     ArrayList<T> rows = new ArrayList<>(Math.min(query.maxRows(), 128));
+                    String[] labels = null;
                     while (resultSet.next()) {
                         if (rows.size() >= query.maxRows()) {
                             throw new IllegalStateException("Source SQL exceeded maxRows=" + query.maxRows());
                         }
-                        rows.add(codec.fromColumns(readColumns(resultSet)));
+                        if (labels == null) {
+                            labels = extractLabels(resultSet.getMetaData());
+                        }
+                        rows.add(codec.fromColumns(readColumns(resultSet, labels)));
                     }
                     return List.copyOf(rows);
                 }
@@ -69,13 +73,20 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
         return SourceSqlValidator.requireReadOnly(sql);
     }
 
-    private LinkedHashMap<String, Object> readColumns(ResultSet resultSet) throws SQLException {
-        ResultSetMetaData metadata = resultSet.getMetaData();
-        LinkedHashMap<String, Object> columns = new LinkedHashMap<>(metadata.getColumnCount());
-        for (int index = 1; index <= metadata.getColumnCount(); index++) {
+    private static String[] extractLabels(ResultSetMetaData metadata) throws SQLException {
+        int count = metadata.getColumnCount();
+        String[] labels = new String[count];
+        for (int index = 1; index <= count; index++) {
             String label = metadata.getColumnLabel(index);
-            columns.put(label == null || label.isBlank() ? metadata.getColumnName(index) : label,
-                    resultSet.getObject(index));
+            labels[index - 1] = label == null || label.isBlank() ? metadata.getColumnName(index) : label;
+        }
+        return labels;
+    }
+
+    private LinkedHashMap<String, Object> readColumns(ResultSet resultSet, String[] labels) throws SQLException {
+        LinkedHashMap<String, Object> columns = LinkedHashMap.newLinkedHashMap(labels.length);
+        for (int index = 0; index < labels.length; index++) {
+            columns.put(labels[index], resultSet.getObject(index + 1));
         }
         return columns;
     }

@@ -23,7 +23,7 @@ class RedisFunctionsVersionContractTest {
         assertEquals("entity_upsert_v019", config.upsertFunctionName());
         assertEquals("entity_delete_v019", config.deleteFunctionName());
         assertEquals("compaction_complete_v019", config.compactionCompleteFunctionName());
-        assertEquals("0.19.0", config.libraryVersion());
+        assertEquals("0.19.2", config.libraryVersion());
         assertEquals(config, RedisFunctionsConfig.builder().build());
         var oldNames = Set.of("cachedb", "entity_upsert", "entity_delete", "compaction_complete");
         for (var name : Set.of(config.libraryName(), config.upsertFunctionName(),
@@ -43,7 +43,7 @@ class RedisFunctionsVersionContractTest {
         var config = new RedisFunctionsConfig(true, true, true, true,
                 "custom_library", "custom_upsert", "custom_delete", "custom_complete",
                 defaults.templateResourcePath(), null);
-        assertEquals("0.19.0", config.libraryVersion());
+        assertEquals("0.19.2", config.libraryVersion());
         assertEquals("custom_library", config.libraryName());
         assertEquals("custom_upsert", config.upsertFunctionName());
         assertEquals("custom_delete", config.deleteFunctionName());

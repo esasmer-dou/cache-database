@@ -169,7 +169,19 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     @Override
     protected boolean coalesceWrites(List<QueuedWriteOperation> operations) {
-        return operations.stream().allMatch(operation -> resolveFlushExecutionPolicy(operation).stateCompactionEnabled());
+        if (operations.stream().allMatch(operation -> resolveFlushExecutionPolicy(operation).stateCompactionEnabled())) {
+            return true;
+        }
+        if (operations.size() <= 1) {
+            return true;
+        }
+        java.util.HashSet<EntityOperationKey> seen = java.util.HashSet.newHashSet(operations.size());
+        for (QueuedWriteOperation operation : operations) {
+            if (operation.type() == OperationType.PATCH || !seen.add(EntityOperationKey.of(operation))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void recordPostgresWrite(long startedAtNanos, String observationTag) {
@@ -270,14 +282,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             FlushExecutionPolicy flushPolicy)
             throws SQLException {
         int maxBatchSize = effectiveMaxBatchSize(flushPolicy, operations.size());
+        boolean copyEligible = flushPolicy.preferCopy() && config.postgresCopyBulkLoadEnabled();
         for (int start = 0; start < operations.size(); start += maxBatchSize) {
             int end = Math.min(operations.size(), start + maxBatchSize);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
+            int distinctLimit = copyEligible ? maxBatchSize : flushPolicy.statementRowLimit();
             for (List<QueuedWriteOperation> distinctChunk :
-                    partitionDistinctIdentityBatches(chunk, flushPolicy.statementRowLimit())) {
-                if (flushPolicy.preferCopy()
-                        && config.postgresCopyBulkLoadEnabled()
-                        && distinctChunk.size() >= flushPolicy.copyThreshold()) {
+                    partitionDistinctIdentityBatches(chunk, distinctLimit)) {
+                if (copyEligible && distinctChunk.size() >= flushPolicy.copyThreshold()) {
                     flushUpsertCopy(connection, distinctChunk);
                     continue;
                 }

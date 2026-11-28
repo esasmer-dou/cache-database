@@ -886,19 +886,80 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             return;
         }
         LinkedHashMap<String, ArrayList<StreamEntryID>> ackIdsByStream = new LinkedHashMap<>();
+        ArrayList<QueuedWriteOperation> pipelineableCompactions = null;
+        String compactionFnName =
+                functionExecutor != null && functionExecutor.enabled()
+                        ? functionExecutor.compactionCompleteFunctionName()
+                        : null;
+        boolean canPipelineAck = !jedis.clustered() && compactionFnName != null;
         for (PendingEntry pendingEntry : pendingEntries) {
             if (pendingEntry.ackIds().isEmpty()) {
                 continue;
             }
             if (pendingEntry.compacted()) {
-                try(var original=com.reactor.cachedb.core.protection.TenantWriteStampContext.restore(
-                        List.of(pendingEntry.generationEnvelope()))){
-                    completeCompaction(pendingEntry.operation());
+                if (canPipelineAck && pendingEntry.generationEnvelope() == null
+                        && !com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps()) {
+                    if (pipelineableCompactions == null) {
+                        pipelineableCompactions = new ArrayList<>(pendingEntries.size());
+                    }
+                    pipelineableCompactions.add(pendingEntry.operation());
+                } else {
+                    try(var original=com.reactor.cachedb.core.protection.TenantWriteStampContext.restore(
+                            List.of(pendingEntry.generationEnvelope()))){
+                        completeCompaction(pendingEntry.operation());
+                    }
                 }
             }
             ackIdsByStream
                     .computeIfAbsent(pendingEntry.sourceStreamKey(), ignored -> new ArrayList<>())
                     .addAll(pendingEntry.ackIds());
+        }
+        if (canPipelineAck && (pipelineableCompactions != null || ackIdsByStream.size() > 1)) {
+            var pipe = jedis.pipeline();
+            if (pipe != null) {
+                try (pipe) {
+                    ArrayList<redis.clients.jedis.Response<Object>> compResponses = null;
+                    if (pipelineableCompactions != null) {
+                        compResponses = new ArrayList<>(pipelineableCompactions.size());
+                        for (QueuedWriteOperation op : pipelineableCompactions) {
+                            compResponses.add(
+                                    pipe.fcall(
+                                            compactionFnName,
+                                            List.of(
+                                                    keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()),
+                                                    keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id()),
+                                                    keyStrategy.compactionStreamKey(
+                                                            config.compactionStreamKey(),
+                                                            op.redisNamespace(),
+                                                            op.id(),
+                                                            config.compactionShardCount()),
+                                                    keyStrategy.compactionStatsKey(op.redisNamespace())),
+                                            List.of(op.redisNamespace(), op.id(), String.valueOf(op.version()))));
+                        }
+                    }
+                    for (Entry<String, ArrayList<StreamEntryID>> entry : ackIdsByStream.entrySet()) {
+                        StreamEntryID[] ackIds = entry.getValue().toArray(StreamEntryID[]::new);
+                        pipe.xack(entry.getKey(), config.activeConsumerGroup(), ackIds);
+                        pipe.xdel(entry.getKey(), ackIds);
+                    }
+                    pipe.sync();
+                    if (compResponses != null) {
+                        for (int i = 0; i < compResponses.size(); i++) {
+                            try {
+                                compResponses.get(i).get();
+                            } catch (RuntimeException compError) {
+                                completeCompaction(pipelineableCompactions.get(i));
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if (pipelineableCompactions != null) {
+            for (QueuedWriteOperation op : pipelineableCompactions) {
+                completeCompaction(op);
+            }
         }
         for (Entry<String, ArrayList<StreamEntryID>> entry : ackIdsByStream.entrySet()) {
             StreamEntryID[] ackIds = entry.getValue().toArray(StreamEntryID[]::new);

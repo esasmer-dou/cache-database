@@ -46,12 +46,23 @@ final class RedisWatchRegistry<T, ID> {
         long bytes = 512L + 2L * ((previousPayload == null ? 0 : previousPayload.length()) + (currentPayload == null ? 0 : currentPayload.length()));
         if (bytes > 256 * 1024) { reject(); return; }
         List<Watch> snapshot = List.copyOf(watches);
+        boolean shareDecoded = metadata.deeplyImmutable();
         Runnable action = () -> {
+            T sharedPrevious = null;
+            T sharedCurrent = null;
+            boolean decodedOnce = false;
             for (Watch watch : snapshot) {
                 if (!watch.active.get()) continue;
                 try {
-                    if (watch.tenant == null) notify(watch, id, previousPayload, currentPayload);
-                    else CacheTenantContext.runWithTenant(watch.tenant, () -> notify(watch, id, previousPayload, currentPayload));
+                    if (shareDecoded && !decodedOnce) {
+                        sharedPrevious = previousPayload == null ? null : codec.fromRedisValue(previousPayload);
+                        sharedCurrent = currentPayload == null ? null : codec.fromRedisValue(currentPayload);
+                        decodedOnce = true;
+                    }
+                    final T prevVal = shareDecoded ? sharedPrevious : null;
+                    final T currVal = shareDecoded ? sharedCurrent : null;
+                    if (watch.tenant == null) notify(watch, id, previousPayload, currentPayload, shareDecoded, prevVal, currVal);
+                    else CacheTenantContext.runWithTenant(watch.tenant, () -> notify(watch, id, previousPayload, currentPayload, shareDecoded, prevVal, currVal));
                 } catch (RuntimeException failure) {
                     System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING, "CacheDB watcher callback failed", failure);
                 }
@@ -65,9 +76,10 @@ final class RedisWatchRegistry<T, ID> {
         if ((count & (count - 1)) == 0)
             System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING, "CacheDB watcher bounded dispatch drops: " + count);
     }
-    private void notify(Watch watch, ID id, String previousPayload, String currentPayload) {
-        T previous = previousPayload == null ? null : codec.fromRedisValue(previousPayload);
-        T current = currentPayload == null ? null : codec.fromRedisValue(currentPayload);
+    private void notify(Watch watch, ID id, String previousPayload, String currentPayload,
+            boolean predecoded, T decodedPrev, T decodedCurr) {
+        T previous = predecoded ? decodedPrev : (previousPayload == null ? null : codec.fromRedisValue(previousPayload));
+        T current = predecoded ? decodedCurr : (currentPayload == null ? null : codec.fromRedisValue(currentPayload));
         if (watch.tenant != null && ((previous != null && !watch.tenant.equals(metadata.extractTenantId(previous)))
                 || (current != null && !watch.tenant.equals(metadata.extractTenantId(current))))) return;
         boolean before = previous != null && evaluator.matches(previous, codec, watch.filter);

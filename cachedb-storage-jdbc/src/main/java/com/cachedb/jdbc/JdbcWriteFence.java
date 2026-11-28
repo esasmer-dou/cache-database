@@ -27,7 +27,15 @@ import javax.sql.DataSource;
 public final class JdbcWriteFence {
     public static final String TABLE = "cachedb_write_fence";
     private static final int KEY_BATCH_SIZE = 500;
-    private static final ThreadLocal<MessageDigest> HASH = ThreadLocal.withInitial(JdbcWriteFence::sha256);
+    private static final MessageDigest SHA_256_PROTOTYPE = sha256();
+
+    private static MessageDigest cloneSha256() {
+        try {
+            return (MessageDigest) SHA_256_PROTOTYPE.clone();
+        } catch (CloneNotSupportedException fallback) {
+            return sha256();
+        }
+    }
 
     public enum Provider {
         POSTGRES,
@@ -185,11 +193,12 @@ public final class JdbcWriteFence {
                             + " writing",
                     "CDB03");
         if (operations.isEmpty()) return operations;
-        if (operations.stream().anyMatch(operation -> operation.type() == OperationType.PATCH)) coalesce = false;
+        boolean hasPatch = operations.stream().anyMatch(operation -> operation.type() == OperationType.PATCH);
+        if (hasPatch) coalesce = false;
         TreeMap<String, Entry> entries = new TreeMap<>();
         Map<String, Entry> identities = new java.util.LinkedHashMap<>();
         Map<QueuedWriteOperation, Entry> operationEntries = new java.util.IdentityHashMap<>();
-        MessageDigest digest = HASH.get();
+        MessageDigest digest = cloneSha256();
         for (QueuedWriteOperation operation : operations) {
             if (operation.atomicBatch()) throw new SQLException("Flatten the atomic envelope before fencing", "CDB03");
             String identity = identity(connection, operation);
@@ -208,7 +217,7 @@ public final class JdbcWriteFence {
                 entry.candidate = operation;
         }
         ArrayList<Entry> sorted = new ArrayList<>(entries.values());
-        if (provider == Provider.POSTGRES && coalesce) {
+        if (!hasPatch && provider == Provider.POSTGRES && coalesce) {
             for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE)
                 claimPostgres(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size())));
             return identities.values().stream().filter(entry -> entry.changed).map(entry -> entry.candidate).toList();
@@ -355,6 +364,8 @@ public final class JdbcWriteFence {
         Map<String, Entry> byKey = new HashMap<>();
         for (Entry entry : entries) byKey.put(entry.key, entry);
         try (PreparedStatement statement = prepare(connection, sql)) {
+            try { statement.setFetchSize(Math.max(1, entries.size())); }
+            catch (UnsupportedOperationException ignored) { }
             for (int i = 0; i < entries.size(); i++) statement.setString(i + 1, entries.get(i).key);
             int found = 0;
             try (ResultSet result = statement.executeQuery()) {
@@ -524,9 +535,10 @@ public final class JdbcWriteFence {
         String scope = resolveTable(connection, provider, table, timeoutSeconds);
         var wanted = new java.util.LinkedHashMap<String, String>();
         var versions = new java.util.HashMap<String, Long>();
+        var digest = cloneSha256();
         for (var row : sourceVersions.entrySet()) {
             String identity = canonicalIdentity(scope, java.util.Objects.requireNonNull(row.getKey()));
-            var digest = HASH.get(); digest.reset();
+            digest.reset();
             String key = java.util.HexFormat.of().formatHex(digest.digest(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
             if (wanted.putIfAbsent(key, identity) != null) initialMismatch();
             versions.put(key, row.getValue());
@@ -535,7 +547,7 @@ public final class JdbcWriteFence {
                 + " WHERE fence_key IN (" + String.join(",", java.util.Collections.nCopies(wanted.size(),
                         provider == Provider.MSSQL ? "CAST(? AS CHAR(64))" : "?")) + ")";
         try (var q = connection.prepareStatement(sql)) {
-            q.setQueryTimeout(timeoutSeconds); q.setFetchSize(1); q.setMaxRows(129);
+            q.setQueryTimeout(timeoutSeconds); q.setFetchSize(Math.max(1, wanted.size())); q.setMaxRows(129);
             int p = 1; for (String key : wanted.keySet()) q.setString(p++, key);
             try (var rows = q.executeQuery()) {
                 int count = 0;

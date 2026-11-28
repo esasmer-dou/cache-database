@@ -25,6 +25,8 @@ public final class CacheDbCache implements Cache {
     private final CacheDbCacheConfiguration config;
     private final CacheValueCodec<Object> codec;
     private final CacheDbCacheStore.Scope globalScope;
+    private final java.util.Map<String, CacheDbCacheStore.Scope> tenantScopes =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
     private final CacheDbCacheStore store;
     private final CacheDbCacheInvalidationCoordinator.Partition near;
     private final LongAdder hits = new LongAdder(), nearHits = new LongAdder(), misses = new LongAdder(), puts = new LongAdder();
@@ -186,8 +188,12 @@ public final class CacheDbCache implements Cache {
             throw new IllegalStateException("Spring Cache cannot satisfy an entity causal context; use the versioned repository");
         if (globalScope != null) return globalScope;
         String tenant = CacheTenantContext.currentTenant().orElseThrow(() -> new CacheTenantAccessDeniedException(name));
+        var cached = tenantScopes.get(tenant);
+        if (cached != null) return cached;
         CacheDbCacheKeys.unicode(tenant);
-        return scoped("t:" + tenant);
+        var resolved = scoped("t:" + tenant);
+        if (tenantScopes.size() < 1024) tenantScopes.putIfAbsent(tenant, resolved);
+        return resolved;
     }
     private CacheDbCacheStore.Scope scoped(String owner) {
         String hash = CacheDbCacheKeys.hash(name.length() + ":" + name + ":" + owner);

@@ -246,7 +246,13 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         List<Map.Entry<String, String>> templateEntries = entries(template);
         String updateSql = dialect.updateSql(template, templateEntries);
         String insertSql = dialect.insertSql(template, templateEntries);
-        int maxProbeRows = MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT / 2;
+        int paramsPerRow = Math.max(2, templateEntries.size() + 1);
+        int maxProbeRows =
+                Math.max(
+                        1,
+                        Math.min(
+                                MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT / 2,
+                                (MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT - 10) / paramsPerRow));
         ArrayList<QueuedWriteOperation> batch = new ArrayList<>();
         Set<String> identities = new HashSet<>();
 

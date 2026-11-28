@@ -12,6 +12,127 @@ import java.util.Objects;
 final class JsonArrayEncoding {
     private JsonArrayEncoding() {}
 
+    static <V> String encodeSingle(StreamingJsonCodec<V> codec, JsonCodecLimits limits, V value)
+            throws IOException {
+        Objects.requireNonNull(value, "value");
+        BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(limits.maxDocumentChars());
+        if (codec instanceof GeneratedJsonWriter<?> direct) {
+            @SuppressWarnings("unchecked")
+            GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
+            try (var writer = new JsonTokenWriter(bounded, limits)) {
+                generated.writeValue(writer, value, limits);
+            }
+        } else {
+            JsonWriter writer = new DepthLimitedWriter(bounded, limits.maxDepth());
+            writer.setStrictness(Strictness.STRICT);
+            writer.setSerializeNulls(true);
+            codec.writeValue(writer, value, limits);
+            writer.flush();
+        }
+        return bounded.finishString();
+    }
+
+    private static final class BoundedStringBuilderWriter extends Writer {
+        private final StringBuilder sb = new StringBuilder(128);
+        private final int maxChars;
+        private char highSurrogate;
+
+        BoundedStringBuilderWriter(int maxChars) {
+            this.maxChars = maxChars;
+        }
+
+        private void account(int length) throws IOException {
+            if (length > maxChars - sb.length()) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+        }
+
+        @Override
+        public void write(String text, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, text.length());
+            account(length);
+            int end = offset + length;
+            if (highSurrogate == 0) {
+                boolean clean = true;
+                for (int i = offset; i < end; i++) {
+                    if (Character.isSurrogate(text.charAt(i))) {
+                        clean = false;
+                        break;
+                    }
+                }
+                if (clean) {
+                    sb.append(text, offset, end);
+                    return;
+                }
+            }
+            for (int i = offset; i < end; i++) {
+                appendSanitized(text.charAt(i));
+            }
+        }
+
+        @Override
+        public void write(char[] data, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, data.length);
+            account(length);
+            int end = offset + length;
+            if (highSurrogate == 0) {
+                boolean clean = true;
+                for (int i = offset; i < end; i++) {
+                    if (Character.isSurrogate(data[i])) {
+                        clean = false;
+                        break;
+                    }
+                }
+                if (clean) {
+                    sb.append(data, offset, length);
+                    return;
+                }
+            }
+            for (int i = offset; i < end; i++) {
+                appendSanitized(data[i]);
+            }
+        }
+
+        @Override
+        public void write(int ch) throws IOException {
+            account(1);
+            appendSanitized((char) ch);
+        }
+
+        private void appendSanitized(char c) {
+            if (highSurrogate != 0) {
+                if (Character.isLowSurrogate(c)) {
+                    sb.append(highSurrogate).append(c);
+                    highSurrogate = 0;
+                    return;
+                }
+                sb.append('?');
+                highSurrogate = 0;
+            }
+            if (Character.isHighSurrogate(c)) {
+                highSurrogate = c;
+            } else if (Character.isLowSurrogate(c)) {
+                sb.append('?');
+            } else {
+                sb.append(c);
+            }
+        }
+
+        String finishString() {
+            if (highSurrogate != 0) {
+                sb.append('?');
+                highSurrogate = 0;
+            }
+            return sb.toString();
+        }
+
+        @Override
+        public void flush() {}
+
+        @Override
+        public void close() {}
+    }
+
     static <V> JsonArrayCodec.ArrayEncoder<V> open(
             StreamingJsonCodec<V> codec,
             JsonCodecLimits limits,

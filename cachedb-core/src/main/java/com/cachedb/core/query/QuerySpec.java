@@ -4,9 +4,26 @@ import com.reactor.cachedb.core.plan.FetchPlan;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 public final class QuerySpec {
     public static final int MAX_LIMIT = 100_000;
+
+    /**
+     * Optional lexicographic keyset continuation metadata attached by {@link KeysetPagination}.
+     * Allows index-backed stores (such as Redis ZSETs) to seek directly in {@code O(log N + limit)}
+     * without disabling single-column/partitioned ZSET index plans on Page 2+.
+     */
+    public record KeysetSeek(List<QuerySort> sorts, List<Object> cursorValues, QueryGroup syntheticGroup) {
+        public KeysetSeek {
+            sorts = List.copyOf(Objects.requireNonNull(sorts, "sorts"));
+            cursorValues = List.copyOf(Objects.requireNonNull(cursorValues, "cursorValues"));
+            Objects.requireNonNull(syntheticGroup, "syntheticGroup");
+            if (sorts.isEmpty() || sorts.size() != cursorValues.size()) {
+                throw new IllegalArgumentException("KeysetSeek sorts and cursorValues must match");
+            }
+        }
+    }
 
     private final List<QueryFilter> filters;
     private final List<QuerySort> sorts;
@@ -15,24 +32,48 @@ public final class QuerySpec {
     private final int queryTimeoutSeconds;
     private final FetchPlan fetchPlan;
     private final QueryGroup rootGroup;
+    private final KeysetSeek keysetSeek;
 
-    private QuerySpec(Builder builder) {
-        if (builder.offset < 0) {
+    private QuerySpec(
+            List<QueryFilter> filters,
+            List<QuerySort> sorts,
+            int offset,
+            int limit,
+            int queryTimeoutSeconds,
+            FetchPlan fetchPlan,
+            QueryGroup rootGroup,
+            KeysetSeek keysetSeek
+    ) {
+        if (offset < 0) {
             throw new IllegalArgumentException("offset must not be negative");
         }
-        if (builder.limit <= 0 || builder.limit > MAX_LIMIT) {
+        if (limit <= 0 || limit > MAX_LIMIT) {
             throw new IllegalArgumentException("limit must be between 1 and " + MAX_LIMIT);
         }
-        if (builder.queryTimeoutSeconds < 0 || builder.queryTimeoutSeconds > 300) {
+        if (queryTimeoutSeconds < 0 || queryTimeoutSeconds > 300) {
             throw new IllegalArgumentException("queryTimeoutSeconds must be between 0 and 300");
         }
-        this.filters = List.copyOf(builder.filters);
-        this.sorts = List.copyOf(builder.sorts);
-        this.offset = builder.offset;
-        this.limit = builder.limit;
-        this.queryTimeoutSeconds = builder.queryTimeoutSeconds;
-        this.fetchPlan = builder.fetchPlan;
-        this.rootGroup = new QueryGroup(QueryGroupOperator.AND, builder.rootNodes);
+        this.filters = filters;
+        this.sorts = sorts;
+        this.offset = offset;
+        this.limit = limit;
+        this.queryTimeoutSeconds = queryTimeoutSeconds;
+        this.fetchPlan = fetchPlan == null ? FetchPlan.empty() : fetchPlan;
+        this.rootGroup = rootGroup;
+        this.keysetSeek = keysetSeek;
+    }
+
+    private QuerySpec(Builder builder) {
+        this(
+                List.copyOf(builder.filters),
+                List.copyOf(builder.sorts),
+                builder.offset,
+                builder.limit,
+                builder.queryTimeoutSeconds,
+                builder.fetchPlan,
+                new QueryGroup(QueryGroupOperator.AND, builder.rootNodes),
+                builder.keysetSeek
+        );
     }
 
     public static Builder builder() {
@@ -87,59 +128,147 @@ public final class QuerySpec {
         return rootGroup;
     }
 
+    public KeysetSeek keysetSeek() {
+        return keysetSeek;
+    }
+
+    public QuerySpec withKeysetSeek(KeysetSeek seek) {
+        if (seek == this.keysetSeek) {
+            return this;
+        }
+        return new QuerySpec(filters, sorts, offset, limit, queryTimeoutSeconds, fetchPlan, rootGroup, seek);
+    }
+
     public QuerySpec and(QueryFilter filter) {
-        return toBuilder().filter(filter).build();
+        Objects.requireNonNull(filter, "filter");
+        ArrayList<QueryFilter> nextFilters = new ArrayList<>(filters.size() + 1);
+        nextFilters.addAll(filters);
+        nextFilters.add(filter);
+        ArrayList<QueryNode> nextNodes = new ArrayList<>(rootGroup.nodes().size() + 1);
+        nextNodes.addAll(rootGroup.nodes());
+        nextNodes.add(filter);
+        return new QuerySpec(
+                List.copyOf(nextFilters),
+                sorts,
+                offset,
+                limit,
+                queryTimeoutSeconds,
+                fetchPlan,
+                new QueryGroup(QueryGroupOperator.AND, nextNodes),
+                keysetSeek
+        );
     }
 
     public QuerySpec and(QueryGroup group) {
-        return toBuilder().group(group).build();
+        Objects.requireNonNull(group, "group");
+        List<QueryFilter> groupFilters = group.flattenFilters();
+        ArrayList<QueryFilter> nextFilters = new ArrayList<>(filters.size() + groupFilters.size());
+        nextFilters.addAll(filters);
+        nextFilters.addAll(groupFilters);
+        ArrayList<QueryNode> nextNodes = new ArrayList<>(rootGroup.nodes().size() + 1);
+        nextNodes.addAll(rootGroup.nodes());
+        nextNodes.add(group);
+        return new QuerySpec(
+                List.copyOf(nextFilters),
+                sorts,
+                offset,
+                limit,
+                queryTimeoutSeconds,
+                fetchPlan,
+                new QueryGroup(QueryGroupOperator.AND, nextNodes),
+                keysetSeek
+        );
     }
 
-    public QuerySpec orderBy(QuerySort... sorts) {
-        Builder builder = toBuilder();
-        if (sorts != null) {
-            for (QuerySort sort : sorts) {
-                if (sort != null) {
-                    builder.sort(sort);
-                }
+    public QuerySpec orderBy(List<QuerySort> additionalSorts) {
+        if (additionalSorts == null || additionalSorts.isEmpty()) {
+            return this;
+        }
+        if (sorts.isEmpty()) {
+            return new QuerySpec(
+                    filters,
+                    List.copyOf(additionalSorts),
+                    offset,
+                    limit,
+                    queryTimeoutSeconds,
+                    fetchPlan,
+                    rootGroup,
+                    keysetSeek
+            );
+        }
+        ArrayList<QuerySort> merged = new ArrayList<>(sorts.size() + additionalSorts.size());
+        merged.addAll(sorts);
+        for (QuerySort sort : additionalSorts) {
+            if (sort != null) {
+                merged.add(sort);
             }
         }
-        return builder.build();
+        return new QuerySpec(
+                filters,
+                List.copyOf(merged),
+                offset,
+                limit,
+                queryTimeoutSeconds,
+                fetchPlan,
+                rootGroup,
+                keysetSeek
+        );
+    }
+
+    public QuerySpec orderBy(QuerySort... additionalSorts) {
+        if (additionalSorts == null || additionalSorts.length == 0) {
+            return this;
+        }
+        ArrayList<QuerySort> merged = new ArrayList<>(sorts.size() + additionalSorts.length);
+        merged.addAll(sorts);
+        for (QuerySort sort : additionalSorts) {
+            if (sort != null) {
+                merged.add(sort);
+            }
+        }
+        return new QuerySpec(
+                filters,
+                List.copyOf(merged),
+                offset,
+                limit,
+                queryTimeoutSeconds,
+                fetchPlan,
+                rootGroup,
+                keysetSeek
+        );
     }
 
     public QuerySpec limitTo(int limit) {
-        return toBuilder().limit(limit).build();
+        if (this.limit == limit) {
+            return this;
+        }
+        return new QuerySpec(filters, sorts, offset, limit, queryTimeoutSeconds, fetchPlan, rootGroup, keysetSeek);
     }
 
     public QuerySpec offsetBy(int offset) {
-        return toBuilder().offset(offset).build();
+        if (this.offset == offset) {
+            return this;
+        }
+        return new QuerySpec(filters, sorts, offset, limit, queryTimeoutSeconds, fetchPlan, rootGroup, keysetSeek);
     }
 
     public QuerySpec withQueryTimeoutSeconds(int queryTimeoutSeconds) {
-        return toBuilder().queryTimeoutSeconds(queryTimeoutSeconds).build();
+        if (this.queryTimeoutSeconds == queryTimeoutSeconds) {
+            return this;
+        }
+        return new QuerySpec(filters, sorts, offset, limit, queryTimeoutSeconds, fetchPlan, rootGroup, keysetSeek);
     }
 
     public QuerySpec fetching(FetchPlan fetchPlan) {
-        return toBuilder().fetchPlan(fetchPlan).build();
+        FetchPlan resolved = fetchPlan == null ? FetchPlan.empty() : fetchPlan;
+        if (Objects.equals(this.fetchPlan, resolved)) {
+            return this;
+        }
+        return new QuerySpec(filters, sorts, offset, limit, queryTimeoutSeconds, resolved, rootGroup, keysetSeek);
     }
 
     public QuerySpec fetching(String... relations) {
         return fetching(FetchPlan.of(relations));
-    }
-
-    private Builder toBuilder() {
-        Builder builder = builder();
-        for (QueryNode node : rootGroup.nodes()) {
-            builder.node(node);
-        }
-        for (QuerySort sort : sorts) {
-            builder.sort(sort);
-        }
-        builder.offset(offset);
-        builder.limit(limit);
-        builder.queryTimeoutSeconds(queryTimeoutSeconds);
-        builder.fetchPlan(fetchPlan);
-        return builder;
     }
 
     public static final class Builder {
@@ -150,6 +279,7 @@ public final class QuerySpec {
         private int limit = 100;
         private int queryTimeoutSeconds;
         private FetchPlan fetchPlan = FetchPlan.empty();
+        private KeysetSeek keysetSeek;
 
         public Builder filter(QueryFilter filter) {
             this.filters.add(filter);
@@ -206,6 +336,11 @@ public final class QuerySpec {
 
         public Builder fetchPlan(FetchPlan fetchPlan) {
             this.fetchPlan = fetchPlan;
+            return this;
+        }
+
+        public Builder keysetSeek(KeysetSeek keysetSeek) {
+            this.keysetSeek = keysetSeek;
             return this;
         }
 

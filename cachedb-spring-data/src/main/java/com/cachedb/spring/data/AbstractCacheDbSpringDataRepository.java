@@ -85,7 +85,7 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
     }
 
     @Override public final Optional<T> findById(ID id) { scope(); return delegate.findById(Objects.requireNonNull(id, "id")); }
-    @Override public final boolean existsById(ID id) { return findById(id).isPresent(); }
+    @Override public final boolean existsById(ID id) { scope(); return delegate.existsById(Objects.requireNonNull(id, "id")); }
 
     @Override public final List<T> findAllById(Iterable<ID> ids) {
         scope(); var input = copy(ids, MAX_DELETE); var rows = new ArrayList<T>();
@@ -208,9 +208,10 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         boolean more = raw.size() > size;
         var content = new ArrayList<T>(raw.subList(0, Math.min(size, raw.size())));
         if (keyset.scrollsBackward()) Collections.reverse(content);
-        var positions = new ArrayList<ScrollPosition>(content.size()); long bytes = 0;
+        String expectedFp = WindowCursor.contractFingerprint(expected);
+        long estimatedBytes = 0;
         for (T row : content) {
-            var values = new LinkedHashMap<String, Object>();
+            long rowBytes = 64L;
             for (var order : stable) {
                 Object value = codec.entityColumnValue(row, order.column());
                 if (value == null) throw new IllegalStateException("Null keyset value: " + order.column());
@@ -221,14 +222,29 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
                         || value instanceof java.time.LocalDateTime || value instanceof java.time.OffsetDateTime
                         || value instanceof java.util.UUID))
                     throw new IllegalArgumentException("Sort value is not reversibly supported by WindowCursor: " + order.column());
-                values.put(order.column(), value);
+                rowBytes += order.column().length() + (value instanceof String s ? s.length() * 2L : 32L);
             }
-            String token = WindowCursor.encode(values, expected);
-            bytes += 2L * token.length();
-            if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Window position budget exceeds 16 MiB");
-            positions.add(ScrollPosition.of(Map.of(CURSOR, token), keyset.getDirection()));
+            estimatedBytes += 2L * ((rowBytes * 4L + 2L) / 3L);
+            if (estimatedBytes > 16L * 1024 * 1024) throw new IllegalStateException("Window position budget exceeds 16 MiB");
         }
-        return Window.from(List.copyOf(content), positions::get, more);
+        List<T> immutableContent = List.copyOf(content);
+        ScrollPosition[] lazyPositions = new ScrollPosition[immutableContent.size()];
+        ScrollPosition.Direction direction = keyset.getDirection();
+        return Window.from(immutableContent, index -> {
+            ScrollPosition cached = lazyPositions[index];
+            if (cached != null) {
+                return cached;
+            }
+            T row = immutableContent.get(index);
+            var values = LinkedHashMap.<String, Object>newLinkedHashMap(stable.size());
+            for (var order : stable) {
+                values.put(order.column(), codec.entityColumnValue(row, order.column()));
+            }
+            String token = WindowCursor.encodeWithFingerprint(values, expectedFp);
+            ScrollPosition built = ScrollPosition.of(Map.of(CURSOR, token), direction);
+            lazyPositions[index] = built;
+            return built;
+        }, more);
     }
 
     private record Selection(QuerySpec query, int size, boolean unbounded) {}

@@ -127,25 +127,74 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
 
     @Override
     public long delete(String... keys) {
-        Map<Integer, List<String>> groups = new HashMap<>();
+        if (keys.length == 0) return 0L;
+        Map<Integer, List<String>> groups = HashMap.newHashMap(Math.min(keys.length, 64));
         for (var key : keys)
             groups.computeIfAbsent(
                             redis.clients.jedis.util.JedisClusterCRC16.getSlot(key),
                             ignored -> new ArrayList<>())
                     .add(key);
+        if (groups.size() == 1) {
+            try { return client.del(keys); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+        }
+        ClusterPipeline pipeline = client.pipelined();
+        if (pipeline != null) {
+            try (pipeline) {
+                var responses = new ArrayList<Response<Long>>(groups.size());
+                for (var group : groups.values()) {
+                    responses.add(pipeline.del(group.toArray(String[]::new)));
+                }
+                pipeline.sync();
+                long removed = 0;
+                for (var resp : responses) removed += resp.get();
+                return removed;
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure);
+                throw failure;
+            }
+        }
         long removed = 0;
         for (var group : groups.values()) removed += client.del(group.toArray(String[]::new));
         return removed;
     }
 
     public List<String> mget(String... keys) {
+        if (keys.length == 0) return List.of();
         List<String> values = new ArrayList<>(Collections.nCopies(keys.length, null));
-        Map<Integer, List<Integer>> groups = new LinkedHashMap<>();
+        Map<Integer, List<Integer>> groups = LinkedHashMap.newLinkedHashMap(Math.min(keys.length, 64));
         for (int i = 0; i < keys.length; i++)
             groups.computeIfAbsent(
                             redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[i]),
                             s -> new ArrayList<>())
                     .add(i);
+        if (groups.size() == 1) {
+            try { return client.mget(keys); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+        }
+        ClusterPipeline pipeline = client.pipelined();
+        if (pipeline != null) {
+            try (pipeline) {
+                var groupOrder = new ArrayList<List<Integer>>(groups.size());
+                var responses = new ArrayList<Response<List<String>>>(groups.size());
+                for (var indices : groups.values()) {
+                    String[] slotKeys = new String[indices.size()];
+                    for (int i = 0; i < indices.size(); i++) slotKeys[i] = keys[indices.get(i)];
+                    groupOrder.add(indices);
+                    responses.add(pipeline.mget(slotKeys));
+                }
+                pipeline.sync();
+                for (int g = 0; g < groupOrder.size(); g++) {
+                    List<Integer> indices = groupOrder.get(g);
+                    List<String> group = responses.get(g).get();
+                    for (int i = 0; i < indices.size(); i++) values.set(indices.get(i), group.get(i));
+                }
+                return values;
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure);
+                throw failure;
+            }
+        }
         for (var indices : groups.values()) {
             List<String> group;
             try { group = client.mget(indices.stream().map(i -> keys[i]).toArray(String[]::new)); }

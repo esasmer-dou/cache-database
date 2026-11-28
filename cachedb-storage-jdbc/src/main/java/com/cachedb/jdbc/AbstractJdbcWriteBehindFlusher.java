@@ -240,11 +240,15 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         validateWriteShapes(connection, operations);
         boolean autoCommit = connection.getAutoCommit();
         int previousIsolation = isolation == null ? 0 : connection.getTransactionIsolation();
+        boolean isolationChanged = false;
         Throwable primary = null;
-        connection.setAutoCommit(false);
+        if (autoCommit) connection.setAutoCommit(false);
         try {
             if (settings != null) settings.apply(connection);
-            if (isolation != null) connection.setTransactionIsolation(isolation);
+            if (isolation != null && previousIsolation != isolation) {
+                connection.setTransactionIsolation(isolation);
+                isolationChanged = true;
+            }
             authorizeTenantGenerations(connection,operations);
             boolean hasPatch = operations.stream().anyMatch(op -> op.type() == com.reactor.cachedb.core.model.OperationType.PATCH);
             writer.write(compactIndependentWrites(writeFence.filter(connection, operations, !hasPatch && coalesceWrites(operations))));
@@ -259,7 +263,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             throw failure;
         } finally {
             SQLException restoration = null;
-            if (isolation != null) {
+            if (isolationChanged) {
                 try {
                     connection.setTransactionIsolation(previousIsolation);
                 } catch (SQLException failure) {
@@ -274,11 +278,13 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                     else restoration.addSuppressed(failure);
                 }
             }
-            try {
-                connection.setAutoCommit(autoCommit);
-            } catch (SQLException failure) {
-                if (restoration == null) restoration = failure;
-                else restoration.addSuppressed(failure);
+            if (autoCommit) {
+                try {
+                    connection.setAutoCommit(true);
+                } catch (SQLException failure) {
+                    if (restoration == null) restoration = failure;
+                    else restoration.addSuppressed(failure);
+                }
             }
             if (restoration != null) {
                 if (primary == null) throw restoration;

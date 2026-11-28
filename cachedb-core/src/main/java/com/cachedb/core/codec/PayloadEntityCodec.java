@@ -1,8 +1,9 @@
 package com.reactor.cachedb.core.codec;
 
+import com.reactor.cachedb.core.exception.CacheCodecException;
 import com.reactor.cachedb.core.model.EntityCodec;
 import com.reactor.cachedb.core.model.EntityMetadata;
-import com.reactor.cachedb.core.exception.CacheCodecException;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
 
@@ -35,20 +36,71 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
         return new PayloadEntityCodec<>(codec, metadata, threshold);
     }
 
+    @Override
+    public boolean binaryWireCodec() {
+        return version == 1 && delegate.binaryWireCodec();
+    }
+
+    @Override
+    public byte[] toWireBytes(T entity) {
+        if (binaryWireCodec()) {
+            byte[] raw = delegate.toWireBytes(entity);
+            if (raw == null) return null;
+            return PayloadCompressionCodec.compressBytesIfBeneficial(raw, threshold);
+        }
+        String text = toRedisValue(entity);
+        return text == null ? null : text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public T fromWireBytes(byte[] wire) {
+        if (wire == null) throw new CacheCodecException("Null entity payload");
+        if (binaryWireCodec() && BinaryPayloadCodec.isBinaryFrame(wire)) {
+            byte[] raw = PayloadCompressionCodec.decompressBytesIfNeeded(wire, PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
+            return delegate.fromWireBytes(raw);
+        }
+        return fromRedisValue(new String(wire, StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public String toBinaryRedisValue(T entity) {
+        return delegate.toBinaryRedisValue(entity);
+    }
+
+    @Override
+    public T fromBinaryRedisValue(String encoded) {
+        return delegate.fromBinaryRedisValue(encoded);
+    }
+
+    @Override
+    public EncodedWrite encodeWrite(T entity) {
+        EncodedWrite inner = delegate.encodeWrite(entity);
+        String body = inner.wireText() != null ? inner.wireText() : toRedisValue(entity);
+        if (body != null) {
+            if (version > 1 && !body.startsWith("~v") && !body.startsWith("~Z:")) {
+                body = "~v" + version + ':' + body;
+            }
+            body = PayloadCompressionCodec.compressIfBeneficial(body, threshold);
+        }
+        return new EncodedWrite(inner.wireBytes(), body, inner.queuedColumns());
+    }
+
+    @Override
     public String toRedisValue(T entity) {
-        String body = delegate.toRedisValue(entity);
-        if (body == null) return null; // Preserve legacy caller-side null validation.
+        String body = binaryWireCodec() ? delegate.toBinaryRedisValue(entity) : delegate.toRedisValue(entity);
+        if (body == null) return null;
         if (version > 1) body = "~v" + version + ':' + body;
         return PayloadCompressionCodec.compressIfBeneficial(body, threshold);
     }
 
+    @Override
     public T fromRedisValue(String payload) {
         String body = PayloadCompressionCodec.decompressIfNeeded(payload, PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
         int from = 1;
         if (body.startsWith("~v")) {
             int end = body.indexOf(':', 2);
             if (end < 3 || end > 11) throw new CacheCodecException("Invalid schema header");
-            try { from = Integer.parseInt(body.substring(2, end)); }
+            try { from = Integer.parseInt(body, 2, end, 10); }
             catch (NumberFormatException malformed) { throw new CacheCodecException("Invalid schema version", malformed); }
             if (from < 1) throw new CacheCodecException("Invalid schema version");
             body = body.substring(end + 1);
@@ -58,8 +110,12 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
         if (body.length() > PayloadCompressionCodec.MAX_PAYLOAD_BYTES / 3
                 && Utf8Length.of(body) > PayloadCompressionCodec.MAX_PAYLOAD_BYTES)
             throw new CacheCodecException("Upcast payload exceeds budget");
+        if (from == version && BinaryPayloadCodec.isBinaryString(body)) {
+            return delegate.fromBinaryRedisValue(body);
+        }
         return delegate.fromRedisValue(body);
     }
+
     public Map<String, Object> toColumns(T entity) { return delegate.toColumns(entity); }
     public EntityCodec<T> bindEncryption(com.reactor.cachedb.core.crypto.CacheKeyProvider provider) {
         return new PayloadEntityCodec<>(delegate.bindEncryption(provider), metadata, threshold);

@@ -38,10 +38,7 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
     }
 
     public final String encodeValue(V value) throws IOException {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        encodeArray(List.of(Objects.requireNonNull(value)), buffer);
-        String array = buffer.toString(java.nio.charset.StandardCharsets.UTF_8);
-        return array.substring(1, array.length() - 1);
+        return JsonArrayEncoding.encodeSingle(this, limits, Objects.requireNonNull(value));
     }
 
     @Override
@@ -54,7 +51,8 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
             reader.setStrictness(Strictness.STRICT);
             reader.setNestingLimit(limits.maxDepth());
             reader.beginArray();
-            List<V> values = new ArrayList<>();
+            int est = Math.min(limits.maxArrayElements(), Math.min(4096, Math.max(16, json.length() / 48)));
+            List<V> values = new ArrayList<>(est);
             while (reader.hasNext()) {
                 if (values.size() >= limits.maxArrayElements())
                     throw new IOException("JSON array element budget exceeded");
@@ -64,7 +62,7 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
             reader.endArray();
             if (reader.peek() != JsonToken.END_DOCUMENT)
                 throw new IOException("Trailing JSON content");
-            return List.copyOf(values);
+            return Collections.unmodifiableList(values);
         } catch (RuntimeException failure) {
             throw new IOException("Invalid JSON array for " + valueType().getName(), failure);
         }

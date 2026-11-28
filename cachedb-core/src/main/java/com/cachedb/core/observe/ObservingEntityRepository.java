@@ -46,6 +46,7 @@ public final class ObservingEntityRepository<T, ID> implements EntityRepository<
         return ObservingAsyncEntityRepository.wrap(delegate.async(executor), entity, recorder);
     }
     @Override public Optional<T> findById(ID id) { return call(CacheOperation.FIND_BY_ID, () -> delegate.findById(id)); }
+    @Override public boolean existsById(ID id) { return call(CacheOperation.FIND_BY_ID, () -> delegate.existsById(id)); }
     @Override public HotLookup<T> findHotById(ID id) { return call(CacheOperation.FIND_HOT_BY_ID, () -> delegate.findHotById(id)); }
     @Override public Optional<VersionedEntity<T>> findVersionedById(ID id) {
         return call(CacheOperation.FIND_VERSIONED_BY_ID, () -> delegate.findVersionedById(id));
@@ -82,6 +83,9 @@ public final class ObservingEntityRepository<T, ID> implements EntityRepository<
     @Override public T patch(ID id, Map<String, Object> changes) { return call(CacheOperation.PATCH, () -> delegate.patch(id, changes)); }
     @Override public WriteReceipt<T, ID> patchWithReceipt(ID id, Map<String, Object> changes) {
         return call(CacheOperation.PATCH, () -> delegate.patchWithReceipt(id, changes));
+    }
+    @Override public boolean patchIfPresent(ID id, Map<String, Object> changes) {
+        return call(CacheOperation.PATCH, () -> delegate.patchIfPresent(id, changes));
     }
     @Override public void deleteById(ID id) { call(CacheOperation.DELETE, () -> { delegate.deleteById(id); return null; }); }
     @Override public WriteReceipt<T, ID> deleteWithReceipt(ID id) {

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.2] - 2026-11-28
+
+Performance and memory efficiency release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.2.md) · [TR Notlar](tr/docs/releases/v0.19.2.md)).
+
+### Added
+- **Compact `BINARY_V2` wire protocol (`BinaryPayloadCodec`):** Compile-time generated binary codecs (`~B2:` CompactStrings-safe envelopes and raw `byte[]`) for entities and `@CacheProjectionRecord` models with transparent fallback decoding for existing `V1` payloads.
+- **Direct generated column access (`entityColumnValue`):** Zero-allocation O(1) column lookup across sorting, filtering, and keyset cursor extraction without per-row `Map` materialization.
+- **Redis `EVALSHA` digest cache (`RedisScriptCache`):** Reflection-free SHA-1 Lua script caching across `JedisPooled` and `JedisCluster` with automatic `NOSCRIPT` and ACL fallback to `EVAL`.
+
+### Changed
+- **Lock-free L1 near cache & telemetry:** Replaced monitor-synchronized L1 hit lookups in `RedisNearCacheCoordinator.Store` with lock-free `ConcurrentHashMap` reads, entry-local saturating counters, and lazy CLOCK/W-TinyLFU eviction; upgraded `StoragePerformanceCollector` to `LongAdder` and `VarHandle` ring buffers.
+- **Pooled compression, single-pass field encryption & lightweight JSON encoding:** Added virtual-thread-safe `Deflater`/`Inflater` pools with binary DEFLATE framing (`PayloadCompressionCodec`), pooled `AES/GCM` + `HmacSHA256` engines with single-pass `@CacheEncrypted` write encoding (`JcaFieldEncryption`), and lightweight `BoundedStringBuilderWriter` single-DTO `@CacheJsonRecord` encoding.
+- **Batched Redis & JDBC round-trips:** Pipelined `PTTL + HGET` L1 backfills in `findByIds`, lazy single-digest Spring Data `Window<T>` cursors, linear ASCII key validation in `ClusterHashTagKeyStrategy`, batched `WHERE id IN (...)` version checks in `VersionGuardedWriteSupport`, and single-CTE PostgreSQL `JdbcWriteFence` claims with `UNNEST` batch upserts.
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0` and `0.19.1`; existing `V1` Redis payloads decode transparently alongside new `BINARY_V2` writes.
+- `RedisFunctionsConfig` advances `libraryVersion` to `"0.19.2"` on `cachedb_v019` so startup performs lease-coordinated `FUNCTION LOAD REPLACE` automatically without `FUNCTION FLUSH`.
+
+---
+
 ## [0.19.1] - 2026-11-28
 
 Maintenance release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.1.md) · [TR Notlar](tr/docs/releases/v0.19.1.md)).

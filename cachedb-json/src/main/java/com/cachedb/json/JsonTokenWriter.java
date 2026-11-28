@@ -18,14 +18,15 @@ public final class JsonTokenWriter implements AutoCloseable {
     private static final String HEX = "0123456789abcdef";
     private final Writer target;
     private final JsonCodecLimits limits;
-    private final int[] scopes;
+    private int[] scopes;
+    private final char[] numBuf = new char[20];
     private int size = 1;
     private boolean closed;
 
     JsonTokenWriter(Writer target, JsonCodecLimits limits) {
         this.target = Objects.requireNonNull(target, "target");
         this.limits = Objects.requireNonNull(limits, "limits");
-        scopes = new int[limits.maxDepth() + 1];
+        scopes = new int[Math.min(16, limits.maxDepth() + 1)];
     }
 
     boolean usesLimits(JsonCodecLimits expected) {
@@ -53,6 +54,9 @@ public final class JsonTokenWriter implements AutoCloseable {
     private void begin(int scope, char token) throws IOException {
         if (size > limits.maxDepth()) throw new IOException("JSON nesting budget exceeded");
         beforeValue();
+        if (size == scopes.length) {
+            scopes = java.util.Arrays.copyOf(scopes, Math.min(limits.maxDepth() + 1, scopes.length * 2));
+        }
         scopes[size++] = scope;
         target.write(token);
     }
@@ -89,6 +93,18 @@ public final class JsonTokenWriter implements AutoCloseable {
         JsonStrings.validate(name, limits);
         if (scope == OBJECT) target.write(',');
         quoted(name);
+        scopes[size - 1] = NAME;
+    }
+
+    /** Fast path for compile-time ASCII record component names that need no escaping or surrogate scan. */
+    public void trustedAsciiName(String rawName, String prequoted) throws IOException {
+        int scope = top();
+        if (scope != OBJECT_EMPTY && scope != OBJECT)
+            throw new IOException("JSON field name is not allowed in this scope");
+        if (rawName.length() > limits.maxDocumentChars())
+            throw new IOException("JSON string budget exceeded");
+        if (scope == OBJECT) target.write(',');
+        target.write(prequoted);
         scopes[size - 1] = NAME;
     }
 
@@ -130,7 +146,24 @@ public final class JsonTokenWriter implements AutoCloseable {
     }
 
     public void value(long value) throws IOException {
-        number(Long.toString(value));
+        if (value == Long.MIN_VALUE) {
+            if (20 > limits.maxNumberDigits()) throw new IOException("JSON number budget exceeded");
+            beforeValue();
+            target.write("-9223372036854775808");
+            return;
+        }
+        int p = 20;
+        boolean neg = value < 0;
+        long v = neg ? -value : value;
+        do {
+            numBuf[--p] = (char) ('0' + (v % 10));
+            v /= 10;
+        } while (v != 0);
+        if (neg) numBuf[--p] = '-';
+        int len = 20 - p;
+        if (len > limits.maxNumberDigits()) throw new IOException("JSON number budget exceeded");
+        beforeValue();
+        target.write(numBuf, p, len);
     }
 
     public void value(double value) throws IOException {

@@ -38,7 +38,7 @@ canlıya geçiş kontrolleri ayrı kalır.
 
 ## Production GA Framework Kontrolleri
 
-`0.19.1`, numaralandırılmış bir framework paket sürümüdür. Sürüm notlarında ham T4
+`0.19.2`, numaralandırılmış bir framework paket sürümüdür. Sürüm notlarında ham T4
 (`PASS_BY_ACCEPTANCE_EXCEPTION`) ve ayrı fiziksel Data Guard / topoloji doğrulama
 sınırları açıkça belirtilir. Kararlı sürüm numarası
 veya başarılı `FrameworkPackage` dağıtım kontrolü, tam GA onayı olarak sunulamaz.

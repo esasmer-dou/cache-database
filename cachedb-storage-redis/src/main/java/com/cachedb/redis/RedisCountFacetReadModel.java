@@ -108,25 +108,31 @@ public final class RedisCountFacetReadModel implements CountFacetReadModel {
                     return redis.error_reply('CACHEDB_READ_MODEL_INVALID_SNAPSHOT')
                 end
             end
-            local values=redis.call('HMGET',KEYS[1],unpack(fields))
+            local meta=redis.call('HMGET',KEYS[1],'schema','generation','from','through','published')
             if redis.call('TYPE',KEYS[3]).ok~='string' or redis.call('STRLEN',KEYS[3])>19
                 or redis.call('PTTL',KEYS[3])~=-1 then
                 return redis.error_reply('CACHEDB_READ_MODEL_INVALID_SEQUENCE')
             end
             local generation=redis.call('GET',KEYS[3])
             if not string.match(generation,'^[1-9]%d*$')
-                or (#generation==19 and generation>'9223372036854775807') or #generation<#values[2]
-                or (#generation==#values[2] and generation<values[2]) then
+                or (#generation==19 and generation>'9223372036854775807') or #generation<#meta[2]
+                or (#generation==#meta[2] and generation<meta[2]) then
                 return redis.error_reply('CACHEDB_READ_MODEL_INVALID_SEQUENCE')
             end
-            return {'PRESENT',now,unpack(values)}
+            if ARGV[1] and ARGV[1]==meta[2] then
+                return {'UNCHANGED',now,meta[1],meta[2],meta[3],meta[4],meta[5]}
+            end
+            return {'PRESENT',now,meta[1],meta[2],meta[3],meta[4],meta[5],redis.call('HGET',KEYS[1],'values')}
             """;
+
+    private record CachedSnapshot(CountFacetSnapshot snapshot, String rawPayload) {}
 
     private final RedisClientOperations redis;
     private final RedisKeyStrategy keys;
     private final String namespace;
     private final boolean tenantScoped;
     private final CountFacetDefinition definition;
+    private final java.util.Map<String, CachedSnapshot> snapshotCache = new java.util.concurrent.ConcurrentHashMap<>(16);
 
     public RedisCountFacetReadModel(RedisClientOperations redis, RedisKeyStrategy keys,
             EntityMetadata<?, ?> source, CountFacetDefinition definition) {
@@ -154,16 +160,40 @@ public final class RedisCountFacetReadModel implements CountFacetReadModel {
 
     @Override
     public CountFacetRead inspect() {
-        var reply = reply(redis.eval(READ, scopeKeys(scope()), List.of()));
+        String currentScope = scope();
+        CachedSnapshot cached = snapshotCache.get(currentScope);
+        boolean passHint = cached != null
+                && (redis instanceof JedisPooledOperations || redis instanceof JedisClusterOperations);
+        var reply = reply(redis.eval(READ, scopeKeys(currentScope),
+                passHint ? List.of(Long.toString(cached.snapshot().generation())) : List.of()));
         Instant checkedAt = instant(reply, 1);
         if ("MISSING".equals(reply.get(0)) && reply.size() == 2) {
+            snapshotCache.remove(currentScope);
             return new CountFacetRead(CountFacetRead.Status.MISSING, checkedAt, Optional.empty());
         }
-        if (reply.size() != 8 || !"PRESENT".equals(reply.get(0)) || !"1".equals(reply.get(2))) {
-            throw malformed();
+        CountFacetSnapshot snapshot;
+        if ("UNCHANGED".equals(reply.get(0)) && reply.size() == 7 && cached != null) {
+            if (!"1".equals(reply.get(2)) || number(reply.get(3)) != cached.snapshot().generation()) {
+                throw malformed();
+            }
+            snapshot = new CountFacetSnapshot(cached.snapshot().generation(), instant(reply, 4),
+                    instant(reply, 5), instant(reply, 6), cached.snapshot().values());
+        } else {
+            if (reply.size() != 8 || !"PRESENT".equals(reply.get(0)) || !"1".equals(reply.get(2))) {
+                throw malformed();
+            }
+            long gen = number(reply.get(3));
+            String rawPayload = string(reply.get(7));
+            CountFacetValues decoded = cached != null && cached.snapshot().generation() == gen
+                    && rawPayload.equals(cached.rawPayload())
+                    ? cached.snapshot().values()
+                    : decode(rawPayload);
+            snapshot = new CountFacetSnapshot(gen, instant(reply, 4),
+                    instant(reply, 5), instant(reply, 6), decoded);
+            if (snapshotCache.size() < 256) {
+                snapshotCache.put(currentScope, new CachedSnapshot(snapshot, rawPayload));
+            }
         }
-        var snapshot = new CountFacetSnapshot(number(reply.get(3)), instant(reply, 4),
-                instant(reply, 5), instant(reply, 6), decode(string(reply.get(7))));
         if (checkedAt.isBefore(snapshot.publishedAt())) throw malformed();
         boolean fresh = java.time.Duration.between(snapshot.observedFrom(), checkedAt)
                 .compareTo(definition.maxAge()) < 0;

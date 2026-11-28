@@ -1,8 +1,8 @@
 -- Standard-root namespace admission. Membership persists; expiry/death is never retirement.
-local function cachedb_runtime_counts(key)
+local function cachedb_runtime_counts(key, runId)
     if redis.call('TYPE',key).ok~='hash' or redis.call('PTTL',key)~=-1
         or redis.call('HGET',key,'schema')~='2'
-        or redis.call('HGET',key,'run_id')~=cachedb_version_run_id() then error('CDB_RUNTIME_INCOMPLETE') end
+        or redis.call('HGET',key,'run_id')~=(runId or cachedb_version_run_id()) then error('CDB_RUNTIME_INCOMPLETE') end
     local function count(field,max)
         local s=redis.call('HGET',key,field)
         if not s or #s>3 or not string.match(s,'^[0-9]+$') then error('CDB_RUNTIME_INCOMPLETE') end
@@ -20,8 +20,8 @@ local function cachedb_runtime_counts(key)
     end
     return enrolled,required,pairs,state
 end
-local function cachedb_runtime_admit(key,member)
-    local enrolled,required,pairs,state=cachedb_runtime_counts(key)
+local function cachedb_runtime_admit(key,member,runId)
+    local enrolled,required,pairs,state=cachedb_runtime_counts(key,runId)
     if state~='SEALED' or enrolled~=required or pairs<1
         or redis.call('HGET',key,'e:'..member)~='1'
         or redis.call('HGET',key,'m:'..member)~='1' then error('CDB_RUNTIME_NOT_APPROVED') end

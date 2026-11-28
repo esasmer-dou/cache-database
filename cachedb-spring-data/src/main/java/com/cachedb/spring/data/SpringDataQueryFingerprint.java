@@ -9,12 +9,23 @@ import java.util.Base64;
 /** Structural, typed operand hashing. No entity reflection, serialization proxy or generic toString. */
 final class SpringDataQueryFingerprint {
     private static final long MAX_BYTES = 16L * 1024 * 1024;
+    private static final MessageDigest SHA_256_PROTOTYPE = initSha256();
     private final MessageDigest digest;
+    private final byte[] scratch = new byte[256];
     private long bytes;
 
-    private SpringDataQueryFingerprint() {
-        try { digest = MessageDigest.getInstance("SHA-256"); }
+    private static MessageDigest initSha256() {
+        try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
+    }
+
+    private static MessageDigest newSha256() {
+        try { return (MessageDigest) SHA_256_PROTOTYPE.clone(); }
+        catch (CloneNotSupportedException fallback) { return initSha256(); }
+    }
+
+    private SpringDataQueryFingerprint() {
+        this.digest = newSha256();
     }
 
     static String of(QuerySpec query) {
@@ -163,17 +174,24 @@ final class SpringDataQueryFingerprint {
         bytes = Math.addExact(bytes, 4L + 3L * value.length());
         if (bytes > MAX_BYTES) throw new IllegalArgumentException("Query fingerprint exceeds 16 MiB");
         // Hash exact UTF-16 code units, including unpaired surrogates; replacement encoding would alias '?'.
-        byte[] encoded = new byte[2 * value.length()];
+        int length = 2 * value.length();
+        scratch[0] = (byte) (length >>> 24);
+        scratch[1] = (byte) (length >>> 16);
+        scratch[2] = (byte) (length >>> 8);
+        scratch[3] = (byte) length;
+        digest.update(scratch, 0, 4);
+        int pos = 0;
         for (int i = 0; i < value.length(); i++) {
+            if (pos > scratch.length - 2) {
+                digest.update(scratch, 0, pos);
+                pos = 0;
+            }
             char unit = value.charAt(i);
-            encoded[2 * i] = (byte) (unit >>> 8);
-            encoded[2 * i + 1] = (byte) unit;
+            scratch[pos++] = (byte) (unit >>> 8);
+            scratch[pos++] = (byte) unit;
         }
-        int length = encoded.length;
-        digest.update((byte) (length >>> 24));
-        digest.update((byte) (length >>> 16));
-        digest.update((byte) (length >>> 8));
-        digest.update((byte) length);
-        digest.update(encoded);
+        if (pos > 0) {
+            digest.update(scratch, 0, pos);
+        }
     }
 }
