@@ -10,6 +10,7 @@ on:
     types: [published]
 
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -125,6 +126,23 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: public-site
+
+      - name: Wait for Pages artifact metadata propagation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 15); do
+            count=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=github-pages" --jq '.total_count')
+            if [ "${count:-0}" -ge 1 ]; then
+              echo "GitHub Pages artifact metadata is visible (count=${count}, attempt=${attempt})."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "GitHub Pages artifact metadata did not propagate within 30 seconds." >&2
+          exit 1
 
       - name: Deploy GitHub Pages
         id: deployment
