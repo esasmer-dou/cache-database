@@ -2,6 +2,7 @@ package com.reactor.cachedb.starter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.reactor.cachedb.core.config.AdminMonitoringConfig;
@@ -12,6 +13,7 @@ import com.reactor.cachedb.core.queue.StoragePerformanceCollector;
 
 import org.junit.jupiter.api.Test;
 
+import java.lang.ref.Reference;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -117,22 +119,28 @@ class AdminMonitoringOverheadTest {
 
     @Test
     void shouldShowNoOpCollectorAsLowerHeapFootprint() {
+        forceGc();
         long baseline = usedMemory();
-        Object[] noopCollectors = new Object[10_000];
+        Object[] noopCollectors = new Object[25_000];
         for (int index = 0; index < noopCollectors.length; index++) {
             noopCollectors[index] = StoragePerformanceCollector.noop();
         }
+        assertSame(noopCollectors[0], noopCollectors[noopCollectors.length - 1]);
         long noopFootprint = Math.max(0L, usedMemory() - baseline);
+        Reference.reachabilityFence(noopCollectors);
 
         noopCollectors = null;
         forceGc();
 
         baseline = usedMemory();
-        Object[] activeCollectors = new Object[10_000];
+        Object[] activeCollectors = new Object[25_000];
         for (int index = 0; index < activeCollectors.length; index++) {
-            activeCollectors[index] = new StoragePerformanceCollector();
+            StoragePerformanceCollector active = new StoragePerformanceCollector();
+            active.recordRedisRead("op-" + (index & 15), 1_000L + index);
+            activeCollectors[index] = active;
         }
         long activeFootprint = Math.max(0L, usedMemory() - baseline);
+        Reference.reachabilityFence(activeCollectors);
 
         System.out.println(
                 "admin-monitoring-benchmark noopCollectorBytes="
