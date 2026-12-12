@@ -35,6 +35,101 @@ public final class RedisPageCacheManager<T, ID> {
             return 0
             """;
 
+    /**
+     * Single-RTT atomic fast path for tenant quota admission when no distributed lock is active,
+     * no cross-tenant transfer occurs, and no eviction is required.
+     *
+     * <p>KEYS: [1]=tenantSetKey, [2]=payloadBytesKey, [3]=ownerKey, [4]=lockKey
+     * <p>ARGV: [1]=id, [2]=nowMs, [3]=incomingBytes, [4]=maxHotRows, [5]=memoryBudgetBytes,
+     *          [6]=evictOnBreach(0|1), [7]=encodedOwner
+     * <p>Returns: 1 (admitted+reserved), 0 (denied without eviction), -2 (fallback to locked path).
+     */
+    private static final String ATOMIC_TENANT_ADMIT_SCRIPT =
+            """
+            if redis.call('EXISTS', KEYS[4]) == 1 then return -2 end
+            local owner = redis.call('GET', KEYS[3])
+            local prevBytes = 0
+            if owner then
+                local nl1 = string.find(owner, '\\n', 1, true)
+                local prevSet = nl1 and string.sub(owner, 1, nl1 - 1) or owner
+                if prevSet ~= KEYS[1] then return -2 end
+                if nl1 then
+                    local nl2 = string.find(owner, '\\n', nl1 + 1, true)
+                    if nl2 then
+                        prevBytes = tonumber(string.sub(owner, nl2 + 1)) or 0
+                    end
+                end
+            end
+            local id = ARGV[1]
+            local already = redis.call('ZSCORE', KEYS[1], id) ~= false
+            local maxRows = tonumber(ARGV[4])
+            local evict = ARGV[6] == '1'
+            if (not already) and maxRows > 0 then
+                local sz = redis.call('ZCARD', KEYS[1])
+                if sz >= maxRows then
+                    return evict and -2 or 0
+                end
+            end
+            local incoming = tonumber(ARGV[3])
+            local memBudget = tonumber(ARGV[5])
+            if memBudget > 0 then
+                local curPayload = tonumber(redis.call('GET', KEYS[2]) or '0') or 0
+                local basePayload = curPayload - prevBytes
+                if basePayload < 0 then basePayload = 0 end
+                local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
+                local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
+                local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
+                if basePayload + incoming + overhead > memBudget then
+                    return evict and -2 or 0
+                end
+            end
+            redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), id)
+            local delta = incoming - prevBytes
+            if delta ~= 0 then
+                local updated = redis.call('INCRBY', KEYS[2], delta)
+                if updated < 0 then redis.call('SET', KEYS[2], '0') end
+            end
+            redis.call('SET', KEYS[3], ARGV[7])
+            return 1
+            """;
+
+    /**
+     * Single-RTT atomic fast path for post-write/read tenant hot-set access touch and memory
+     * reconciliation when no distributed lock is active, ownership matches, and budget is respected.
+     *
+     * <p>KEYS: [1]=tenantSetKey, [2]=payloadBytesKey, [3]=ownerKey, [4]=lockKey, [5]=entityKey
+     * <p>ARGV: [1]=id, [2]=nowMs, [3]=fallbackPayloadBytes, [4]=memoryBudgetBytes
+     * <p>Returns: 1 (updated), -2 (fallback to locked path).
+     */
+    private static final String ATOMIC_TENANT_TOUCH_SCRIPT =
+            """
+            if redis.call('EXISTS', KEYS[4]) == 1 then return -2 end
+            local owner = redis.call('GET', KEYS[3])
+            local prefix = KEYS[1] .. '\\n' .. KEYS[2] .. '\\n'
+            if (not owner) or string.sub(owner, 1, #prefix) ~= prefix then return -2 end
+            local prevBytes = tonumber(string.sub(owner, #prefix + 1))
+            if not prevBytes then return -2 end
+            local measured = redis.pcall('MEMORY', 'USAGE', KEYS[5])
+            local incoming = (type(measured) == 'number' and measured > 0) and measured or tonumber(ARGV[3])
+            if not incoming or incoming < 1 then incoming = 1 end
+            local curPayload = tonumber(redis.call('GET', KEYS[2]) or '0') or 0
+            local nextPayload = curPayload - prevBytes + incoming
+            if nextPayload < 0 then nextPayload = 0 end
+            local memBudget = tonumber(ARGV[4])
+            if memBudget > 0 then
+                local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
+                local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
+                local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
+                if nextPayload + overhead > memBudget then
+                    return -2
+                end
+            end
+            redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[1])
+            redis.call('SET', KEYS[2], tostring(nextPayload))
+            redis.call('SET', KEYS[3], prefix .. tostring(incoming))
+            return 1
+            """;
+
     private final RedisClientOperations jedis;
     private final EntityMetadata<T, ID> metadata;
     private final EntityCodec<T> codec;
@@ -242,7 +337,9 @@ public final class RedisPageCacheManager<T, ID> {
         }
         RouteCacheContract contract = RouteCacheContext.currentContract();
         if (columns != null && !columns.isEmpty() && contract != null && contract.tenantQuota().bounded()) {
-            recordTenantAccess(id, columns, measuredPayloadBytes(id, payloadBytesFallback));
+            if (!tryRecordTenantAccessAtomic(id, columns, contract, payloadBytesFallback)) {
+                recordTenantAccess(id, columns, measuredPayloadBytes(id, payloadBytesFallback));
+            }
         }
     }
 
@@ -481,8 +578,7 @@ public final class RedisPageCacheManager<T, ID> {
         CachePolicy policy = effectiveCachePolicy();
         if (policy.hotPolicy().mode() == com.reactor.cachedb.core.cache.EntityHotPolicyMode.COUNT_WINDOW)
             return policy.admissionEnabled();
-        return shouldCacheEntity(
-                codec.toColumns(entity), CacheAdmissionSource.SERVE, policy);
+        return policy.shouldAdmit(entity, codec, CacheAdmissionSource.SERVE);
     }
 
     boolean allowTenantQuota(ID id, Map<String, Object> columns) {
@@ -506,6 +602,11 @@ public final class RedisPageCacheManager<T, ID> {
         String payloadBytesKey =
                 keyStrategy.tenantHotPayloadBytesKey(
                         metadata.redisNamespace(), quota.tenantColumn(), tenantValue);
+        Boolean fastAdmitted = tryAllowTenantQuotaAtomic(
+                id, contract, quota, tenantValue, tenantSetKey, payloadBytesKey, estimatedPayloadBytes);
+        if (fastAdmitted != null) {
+            return fastAdmitted.booleanValue();
+        }
         try {
             return withTenantAdmissionLock(
                     tenantSetKey,
@@ -522,6 +623,57 @@ public final class RedisPageCacheManager<T, ID> {
             recordTenantAdmission(contract, String.valueOf(tenantValue), false);
             return false;
         }
+    }
+
+    private Boolean tryAllowTenantQuotaAtomic(
+            ID id,
+            RouteCacheContract contract,
+            TenantCacheQuota quota,
+            Object tenantValue,
+            String tenantSetKey,
+            String payloadBytesKey,
+            long estimatedPayloadBytes) {
+        String ownerKey = keyStrategy.tenantHotOwnerKey(metadata.redisNamespace(), id);
+        String lockKey = tenantAdmissionLockKey(tenantSetKey);
+        List<String> keys = List.of(tenantSetKey, payloadBytesKey, ownerKey, lockKey);
+        if (jedis.clustered()) {
+            try {
+                jedis.requireSameSlot(keys);
+            } catch (IllegalArgumentException crossSlot) {
+                return null;
+            }
+        }
+        long incoming = Math.max(1L, estimatedPayloadBytes);
+        String encodedOwner = TenantOwnerRecord.encode(tenantSetKey, payloadBytesKey, incoming);
+        Object raw;
+        try {
+            raw = jedis.eval(
+                    ATOMIC_TENANT_ADMIT_SCRIPT,
+                    keys,
+                    List.of(
+                            String.valueOf(id),
+                            Long.toString(System.currentTimeMillis()),
+                            Long.toString(incoming),
+                            Long.toString(quota.maxHotRows()),
+                            Long.toString(quota.memoryBudgetBytes()),
+                            quota.evictOnBreach() ? "1" : "0",
+                            encodedOwner));
+        } catch (RuntimeException unsupportedOrDenied) {
+            return null;
+        }
+        if (!(raw instanceof Number number)) {
+            return null;
+        }
+        long code = number.longValue();
+        if (code == 1L) {
+            recordTenantAdmission(contract, String.valueOf(tenantValue), true);
+            return Boolean.TRUE;
+        }
+        if (code == 0L) {
+            recordTenantAdmission(contract, String.valueOf(tenantValue), false);
+            return Boolean.FALSE;
+        }
+        return null;
     }
 
     private boolean allowTenantQuotaLocked(
@@ -577,6 +729,45 @@ public final class RedisPageCacheManager<T, ID> {
             CacheAdmissionSource source,
             CachePolicy effectiveCachePolicy) {
         return effectiveCachePolicy.shouldAdmit(columns, source);
+    }
+
+    private boolean tryRecordTenantAccessAtomic(
+            ID id, Map<String, Object> columns, RouteCacheContract contract, long payloadBytesFallback) {
+        TenantCacheQuota quota = contract.tenantQuota();
+        Object tenantValue = columnValue(columns, quota.tenantColumn());
+        if (tenantValue == null) {
+            return true;
+        }
+        String tenantSetKey =
+                keyStrategy.tenantHotSetKey(
+                        metadata.redisNamespace(), quota.tenantColumn(), tenantValue);
+        String payloadBytesKey =
+                keyStrategy.tenantHotPayloadBytesKey(
+                        metadata.redisNamespace(), quota.tenantColumn(), tenantValue);
+        String ownerKey = keyStrategy.tenantHotOwnerKey(metadata.redisNamespace(), id);
+        String lockKey = tenantAdmissionLockKey(tenantSetKey);
+        String entityKey = keyStrategy.entityKey(metadata.redisNamespace(), id);
+        List<String> keys = List.of(tenantSetKey, payloadBytesKey, ownerKey, lockKey, entityKey);
+        if (jedis.clustered()) {
+            try {
+                jedis.requireSameSlot(keys);
+            } catch (IllegalArgumentException crossSlot) {
+                return false;
+            }
+        }
+        try {
+            Object raw = jedis.eval(
+                    ATOMIC_TENANT_TOUCH_SCRIPT,
+                    keys,
+                    List.of(
+                            String.valueOf(id),
+                            Long.toString(System.currentTimeMillis()),
+                            Long.toString(Math.max(1L, payloadBytesFallback)),
+                            Long.toString(quota.memoryBudgetBytes())));
+            return raw instanceof Number number && number.longValue() == 1L;
+        } catch (RuntimeException unsupportedOrDenied) {
+            return false;
+        }
     }
 
     private void recordTenantAccess(ID id, Map<String, Object> columns, long payloadBytes) {

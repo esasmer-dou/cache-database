@@ -16,6 +16,17 @@ public final class RedisWriteOperationMapper {
                 .map(binding->binding.metadata().tenantPurgeEnabled()).orElse(false);
     }
     private final com.reactor.cachedb.core.registry.EntityRegistry registry;
+    private volatile boolean compactBinaryStream;
+
+    public RedisWriteOperationMapper withCompactBinaryStream(boolean enabled) {
+        this.compactBinaryStream = enabled;
+        return this;
+    }
+
+    public boolean compactBinaryStream() {
+        return compactBinaryStream;
+    }
+
     public RedisWriteOperationMapper() { this(com.reactor.cachedb.core.trace.TraceContexts.threadLocal()); }
     public RedisWriteOperationMapper(com.reactor.cachedb.core.trace.TraceContextPropagator trace) {
         this(trace, null);
@@ -29,7 +40,48 @@ public final class RedisWriteOperationMapper {
     public <T, ID> Map<String, String> toBody(WriteOperation<T, ID> operation) {
         if(operation.metadata().tenantPurgeEnabled())throw new com.reactor.cachedb.core.protection.ProtectionException(
                 com.reactor.cachedb.core.protection.ProtectionException.Code.UNWIRED_PROTOCOL);
-        return legacyBody(operation);
+        return compactBinaryStream ? toCompactBody(operation) : legacyBody(operation);
+    }
+
+    public <T, ID> Map<String, String> toCompactBody(WriteOperation<T, ID> operation) {
+        if (operation.type() != OperationType.DELETE)
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateQueuedColumns(operation.metadata(), operation.columns());
+        String encodedTrace = com.reactor.cachedb.core.trace.TraceMetadataCodec.encode(
+                operation.traceMetadata().isEmpty() ? trace.capture() : operation.traceMetadata());
+        boolean ordinalMode = registry != null
+                && !com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(operation.metadata());
+        Map<String, String> body = LinkedHashMap.newLinkedHashMap(4);
+        body.put("namespace", operation.metadata().redisNamespace());
+        body.put("entity", operation.metadata().entityName());
+        body.put(RedisCompactStreamCodec.FIELD_NAME,
+                RedisCompactStreamCodec.encode(operation, encodedTrace, ordinalMode));
+        return body;
+    }
+
+    public Map<String, String> toCompactBody(QueuedWriteOperation operation) {
+        validateStoredOperation(operation);
+        Map<String, String> body = LinkedHashMap.newLinkedHashMap(8);
+        if (generationProtectedOperation(operation)
+                && com.reactor.cachedb.core.protection.TenantWriteStampContext.current(operation) == null
+                && !operation.atomicBatch())
+            throw new com.reactor.cachedb.core.protection.ProtectionException(
+                    com.reactor.cachedb.core.protection.ProtectionException.Code.MIGRATION_REQUIRED);
+        RedisQueuedGenerationCodec.append(body, operation);
+        body.put("namespace", operation.redisNamespace());
+        body.put("entity", operation.entityName());
+        if (operation.atomicBatch()) {
+            int count = operation.batchOperations().size();
+            body.put("batchCount", Integer.toString(count));
+            for (int i = 0; i < count; i++) {
+                String prefix = "b" + i + ":";
+                for (var field : toCompactBody(operation.batchOperations().get(i)).entrySet()) {
+                    body.put(prefix + field.getKey(), field.getValue());
+                }
+            }
+        }
+        body.put(RedisCompactStreamCodec.FIELD_NAME,
+                RedisCompactStreamCodec.encodeQueued(operation, registry));
+        return body;
     }
 
     public <T,ID> Map<String,String> toBody(com.reactor.cachedb.core.protection.TenantGenerationEnvelope<WriteOperation<T,ID>> envelope){
@@ -79,6 +131,9 @@ public final class RedisWriteOperationMapper {
     }
 
     public Map<String, String> toBody(QueuedWriteOperation operation) {
+        if (compactBinaryStream) {
+            return toCompactBody(operation);
+        }
         validateStoredOperation(operation);
         Map<String, String> body = new LinkedHashMap<>();
         if(generationProtectedOperation(operation) && com.reactor.cachedb.core.protection.TenantWriteStampContext.current(operation)==null
@@ -263,35 +318,24 @@ public final class RedisWriteOperationMapper {
     }
 
     private QueuedWriteOperation fromBodyUnchecked(Map<String, String> body) {
-        Map<String, String> columns = new LinkedHashMap<>();
-        for (Map.Entry<String, String> entry : body.entrySet()) {
-            if (entry.getKey().startsWith("col:")) {
-                boolean patch = "PATCH".equals(firstNonBlank(body.get("type"), body.get("operationType")));
-                String value = patch ? PatchColumnValues.decode(entry.getValue())
-                        : "__NULL__".equals(entry.getValue()) ? null : entry.getValue();
-                columns.put(entry.getKey().substring(4), value);
-            }
+        java.util.List<QueuedWriteOperation> members = decodeAtomicBatchMembers(body);
+        if (RedisCompactStreamCodec.isCompactBody(body)) {
+            return RedisCompactStreamCodec.decode(
+                    body.get(RedisCompactStreamCodec.FIELD_NAME), body, registry, members);
         }
-
         String operationType = firstNonBlank(body.get("type"), body.get("operationType"));
         if (operationType == null) {
             throw new IllegalArgumentException("Missing operation type in write operation body");
         }
-
-        java.util.List<QueuedWriteOperation> members = new java.util.ArrayList<>();
-        if (body.containsKey("batchCount")) {
-            int count = Integer.parseInt(body.get("batchCount"));
-            if (count < 1 || count > 1000)
-                throw new IllegalArgumentException("Invalid write batch count");
-            for (int i = 0; i < count; i++) {
-                String prefix = "b" + i + ":";
-                Map<String, String> member = new LinkedHashMap<>();
-                for (var field : body.entrySet())
-                    if (field.getKey().startsWith(prefix))
-                        member.put(field.getKey().substring(prefix.length()), field.getValue());
-                if (member.containsKey("batchCount"))
-                    throw new IllegalArgumentException("Nested write batch");
-                members.add(fromBody(member));
+        boolean patch = "PATCH".equals(operationType);
+        Map<String, String> columns = LinkedHashMap.newLinkedHashMap(Math.max(4, body.size()));
+        for (Map.Entry<String, String> entry : body.entrySet()) {
+            String key = entry.getKey();
+            if (key.startsWith("col:")) {
+                String raw = entry.getValue();
+                String value = patch ? PatchColumnValues.decode(raw)
+                        : "__NULL__".equals(raw) ? null : raw;
+                columns.put(key.substring(4), value);
             }
         }
         return new QueuedWriteOperation(
@@ -313,6 +357,56 @@ public final class RedisWriteOperationMapper {
                 emptyToNull(body.get("transactionGroupId")),
                 members,
                 com.reactor.cachedb.core.trace.TraceMetadataCodec.decode(body.get("traceMetadata")));
+    }
+
+    @SuppressWarnings("unchecked")
+    private java.util.List<QueuedWriteOperation> decodeAtomicBatchMembers(Map<String, String> body) {
+        String countRaw = body.get("batchCount");
+        if (countRaw == null) {
+            return java.util.List.of();
+        }
+        int count = Integer.parseInt(countRaw);
+        if (count < 1 || count > 1000) {
+            throw new IllegalArgumentException("Invalid write batch count");
+        }
+        // Single O(N) pass instead of O(count * totalFields) repeated scans.
+        Map<String, String>[] memberMaps = new LinkedHashMap[count];
+        for (int i = 0; i < count; i++) {
+            memberMaps[i] = new LinkedHashMap<>();
+        }
+        for (Map.Entry<String, String> field : body.entrySet()) {
+            String key = field.getKey();
+            if (key.length() > 2 && key.charAt(0) == 'b') {
+                int colon = key.indexOf(':', 1);
+                if (colon > 1) {
+                    int idx = parseNonNegativeIndex(key, 1, colon);
+                    if (idx >= 0 && idx < count) {
+                        String subKey = key.substring(colon + 1);
+                        if ("batchCount".equals(subKey)) {
+                            throw new IllegalArgumentException("Nested write batch");
+                        }
+                        memberMaps[idx].put(subKey, field.getValue());
+                    }
+                }
+            }
+        }
+        java.util.List<QueuedWriteOperation> members = new java.util.ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            members.add(fromBody(memberMaps[i]));
+        }
+        return members;
+    }
+
+    private static int parseNonNegativeIndex(String text, int start, int end) {
+        if (end - start > 4) return -1;
+        if (end - start > 1 && text.charAt(start) == '0') return -1;
+        int value = 0;
+        for (int i = start; i < end; i++) {
+            char c = text.charAt(i);
+            if (c < '0' || c > '9') return -1;
+            value = value * 10 + (c - '0');
+        }
+        return value;
     }
 
     private String emptyToNull(String value) {

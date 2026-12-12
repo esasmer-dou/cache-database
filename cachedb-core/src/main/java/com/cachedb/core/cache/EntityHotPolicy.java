@@ -173,6 +173,79 @@ public record EntityHotPolicy(
         return new Builder();
     }
 
+    public <T> boolean shouldAdmit(
+            T entity,
+            com.reactor.cachedb.core.model.EntityCodec<T> codec,
+            CacheAdmissionSource source) {
+        return shouldAdmit(entity, codec, source, null);
+    }
+
+    public <T> boolean shouldAdmit(
+            T entity,
+            com.reactor.cachedb.core.model.EntityCodec<T> codec,
+            CacheAdmissionSource source,
+            Instant now) {
+        if (!sourceAllowed(source)) {
+            return false;
+        }
+        if (mode == EntityHotPolicyMode.COUNT_WINDOW) {
+            return true;
+        }
+        if (entity == null || codec == null) {
+            return shouldAdmit(Map.of(), source, now);
+        }
+        if (!codec.directColumnAccess() || mode == EntityHotPolicyMode.CUSTOM_PREDICATE) {
+            return shouldAdmit(codec.toColumns(entity), source, now);
+        }
+        return switch (mode) {
+            case COUNT_WINDOW -> true;
+            case TIME_WINDOW -> {
+                if (timeColumn == null || hotForSeconds <= 0L) yield false;
+                Instant value = toInstant(codec.entityColumnValue(entity, timeColumn));
+                if (value == null) yield false;
+                Instant effectiveNow = now == null ? Instant.now() : now;
+                yield !value.isBefore(effectiveNow.minusSeconds(hotForSeconds));
+            }
+            case STATE_WINDOW -> {
+                if (stateColumn == null || stateValues.isEmpty()) yield false;
+                Object value = codec.entityColumnValue(entity, stateColumn);
+                if (value == null) yield false;
+                String normalized = String.valueOf(value);
+                boolean matched = false;
+                for (String stateValue : stateValues) {
+                    if (normalized.equals(stateValue)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                yield matched;
+            }
+            case COMPOSITE -> {
+                if (children.isEmpty()) yield false;
+                Instant effectiveNow = now == null ? Instant.now() : now;
+                if (compositeOperator == EntityHotPolicyCompositeOperator.ANY) {
+                    boolean any = false;
+                    for (EntityHotPolicy child : children) {
+                        if (child.shouldAdmit(entity, codec, source, effectiveNow)) {
+                            any = true;
+                            break;
+                        }
+                    }
+                    yield any;
+                }
+                boolean all = true;
+                for (EntityHotPolicy child : children) {
+                    if (!child.shouldAdmit(entity, codec, source, effectiveNow)) {
+                        all = false;
+                        break;
+                    }
+                }
+                yield all;
+            }
+            case CUSTOM_PREDICATE -> shouldAdmit(codec.toColumns(entity), source, now);
+        };
+    }
+
     public boolean shouldAdmit(Map<String, Object> columns, CacheAdmissionSource source) {
         return shouldAdmit(columns, source, Instant.now());
     }

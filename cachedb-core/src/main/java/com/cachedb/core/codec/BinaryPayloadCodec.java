@@ -33,6 +33,10 @@ public final class BinaryPayloadCodec {
 
     private static final int POOLED_BYTE_BUF_SIZE = 4096;
     private static final int POOLED_CHAR_BUF_SIZE = 4096;
+    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
+    // 16-reference stride (>= 64 bytes) prevents cross-core L1 cache-line false sharing.
+    private static final int VT_POOL_STRIDE_SHIFT = 4;
 
     private static final class ScratchHolder {
         byte[] byteBuf;
@@ -42,6 +46,25 @@ public final class BinaryPayloadCodec {
     }
 
     private static final ThreadLocal<ScratchHolder> SCRATCH = ThreadLocal.withInitial(ScratchHolder::new);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<byte[]> VT_BYTE_POOL =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<char[]> VT_CHAR_POOL =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+
+    private static int vtStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static byte[] claimVtByteScratch(int slot) {
+        byte[] buf = VT_BYTE_POOL.getAndSet(slot, null);
+        return buf != null ? buf : new byte[POOLED_BYTE_BUF_SIZE];
+    }
+
+    private static char[] claimVtCharScratch(int slot) {
+        char[] buf = VT_CHAR_POOL.getAndSet(slot, null);
+        return buf != null ? buf : new char[POOLED_CHAR_BUF_SIZE];
+    }
 
     private static ScratchHolder tryClaimByteScratch(int minSize) {
         if (minSize <= POOLED_BYTE_BUF_SIZE && !Thread.currentThread().isVirtual()) {
@@ -117,6 +140,7 @@ public final class BinaryPayloadCodec {
         private final int bitsetOffset;
         private final int bitsetBytes;
         private ScratchHolder scratchOwner;
+        private int vtPoolSlot = -1;
         private byte[] buf;
         private int pos;
 
@@ -128,7 +152,15 @@ public final class BinaryPayloadCodec {
             this.bitsetBytes = (fieldCount + 7) >>> 3;
             int initial = Math.max(32, 4 + bitsetBytes + Math.max(16, estimatedPayloadBytes));
             this.scratchOwner = tryClaimByteScratch(initial);
-            this.buf = scratchOwner != null ? scratchOwner.byteBuf : new byte[Math.min(initial, 65_536)];
+            if (scratchOwner != null) {
+                this.buf = scratchOwner.byteBuf;
+            } else if (initial <= POOLED_BYTE_BUF_SIZE && Thread.currentThread().isVirtual()) {
+                int slot = vtStripe();
+                this.vtPoolSlot = slot;
+                this.buf = claimVtByteScratch(slot);
+            } else {
+                this.buf = new byte[Math.min(initial, 65_536)];
+            }
             buf[0] = MAGIC_0;
             buf[1] = VERSION_2;
             this.pos = 2;
@@ -426,6 +458,15 @@ public final class BinaryPayloadCodec {
                 scratchOwner = null;
                 this.buf = out;
                 this.pos = out.length;
+            } else if (vtPoolSlot >= 0) {
+                int slot = vtPoolSlot;
+                vtPoolSlot = -1;
+                byte[] pooled = this.buf;
+                this.buf = out;
+                this.pos = out.length;
+                if (pooled.length == POOLED_BYTE_BUF_SIZE) {
+                    VT_BYTE_POOL.lazySet(slot, pooled);
+                }
             }
             return out;
         }
@@ -710,6 +751,7 @@ public final class BinaryPayloadCodec {
     public static final class StringWriter {
         private final int bitsetOffset;
         private ScratchHolder scratchOwner;
+        private int vtPoolSlot = -1;
         private char[] buf;
         private int pos;
 
@@ -720,7 +762,15 @@ public final class BinaryPayloadCodec {
             int bitsetChars = (fieldCount + 5) / 6;
             int initial = Math.max(32, 8 + bitsetChars + Math.max(16, estimatedPayloadChars));
             this.scratchOwner = tryClaimCharScratch(initial);
-            this.buf = scratchOwner != null ? scratchOwner.charBuf : new char[Math.min(initial, 65_536)];
+            if (scratchOwner != null) {
+                this.buf = scratchOwner.charBuf;
+            } else if (initial <= POOLED_CHAR_BUF_SIZE && Thread.currentThread().isVirtual()) {
+                int slot = vtStripe();
+                this.vtPoolSlot = slot;
+                this.buf = claimVtCharScratch(slot);
+            } else {
+                this.buf = new char[Math.min(initial, 65_536)];
+            }
             buf[0] = '~';
             buf[1] = 'B';
             buf[2] = '2';
@@ -980,6 +1030,13 @@ public final class BinaryPayloadCodec {
             if (scratchOwner != null) {
                 scratchOwner.charInUse = false;
                 scratchOwner = null;
+            } else if (vtPoolSlot >= 0) {
+                int slot = vtPoolSlot;
+                vtPoolSlot = -1;
+                char[] pooled = this.buf;
+                if (pooled != null && pooled.length == POOLED_CHAR_BUF_SIZE) {
+                    VT_CHAR_POOL.lazySet(slot, pooled);
+                }
             }
             this.buf = null;
             return out;

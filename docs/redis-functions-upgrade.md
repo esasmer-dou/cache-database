@@ -7,7 +7,7 @@
 CacheDB 0.19.0 loads a side-by-side Redis Function library rather than replacing the legacy default.
 The entity, version, tombstone, stream and index key layout is unchanged by this naming change.
 
-| Setting | 0.18.1 default | 0.19.0 / 0.19.1 default | 0.19.2 / 0.19.3 default | 0.19.4 default |
+| Setting | 0.18.1 default | 0.19.0 / 0.19.1 default | 0.19.2 / 0.19.3 default | 0.19.4 / 0.19.5 default |
 | --- | --- | --- | --- | --- |
 | libraryName | cachedb | cachedb_v019 | cachedb_v019 | cachedb_v019 |
 | libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 | 0.19.4 |

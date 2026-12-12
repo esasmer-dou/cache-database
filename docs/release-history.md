@@ -4,13 +4,14 @@ English | [Türkçe](../tr/docs/surum-gecmisi.md) · [Changelog](../CHANGELOG.md
 
 All published CacheDB artifacts are available without authentication from the public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) and as downloadable bundles on [GitHub Releases](https://github.com/esasmer-dou/cache-database/releases).
 
-- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.4](releases/v0.19.4.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
+- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.5](releases/v0.19.5.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
 - **Java 17 applications:** Use **[0.18.1](releases/v0.18.1.md)** on the `0.18.x` maintenance line.
 
 ## Releases
 
 | Version | Date | Java | Highlights |
 | --- | --- | --- | --- |
+| **[0.19.5](releases/v0.19.5.md)** | 2026-12-12 | 21+ | End-to-end raw `byte[]` binary Redis wire transport (-48% alloc, +34–55% RPS), zero-GC native off-heap ring-slab L1 tier (-99.5% heap, up to 2 GiB / 4M entries), 1-RTT atomic Lua tenant quota (-83% RTT), RocksDB-style adaptive write coalescer (-95.5% TCP RTTs), compact binary write-behind streams (-55.6% wire), zero-Map admission, O(N) batch decoder, and cache-line padded virtual-thread codec pools |
 | **[0.19.4](releases/v0.19.4.md)** | 2026-11-28 | 21+ | Lock-free Copy-On-Write registry, direct JDBC `fromResultSet` hydration, 3× denser decoded-only L1 near cache, zero-CAS `BinaryPayloadCodec`, request-scoped query planning RTT cuts (-81%), batched multi-tenant purge guards & SQL flushers, pipelined write-behind acks, binary `SnapshotSpool`, and `ProjectionSchema` null-field fix |
 | **[0.19.3](releases/v0.19.3.md)** | 2026-11-28 | 21+ | Custom `JedisPooled`/`JedisCluster` subclass `eval` interception compatibility with `EVALSHA` and single-pass `@CacheEncrypted` `~E1:` resident envelope preservation |
 | **[0.19.2](releases/v0.19.2.md)** | 2026-11-28 | 21+ | Compact `BINARY_V2` wire codecs, zero-allocation column switches, lock-free L1 near cache & telemetry, pooled compression & single-pass `@CacheEncrypted` writes, lazy `Window<T>` cursors, Redis `EVALSHA` & pipelined backfills, and batched JDBC/PostgreSQL write fences |

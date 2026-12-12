@@ -101,6 +101,13 @@ public record CachePolicy(
         return admissionEnabled() && hotPolicy.shouldAdmit(columns, source);
     }
 
+    public <T> boolean shouldAdmit(
+            T entity,
+            com.reactor.cachedb.core.model.EntityCodec<T> codec,
+            CacheAdmissionSource source) {
+        return admissionEnabled() && hotPolicy.shouldAdmit(entity, codec, source);
+    }
+
     public static Builder builder() {
         return new Builder();
     }

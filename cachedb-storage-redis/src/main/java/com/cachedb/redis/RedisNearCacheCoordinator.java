@@ -84,6 +84,21 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         }
     }
 
+    /**
+     * Registers a bounded near-cache store backed by an additional zero-GC native off-heap
+     * ring-slab L1 tier that scales beyond the 64 MiB on-heap ceiling with RESP3 invalidation parity.
+     */
+    public Store register(
+            String namespace,
+            NearCachePolicy policy,
+            com.reactor.cachedb.core.cache.OffHeapNearCacheConfig offHeapConfig) {
+        Store store = register(namespace, policy);
+        if (offHeapConfig != null && offHeapConfig.enabled()) {
+            store.attachOffHeap(offHeapConfig);
+        }
+        return store;
+    }
+
     public boolean connected() { return !closed && invalidation.ready(); }
 
     public void refresh(Store store, String id, Runnable task) {
@@ -159,6 +174,7 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             lifecycleLock.unlock();
         }
         clear();
+        stores.values().forEach(Store::closeOffHeap);
         try {
             // Cancel startup before waiting for unrelated refresh tasks.
             invalidation.close();
@@ -238,6 +254,60 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         private final Segment[] segments;
         private final AtomicLong epoch = new AtomicLong();
         private final AtomicLong clearEpoch = new AtomicLong();
+        private volatile OffHeapNearCacheSlab offHeapSlab;
+
+        public Store attachOffHeap(com.reactor.cachedb.core.cache.OffHeapNearCacheConfig config) {
+            Objects.requireNonNull(config, "config");
+            OffHeapNearCacheSlab previous = this.offHeapSlab;
+            if (!config.enabled()) {
+                this.offHeapSlab = null;
+                if (previous != null) previous.close();
+                return this;
+            }
+            OffHeapNearCacheSlab next = new OffHeapNearCacheSlab(config);
+            this.offHeapSlab = next;
+            if (previous != null) previous.close();
+            return this;
+        }
+
+        public OffHeapNearCacheSlab offHeapSlab() {
+            return offHeapSlab;
+        }
+
+        void closeOffHeap() {
+            OffHeapNearCacheSlab slab = this.offHeapSlab;
+            this.offHeapSlab = null;
+            if (slab != null) {
+                slab.close();
+            }
+        }
+
+        boolean putOffHeap(String id, byte[] payload, long redisTtlMillis, Stamp stamp, long version) {
+            OffHeapNearCacheSlab slab = this.offHeapSlab;
+            if (slab == null || payload == null) return false;
+            var segment = segment(id);
+            if (stamp != null && (clearEpoch.get() != stamp.clearEpoch() || segment.epoch != stamp.segmentEpoch())) {
+                return false;
+            }
+            boolean stored = slab.put(id, payload, redisTtlMillis, version);
+            if (stored && stamp != null
+                    && (clearEpoch.get() != stamp.clearEpoch() || segment.epoch != stamp.segmentEpoch())) {
+                slab.invalidate(id);
+                return false;
+            }
+            return stored;
+        }
+
+        boolean putOffHeap(String id, byte[] payload, long redisTtlMillis, long observedEpoch, long version) {
+            OffHeapNearCacheSlab slab = this.offHeapSlab;
+            if (slab == null || payload == null || epoch.get() != observedEpoch) return false;
+            boolean stored = slab.put(id, payload, redisTtlMillis, version);
+            if (stored && epoch.get() != observedEpoch) {
+                slab.invalidate(id);
+                return false;
+            }
+            return stored;
+        }
         Store(NearCachePolicy policy) {
             this.policy = policy;
             int count = Math.min(16, policy.maxEntries());
@@ -367,6 +437,10 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         }
         public void invalidate(String id) {
             epoch.incrementAndGet();
+            OffHeapNearCacheSlab slab = this.offHeapSlab;
+            if (slab != null) {
+                slab.invalidate(id);
+            }
             var segment = segment(id);
             segment.lock.lock();
             try {
@@ -379,6 +453,10 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         public void clear() {
             clearEpoch.incrementAndGet();
             epoch.incrementAndGet();
+            OffHeapNearCacheSlab slab = this.offHeapSlab;
+            if (slab != null) {
+                slab.clear();
+            }
             for (var segment : segments) {
                 segment.lock.lock();
                 try {
