@@ -72,6 +72,10 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
         return true;
     }
 
+    @Override public boolean supportsBinaryTransport() {
+        return true;
+    }
+
     @Override public Optional<List<String>> zrangeWithPayloads(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit) {
         return fetchOrderedPayloads(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);
@@ -198,6 +202,55 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
         for (var indices : groups.values()) {
             List<String> group;
             try { group = client.mget(indices.stream().map(i -> keys[i]).toArray(String[]::new)); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+            for (int i = 0; i < indices.size(); i++) values.set(indices.get(i), group.get(i));
+        }
+        return values;
+    }
+
+    @Override
+    public List<byte[]> mgetBytes(byte[]... keys) {
+        if (keys.length == 0) return List.of();
+        List<byte[]> values = new ArrayList<>(Collections.nCopies(keys.length, null));
+        Map<Integer, List<Integer>> groups = LinkedHashMap.newLinkedHashMap(Math.min(keys.length, 64));
+        for (int i = 0; i < keys.length; i++) {
+            groups.computeIfAbsent(
+                            redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[i]),
+                            s -> new ArrayList<>())
+                    .add(i);
+        }
+        if (groups.size() == 1) {
+            try { return client.mget(keys); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+        }
+        ClusterPipeline pipeline = client.pipelined();
+        if (pipeline != null) {
+            try (pipeline) {
+                var groupOrder = new ArrayList<List<Integer>>(groups.size());
+                var responses = new ArrayList<Response<List<byte[]>>>(groups.size());
+                for (var indices : groups.values()) {
+                    byte[][] slotKeys = new byte[indices.size()][];
+                    for (int i = 0; i < indices.size(); i++) slotKeys[i] = keys[indices.get(i)];
+                    groupOrder.add(indices);
+                    responses.add(pipeline.mget(slotKeys));
+                }
+                pipeline.sync();
+                for (int g = 0; g < groupOrder.size(); g++) {
+                    List<Integer> indices = groupOrder.get(g);
+                    List<byte[]> group = responses.get(g).get();
+                    for (int i = 0; i < indices.size(); i++) values.set(indices.get(i), group.get(i));
+                }
+                return values;
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure);
+                throw failure;
+            }
+        }
+        for (var indices : groups.values()) {
+            byte[][] slotKeys = new byte[indices.size()][];
+            for (int i = 0; i < indices.size(); i++) slotKeys[i] = keys[indices.get(i)];
+            List<byte[]> group;
+            try { group = client.mget(slotKeys); }
             catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
             for (int i = 0; i < indices.size(); i++) values.set(indices.get(i), group.get(i));
         }

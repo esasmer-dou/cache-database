@@ -76,8 +76,17 @@ public final class RedisFunctionArgsMapper {
             boolean cacheEntity,
             long expectedVersion
     ) {
-        Map<String, Object> columns = filteredColumns(operation);
-        List<String> args = new ArrayList<>(16 + (columns.size() * 2));
+        if (operation.type() != com.reactor.cachedb.core.model.OperationType.DELETE)
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateQueuedColumns(operation.metadata(), operation.columns());
+        Map<String, Object> rawColumns = operation.columns();
+        String versionCol = operation.metadata().versionColumn();
+        String deletedCol = operation.metadata().deletedColumn();
+        boolean isPatch = operation.type() == com.reactor.cachedb.core.model.OperationType.PATCH;
+        int columnCount = rawColumns.size();
+        if (versionCol != null && rawColumns.containsKey(versionCol)) columnCount--;
+        if (deletedCol != null && !deletedCol.equals(versionCol) && rawColumns.containsKey(deletedCol)) columnCount--;
+
+        List<String> args = new ArrayList<>(28 + (columnCount * 2));
         args.add(operation.redisPayload());
         args.add(cacheEntity ? "1" : "0");
         args.add(String.valueOf(cachePolicy.entityTtlSeconds()));
@@ -85,26 +94,29 @@ public final class RedisFunctionArgsMapper {
         args.add("0");
         args.add("0");
         args.add(String.valueOf(guardrailConfig.tombstoneTtlSeconds()));
-        args.add(writeBehindConfig.compactionActive() && operation.type() != com.reactor.cachedb.core.model.OperationType.PATCH ? "1" : "0");
+        args.add(writeBehindConfig.compactionActive() && !isPatch ? "1" : "0");
         args.add(normalizeObservationTag(PerformanceObservationContext.currentTag()));
         args.add(operation.type().name());
         args.add(operation.metadata().entityName());
         args.add(operation.metadata().tableName());
         args.add(operation.metadata().redisNamespace());
         args.add(operation.metadata().idColumn());
-        args.add(operation.metadata().versionColumn());
-        args.add(operation.metadata().deletedColumn() == null ? "" : operation.metadata().deletedColumn());
+        args.add(versionCol);
+        args.add(deletedCol == null ? "" : deletedCol);
         args.add(operation.metadata().activeMarkerValue());
         args.add(String.valueOf(operation.id()));
         args.add(operation.createdAt().toString());
-        args.add(String.valueOf(columns.size()));
+        args.add(String.valueOf(columnCount));
 
-        for (Map.Entry<String, Object> entry : columns.entrySet()) {
-            args.add(entry.getKey());
-            args.add(operation.type() == com.reactor.cachedb.core.model.OperationType.PATCH
-                    ? PatchColumnValues.encode(entry.getValue())
-                    : entry.getValue() == null ? "__NULL__" : String.valueOf(entry.getValue()));
-        }
+        rawColumns.forEach((colName, colVal) -> {
+            if (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol))) {
+                return;
+            }
+            args.add(colName);
+            args.add(isPatch
+                    ? PatchColumnValues.encode(colVal)
+                    : colVal == null ? "__NULL__" : String.valueOf(colVal));
+        });
         args.add(String.valueOf(expectedVersion));
         if (operation.dependency() == null) {
             args.add("");
@@ -119,6 +131,169 @@ public final class RedisFunctionArgsMapper {
                 operation.traceMetadata().isEmpty() ? trace.capture() : operation.traceMetadata()));
         boolean publish = appendNearInvalidation(args, operation, cachePolicy);
         addTenant(args, operation, publish);
+        return args;
+    }
+
+    private static final class PreEncodedEntityMeta {
+        final byte[] entityName;
+        final byte[] tableName;
+        final byte[] redisNamespace;
+        final byte[] idColumn;
+        final byte[] versionColumn;
+        final byte[] deletedColumn;
+        final byte[] activeMarker;
+        final String[] writableColumnNames;
+        final byte[][] writableColumnNameBytes;
+
+        PreEncodedEntityMeta(com.reactor.cachedb.core.model.EntityMetadata<?, ?> meta) {
+            this.entityName = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(meta.entityName());
+            this.tableName = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(meta.tableName());
+            this.redisNamespace = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(meta.redisNamespace());
+            this.idColumn = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(meta.idColumn());
+            String verCol = meta.versionColumn();
+            String delCol = meta.deletedColumn();
+            this.versionColumn = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(verCol);
+            this.deletedColumn = delCol == null
+                    ? RedisBinaryKeyPrefixes.EMPTY_BYTES : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(delCol);
+            this.activeMarker = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(meta.activeMarkerValue());
+            List<String> cols = meta.columns();
+            ArrayList<String> names = new ArrayList<>(cols.size());
+            ArrayList<byte[]> nameBytes = new ArrayList<>(cols.size());
+            for (int i = 0; i < cols.size(); i++) {
+                String c = cols.get(i);
+                if (c.equals(verCol) || (delCol != null && c.equals(delCol))) continue;
+                names.add(c);
+                nameBytes.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(c));
+            }
+            this.writableColumnNames = names.toArray(String[]::new);
+            this.writableColumnNameBytes = nameBytes.toArray(byte[][]::new);
+        }
+    }
+
+    private static final byte[] OP_UPSERT_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("UPSERT");
+    private static final byte[] OP_PATCH_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("PATCH");
+    private static final byte[] OP_DELETE_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("DELETE");
+    private final java.util.concurrent.ConcurrentHashMap<com.reactor.cachedb.core.model.EntityMetadata<?, ?>, PreEncodedEntityMeta>
+            binaryMetaCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private PreEncodedEntityMeta binaryMeta(com.reactor.cachedb.core.model.EntityMetadata<?, ?> meta) {
+        return binaryMetaCache.computeIfAbsent(meta, PreEncodedEntityMeta::new);
+    }
+
+    private static byte[] opTypeBytes(com.reactor.cachedb.core.model.OperationType type) {
+        return switch (type) {
+            case UPSERT -> OP_UPSERT_BYTES;
+            case PATCH -> OP_PATCH_BYTES;
+            case DELETE -> OP_DELETE_BYTES;
+        };
+    }
+
+    /**
+     * Raw binary {@code FCALL} argument list passing {@code rawPayload} directly as {@code ARGV[1]}
+     * without {@code ~B2:} 6-bit ASCII expansion or UTF-16 {@code String} materialization.
+     */
+    public <T, ID> List<byte[]> upsertBinaryArgs(
+            byte[] rawPayload,
+            WriteOperation<T, ID> operation,
+            CachePolicy cachePolicy,
+            RedisGuardrailConfig guardrailConfig,
+            WriteBehindConfig writeBehindConfig,
+            boolean cacheEntity,
+            long expectedVersion
+    ) {
+        if (operation.type() != com.reactor.cachedb.core.model.OperationType.DELETE) {
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateQueuedColumns(
+                    operation.metadata(), operation.columns());
+        }
+        PreEncodedEntityMeta metaBytes = binaryMeta(operation.metadata());
+        Map<String, Object> rawColumns = operation.columns();
+        boolean isPatch = operation.type() == com.reactor.cachedb.core.model.OperationType.PATCH;
+        boolean directView = !isPatch && rawColumns instanceof com.reactor.cachedb.core.model.DirectEntityColumnMap<?>;
+
+        int columnCount;
+        if (directView) {
+            columnCount = metaBytes.writableColumnNames.length;
+        } else {
+            String versionCol = operation.metadata().versionColumn();
+            String deletedCol = operation.metadata().deletedColumn();
+            columnCount = rawColumns.size();
+            if (versionCol != null && rawColumns.containsKey(versionCol)) columnCount--;
+            if (deletedCol != null && !deletedCol.equals(versionCol) && rawColumns.containsKey(deletedCol)) columnCount--;
+        }
+
+        List<byte[]> args = new ArrayList<>(28 + (columnCount * 2));
+        args.add(rawPayload == null ? RedisBinaryKeyPrefixes.EMPTY_BYTES : rawPayload);
+        args.add(cacheEntity ? RedisBinaryKeyPrefixes.ONE_BYTES : RedisBinaryKeyPrefixes.ZERO_BYTES);
+        args.add(RedisBinaryKeyPrefixes.encodeLongAscii(cachePolicy.entityTtlSeconds()));
+        args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+        args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+        args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+        args.add(RedisBinaryKeyPrefixes.encodeLongAscii(guardrailConfig.tombstoneTtlSeconds()));
+        args.add(writeBehindConfig.compactionActive() && !isPatch
+                ? RedisBinaryKeyPrefixes.ONE_BYTES : RedisBinaryKeyPrefixes.ZERO_BYTES);
+        String obsTag = normalizeObservationTag(PerformanceObservationContext.currentTag());
+        args.add(obsTag.isEmpty() ? RedisBinaryKeyPrefixes.EMPTY_BYTES : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(obsTag));
+        args.add(opTypeBytes(operation.type()));
+        args.add(metaBytes.entityName);
+        args.add(metaBytes.tableName);
+        args.add(metaBytes.redisNamespace);
+        args.add(metaBytes.idColumn);
+        args.add(metaBytes.versionColumn);
+        args.add(metaBytes.deletedColumn);
+        args.add(metaBytes.activeMarker);
+        args.add(RedisBinaryKeyPrefixes.encodeObjectValue(operation.id()));
+        args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(operation.createdAt().toString()));
+        args.add(RedisBinaryKeyPrefixes.encodeLongAscii(columnCount));
+
+        if (directView) {
+            String[] colNames = metaBytes.writableColumnNames;
+            byte[][] colNameBytes = metaBytes.writableColumnNameBytes;
+            for (int i = 0; i < colNames.length; i++) {
+                args.add(colNameBytes[i]);
+                args.add(RedisBinaryKeyPrefixes.encodeObjectValue(rawColumns.get(colNames[i])));
+            }
+        } else {
+            String versionCol = operation.metadata().versionColumn();
+            String deletedCol = operation.metadata().deletedColumn();
+            rawColumns.forEach((colName, colVal) -> {
+                if (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol))) {
+                    return;
+                }
+                args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(colName));
+                args.add(isPatch
+                        ? RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(PatchColumnValues.encode(colVal))
+                        : RedisBinaryKeyPrefixes.encodeObjectValue(colVal));
+            });
+        }
+        args.add(RedisBinaryKeyPrefixes.encodeLongAscii(expectedVersion));
+        if (operation.dependency() == null) {
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+        } else {
+            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(operation.dependency().redisNamespace()));
+            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(operation.dependency().id()));
+            args.add(RedisBinaryKeyPrefixes.encodeLongAscii(operation.dependency().version()));
+        }
+        Map<String, String> traceMeta = operation.traceMetadata().isEmpty() ? trace.capture() : operation.traceMetadata();
+        args.add(traceMeta.isEmpty()
+                ? RedisBinaryKeyPrefixes.EMPTY_BYTES
+                : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(com.reactor.cachedb.core.trace.TraceMetadataCodec.encode(traceMeta)));
+        NearInvalidation inv = nearInvalidation(operation.metadata().redisNamespace(), operation.id(), cachePolicy);
+        boolean publish = !inv.channel().isEmpty();
+        if (publish) {
+            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.channel()));
+            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.message()));
+        }
+        String tenant = RedisTenantWriteGuard.tenant(operation);
+        if (tenant != null) {
+            if (!publish) {
+                args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+                args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            }
+            args.add(RedisBinaryKeyPrefixes.TENANT_TAG_BYTES);
+            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tenant));
+        }
         return args;
     }
 

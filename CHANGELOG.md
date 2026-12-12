@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.5] - 2026-12-12
+
+High-throughput binary transport, off-heap L1 slab, atomic Lua quota, write coalescing, and virtual-thread hot-path release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.5.md) · [TR Notlar](tr/docs/releases/v0.19.5.md)).
+
+### Added
+- **End-to-end raw `byte[]` binary Redis transport (`RedisEntityRepository.withBinaryWireTransport`, `RedisBinaryKeyPrefixes`, `RedisClientOperations`):** Pre-encoded binary UTF-8 key prefixes (zero-`String` ASCII/numeric key encoding), binary `getBytes`/`mgetBytes`/`setBytes`/`setexBytes`/`fcallBytes` with slot-grouped pipelined Cluster `mgetBytes`, cached binary entity metadata in `RedisFunctionArgsMapper.upsertBinaryArgs`, and `RedisFunctionExecutor.upsertBinary`/`upsertBatchBinary` with transparent decoding of legacy `~B2:` and JSON payloads (**-48.1% heap / +34.0% RPS** on point reads, **-34.0% heap / +54.8% RPS** on bulk `findAll(64)`, **-34.4% heap / +49.0% RPS** on writes).
+- **Zero-GC native off-heap ring-slab L1 near-cache tier (`OffHeapNearCacheConfig`, `OffHeapNearCacheSlab`, `RedisNearCacheCoordinator.register`):** Standard Java 21 16-stripe direct-memory ring slab scaling up to **2 GiB / 4,000,000 entries** with off-heap Knuth backward-shift open-addressed indexing, O(1) wrap-around eviction, `StampedLock` lock-free optimistic reads, and full RESP3/PubSub invalidation parity (**-99.5% retained Java heap** for 60,000 entries: `22.06 MiB → 0.10 MiB`, **3.33M lookups/s** at **7–8 µs p99**).
+- **Opt-in adaptive concurrent write micro-batcher (`RedisWriteCoalescingConfig`, `RedisWriteCoalescer`, `RedisEntityRepository.withWriteCoalescing`):** Carrier-pin-free RocksDB-style single-batch leader handoff and `LockSupport` waiter with strict tenant isolation and per-ID conflict splitting (**-95.5% TCP RTTs**, **+41.6% write RPS**, **-26.2% avg latency** across 32 concurrent virtual threads).
+- **Compact binary write-behind stream framing (`RedisCompactStreamCodec`, `RedisWriteOperationMapper.withCompactBinaryStream`):** Schema-ordinal `~SC2:` / sparse `~SC1:` single-field `_b` stream encoding with transparent legacy `"col:*"` decoding (**-55.6% stream wire bytes**, **-85.7% stream fields**).
+- **Zero-Map hot policy admission (`DirectEntityColumnMap`, `EntityHotPolicy.shouldAdmit`):** Eliminates per-row `toColumns()` `LinkedHashMap` materialization across `STATE_WINDOW`/`TIME_WINDOW` checks and save-path column views (**100% `toColumns()` elimination** on admission, **-10.2% save allocation**).
+
+### Changed
+- **Single-RTT atomic Lua tenant quota admission & touch (`RedisPageCacheManager`):** Added `ATOMIC_TENANT_ADMIT_SCRIPT` and `ATOMIC_TENANT_TOUCH_SCRIPT` fast paths replacing multi-RTT distributed lock loops on steady-state bounded-tenant writes (**29 → 5 RTT/write**, **-82.8%**).
+- **Cache-line padded virtual-thread scratch pools (`BinaryPayloadCodec`):** Added 64-stripe false-sharing-free `AtomicReferenceArray` byte/char scratch pools for virtual threads (**-51.8% heap allocation** on `~B2:`, **-36.8%** on raw `byte[]`, up to **+10.6% throughput**).
+- **1-RTT L1-miss `MGET+PTTL`, O(N) atomic batch decode & batched `reconcileHotSet` (`RedisEntityRepository`, `RedisWriteOperationMapper`):** Combined L1-miss `findById()`/`refreshNear()` into 1 pipelined RTT (**-50% RTTs**), replaced O(N×M) `decodeAtomicBatchMembers` scanning with single-pass O(N) decoding (**2.6×–2.95× faster**), switched `compositeCandidatePayloads` to `Utf8Length.of(...)`, and batched `reconcileHotSet` via `MGET` per `ZSCAN` page (**101 → 2 RTTs**, **-98.0%**).
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0` through `0.19.4`.
+- `RedisFunctionsConfig` retains `libraryVersion = "0.19.4"` on `cachedb_v019`; rolling restarts require no Redis Function reload or `FUNCTION FLUSH`.
+
+---
+
 ## [0.19.4] - 2026-11-28
 
 Deep performance, memory, and round-trip optimization release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.4.md) · [TR Notlar](tr/docs/releases/v0.19.4.md)).

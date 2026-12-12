@@ -57,6 +57,31 @@ public interface RedisClientOperations extends AutoCloseable {
         return commands().mget(keys);
     }
 
+    /** True when the underlying client adapter supports raw binary byte[] Redis commands. */
+    default boolean supportsBinaryTransport() {
+        return false;
+    }
+
+    default byte[] getBytes(byte[] key) {
+        return commands().get(key);
+    }
+
+    default List<byte[]> mgetBytes(byte[]... keys) {
+        return commands().mget(keys);
+    }
+
+    default String setBytes(byte[] key, byte[] value) {
+        return commands().set(key, value);
+    }
+
+    default String setexBytes(byte[] key, long ttlSeconds, byte[] value) {
+        return commands().setex(key, ttlSeconds, value);
+    }
+
+    default Object fcallBytes(byte[] name, List<byte[]> keys, List<byte[]> args) {
+        return commands().fcall(name, keys, args);
+    }
+
     /** Read-only admission before materializing payload replies, including a guarded multi-slot path. */
     default List<String> boundedMget(List<String> keys, long maxBytes) {
         if (keys.size() > 512 || maxBytes < 1 || maxBytes > 16L * 1024 * 1024)

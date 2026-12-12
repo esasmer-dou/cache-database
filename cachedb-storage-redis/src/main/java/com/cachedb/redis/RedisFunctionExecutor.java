@@ -21,6 +21,7 @@ public final class RedisFunctionExecutor {
     private final RedisGuardrailConfig guardrailConfig;
     private final WriteBehindConfig writeBehindConfig;
     private final RedisFunctionArgsMapper argsMapper;
+    private final byte[] upsertFunctionNameBytes;
     private final java.util.concurrent.locks.ReentrantLock reloadLock =
             new java.util.concurrent.locks.ReentrantLock();
     private volatile long reloadEpoch;
@@ -74,6 +75,24 @@ public final class RedisFunctionExecutor {
         }
     }
 
+    private Object sendBinary(byte[] name, List<byte[]> keys, List<byte[]> args) {
+        try { return jedis.fcallBytes(name, keys, args); }
+        catch (RuntimeException failure) { RedisTenantProducer.transportFailure(failure); throw failure; }
+    }
+
+    private Object callBinary(byte[] name, List<byte[]> keys, List<byte[]> args) {
+        long epoch = reloadEpoch;
+        try {
+            return sendBinary(name, keys, args);
+        } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+            if (failure.getMessage() != null && failure.getMessage().contains("CacheDB tenant access denied"))
+                throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException("atomic write");
+            if (!missingFunction(failure) || !config.autoLoadLibrary()) throw failure;
+            reload(epoch);
+            return sendBinary(name, keys, args);
+        }
+    }
+
     public RedisFunctionExecutor(
             JedisPooled jedis,
             RedisFunctionsConfig config,
@@ -115,6 +134,9 @@ public final class RedisFunctionExecutor {
         this.guardrailConfig = guardrailConfig;
         this.writeBehindConfig = writeBehindConfig;
         this.argsMapper = argsMapper;
+        this.upsertFunctionNameBytes = config == null || config.upsertFunctionName() == null
+                ? null
+                : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(config.upsertFunctionName());
     }
 
     public boolean enabled() {
@@ -361,6 +383,112 @@ public final class RedisFunctionExecutor {
             if (version <= 0) {
                 throw new IllegalStateException(
                         "Bulk upsert returned a non-positive Redis version: " + version);
+            }
+            versions.add(version);
+        }
+        return List.copyOf(versions);
+    }
+
+    public <T, ID> long upsertBinary(
+            List<byte[]> keys,
+            byte[] rawPayload,
+            WriteOperation<T, ID> operation,
+            CachePolicy cachePolicy,
+            boolean cacheEntity,
+            long expectedVersion) {
+        List<byte[]> routedKeys = keys;
+        if (RedisTenantWriteGuard.tenant(operation) != null) {
+            ArrayList<byte[]> withTenant = new ArrayList<>(keys.size() + 1);
+            withTenant.addAll(keys);
+            byte[] verKey = keys.get(1);
+            byte[] tenantKey = new byte[verKey.length + RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES.length];
+            System.arraycopy(verKey, 0, tenantKey, 0, verKey.length);
+            System.arraycopy(RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES, 0, tenantKey, verKey.length,
+                    RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES.length);
+            withTenant.add(tenantKey);
+            routedKeys = withTenant;
+        }
+        List<byte[]> args = argsMapper.upsertBinaryArgs(
+                rawPayload,
+                operation,
+                cachePolicy,
+                guardrailConfig,
+                writeBehindConfig,
+                cacheEntity,
+                expectedVersion);
+        Object result = callBinary(upsertFunctionNameBytes, routedKeys, args);
+        long version = toLong(result);
+        if (version < 0L) {
+            throw new OptimisticWriteConflictException(
+                    operation.metadata().entityName(),
+                    operation.id(),
+                    expectedVersion,
+                    -(version + 1L));
+        }
+        return version;
+    }
+
+    public record BinaryUpsertRequest(
+            List<byte[]> keys,
+            byte[] rawPayload,
+            WriteOperation<?, ?> operation,
+            CachePolicy cachePolicy,
+            boolean cacheEntity) {}
+
+    public List<Long> upsertBatchBinary(List<BinaryUpsertRequest> requests) {
+        if (requests == null || requests.isEmpty()) {
+            return List.of();
+        }
+        if (requests.size() > 128) {
+            throw new IllegalArgumentException("Upsert chunks contain at most 128 rows");
+        }
+        ArrayList<List<byte[]>> framedKeys = new ArrayList<>(requests.size());
+        ArrayList<List<byte[]>> framedArgs = new ArrayList<>(requests.size());
+        for (BinaryUpsertRequest request : requests) {
+            List<byte[]> routedKeys = request.keys();
+            if (RedisTenantWriteGuard.tenant(request.operation()) != null) {
+                ArrayList<byte[]> withTenant = new ArrayList<>(routedKeys.size() + 1);
+                withTenant.addAll(routedKeys);
+                byte[] verKey = routedKeys.get(1);
+                byte[] tenantKey = new byte[verKey.length + RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES.length];
+                System.arraycopy(verKey, 0, tenantKey, 0, verKey.length);
+                System.arraycopy(RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES, 0, tenantKey, verKey.length,
+                        RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES.length);
+                withTenant.add(tenantKey);
+                routedKeys = withTenant;
+            }
+            framedKeys.add(routedKeys);
+            framedArgs.add(argsMapper.upsertBinaryArgs(
+                    request.rawPayload(),
+                    request.operation(),
+                    request.cachePolicy(),
+                    guardrailConfig,
+                    writeBehindConfig,
+                    request.cacheEntity(),
+                    -1L));
+        }
+        ArrayList<Response<Object>> responses = new ArrayList<>(requests.size());
+        try (AbstractPipeline pipeline = jedis.pipeline()) {
+            for (int i = 0; i < requests.size(); i++) {
+                responses.add(pipeline.fcall(upsertFunctionNameBytes, framedKeys.get(i), framedArgs.get(i)));
+            }
+            pipeline.sync();
+        }
+        ArrayList<Long> versions = new ArrayList<>(responses.size());
+        for (int i = 0; i < responses.size(); i++) {
+            Object result;
+            try {
+                result = responses.get(i).get();
+            } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+                if (failure.getMessage() != null && failure.getMessage().contains("CacheDB tenant access denied")) {
+                    throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException("atomic batch write");
+                }
+                if (!missingFunction(failure) || !config.autoLoadLibrary()) throw failure;
+                result = callBinary(upsertFunctionNameBytes, framedKeys.get(i), framedArgs.get(i));
+            }
+            long version = toLong(result);
+            if (version <= 0) {
+                throw new IllegalStateException("Bulk binary upsert returned a non-positive Redis version: " + version);
             }
             versions.add(version);
         }
