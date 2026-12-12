@@ -8,48 +8,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.19.5] - 2026-12-12
 
-High-throughput binary transport, off-heap L1 slab, atomic Lua quota, write coalescing, and virtual-thread hot-path release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.5.md) · [TR Notlar](tr/docs/releases/v0.19.5.md)).
+Throughput, memory, and round-trip optimization release on Java 21 ([EN Notes](docs/releases/v0.19.5.md) · [TR Notlar](tr/docs/releases/v0.19.5.md)).
 
 ### Added
-- **End-to-end raw `byte[]` binary Redis transport (`RedisEntityRepository.withBinaryWireTransport`, `RedisBinaryKeyPrefixes`, `RedisClientOperations`):** Pre-encoded binary UTF-8 key prefixes (zero-`String` ASCII/numeric key encoding), binary `getBytes`/`mgetBytes`/`setBytes`/`setexBytes`/`fcallBytes` with slot-grouped pipelined Cluster `mgetBytes`, cached binary entity metadata in `RedisFunctionArgsMapper.upsertBinaryArgs`, and `RedisFunctionExecutor.upsertBinary`/`upsertBatchBinary` with transparent decoding of legacy `~B2:` and JSON payloads (**-48.1% heap / +34.0% RPS** on point reads, **-34.0% heap / +54.8% RPS** on bulk `findAll(64)`, **-34.4% heap / +49.0% RPS** on writes).
-- **Zero-GC native off-heap ring-slab L1 near-cache tier (`OffHeapNearCacheConfig`, `OffHeapNearCacheSlab`, `RedisNearCacheCoordinator.register`):** Standard Java 21 16-stripe direct-memory ring slab scaling up to **2 GiB / 4,000,000 entries** with off-heap Knuth backward-shift open-addressed indexing, O(1) wrap-around eviction, `StampedLock` lock-free optimistic reads, and full RESP3/PubSub invalidation parity (**-99.5% retained Java heap** for 60,000 entries: `22.06 MiB → 0.10 MiB`, **3.33M lookups/s** at **7–8 µs p99**).
-- **Opt-in adaptive concurrent write micro-batcher (`RedisWriteCoalescingConfig`, `RedisWriteCoalescer`, `RedisEntityRepository.withWriteCoalescing`):** Carrier-pin-free RocksDB-style single-batch leader handoff and `LockSupport` waiter with strict tenant isolation and per-ID conflict splitting (**-95.5% TCP RTTs**, **+41.6% write RPS**, **-26.2% avg latency** across 32 concurrent virtual threads).
-- **Compact binary write-behind stream framing (`RedisCompactStreamCodec`, `RedisWriteOperationMapper.withCompactBinaryStream`):** Schema-ordinal `~SC2:` / sparse `~SC1:` single-field `_b` stream encoding with transparent legacy `"col:*"` decoding (**-55.6% stream wire bytes**, **-85.7% stream fields**).
-- **Zero-Map hot policy admission (`DirectEntityColumnMap`, `EntityHotPolicy.shouldAdmit`):** Eliminates per-row `toColumns()` `LinkedHashMap` materialization across `STATE_WINDOW`/`TIME_WINDOW` checks and save-path column views (**100% `toColumns()` elimination** on admission, **-10.2% save allocation**).
+- **Raw `byte[]` binary Redis transport:** Opt-in binary reads/writes and pre-encoded binary keys (**-34% to -48% heap**, **+34% to +55% RPS**) with transparent decoding of existing `~B2:` and JSON payloads.
+- **Off-heap L1 near-cache tier:** Opt-in native off-heap ring-slab cache scaling up to **2 GiB / 4M entries** (**-99.5% retained Java heap** for 60K entries) with full RESP3/PubSub invalidation.
+- **Adaptive write micro-batcher:** Opt-in concurrent write coalescing for virtual threads (**-95.5% TCP RTTs**, **+41.6% write RPS**, **-26.2% avg latency**).
+- **Compact binary write-behind streams & zero-Map admission:** Opt-in compact `_b` stream framing (**-55.6% size**, **-85.7% fields**) and zero-Map hot-policy checks.
 
 ### Changed
-- **Single-RTT atomic Lua tenant quota admission & touch (`RedisPageCacheManager`):** Added `ATOMIC_TENANT_ADMIT_SCRIPT` and `ATOMIC_TENANT_TOUCH_SCRIPT` fast paths replacing multi-RTT distributed lock loops on steady-state bounded-tenant writes (**29 → 5 RTT/write**, **-82.8%**).
-- **Cache-line padded virtual-thread scratch pools (`BinaryPayloadCodec`):** Added 64-stripe false-sharing-free `AtomicReferenceArray` byte/char scratch pools for virtual threads (**-51.8% heap allocation** on `~B2:`, **-36.8%** on raw `byte[]`, up to **+10.6% throughput**).
-- **1-RTT L1-miss `MGET+PTTL`, O(N) atomic batch decode & batched `reconcileHotSet` (`RedisEntityRepository`, `RedisWriteOperationMapper`):** Combined L1-miss `findById()`/`refreshNear()` into 1 pipelined RTT (**-50% RTTs**), replaced O(N×M) `decodeAtomicBatchMembers` scanning with single-pass O(N) decoding (**2.6×–2.95× faster**), switched `compositeCandidatePayloads` to `Utf8Length.of(...)`, and batched `reconcileHotSet` via `MGET` per `ZSCAN` page (**101 → 2 RTTs**, **-98.0%**).
+- **Single-RTT atomic Lua tenant quotas:** Cut bounded-tenant write round-trips by **82.8%** (`29 → 5 RTT/write`).
+- **Virtual-thread codec pools & hot-path RTT cuts:** Lock-free virtual-thread scratch pools (**-51.8% `~B2:` alloc**), 1-RTT L1-miss `GET+PTTL` (**-50% RTT**), O(N) atomic batch decoding (**2.6×–2.95× faster**), and batched `reconcileHotSet` (**101 → 2 RTTs**, **-98%**).
 
 ### Upgrade Notes
-- Drop-in upgrade from `0.19.0` through `0.19.4`.
-- `RedisFunctionsConfig` retains `libraryVersion = "0.19.4"` on `cachedb_v019`; rolling restarts require no Redis Function reload or `FUNCTION FLUSH`.
+- Drop-in upgrade from `0.19.0`–`0.19.4`; `libraryVersion` stays `"0.19.4"` (no Redis Function reload needed).
 
 ---
 
 ## [0.19.4] - 2026-11-28
 
-Deep performance, memory, and round-trip optimization release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.4.md) · [TR Notlar](tr/docs/releases/v0.19.4.md)).
+Performance, memory, and round-trip optimization release on Java 21 ([EN Notes](docs/releases/v0.19.4.md) · [TR Notlar](tr/docs/releases/v0.19.4.md)).
 
 ### Added
-- **Direct generated JDBC `ResultSet` hydration (`EntityCodec.fromResultSet`, `CacheEntityProcessor`):** Compile-time generated ordinal-indexed `ResultSet` decoders for unencrypted entities plus O(1) case-insensitive `RowSchema`/`IndexedRowMap` fallback, cutting JDBC hydration heap allocation by ~76% and accelerating row loading by ~56%.
-- **Request-scoped query index planning & single-RTT Lua helpers (`RedisQueryIndexManager`):** Added `IndexQueryScope` request memoization and `EVALSHA` Lua scripts for histograms (`51 → 1 RTT`) and bounded `SMEMBERS`/`ZRANGEBYSCORE` (`2 → 1 RTT`), cutting combined index planning RTTs by ~81%.
-- **Lock-free entity registry & O(1) type lookup (`DefaultEntityRegistry`, `EntityRegistry.findByType`):** Replaced read-locked registry snapshots with a Copy-On-Write `RegistrySnapshot` (**31.6× faster** under 8-thread contention, **-91% allocation**).
-- **Decoded-only L1 near-cache storage (`RedisNearCacheCoordinator.Store.putDecoded`):** Eliminated duplicate raw payload retention for deeply-immutable entities (**3× more entries** in the same byte budget) with intrusive doubly-linked LRU eviction and single-`nanoTime` lookups (**+22% 8-thread L1 TPS**).
+- **Direct JDBC `ResultSet` hydration:** Compile-time indexed row decoding (**+56% faster**, **-76% heap/row**).
+- **Query planning cache & single-RTT Lua helpers:** Cut combined index planning RTTs by **81%**.
+- **Lock-free entity registry:** Copy-On-Write snapshot (**31.6× faster**, **-91% heap**).
+- **Decoded-only L1 near cache:** **3× more immutable entries** in the same byte budget (**+22% throughput**).
 
 ### Changed
-- **Zero-CAS `BinaryPayloadCodec` & `VERSION_3_ENVELOPE`:** Platform-thread `ThreadLocal` scratch buffers, single-pass C2-inlined ASCII encoding, zero-allocation `OffsetDateTime`, 64-bit `lowPresenceMask`, cached `Enum` constant arrays, and binary schema-version envelopes (**+18–21% faster**, **-27% to -38% allocation**).
-- **Multi-provider SQL & write-behind batching:** Cached physical JDBC connection schema context in `JdbcWriteFence`, constant-SQL PostgreSQL `UNNEST` claims/upserts/deletes, 1-RTT SQL Server `OPENJSON` claims & combined `LOCK_TIMEOUT` swap, Oracle `JSON_TABLE` seeding & O(log N) `ORA-00001` bisect recovery, single-query batched `JdbcTenantPurgeGuard.authorizeWrites` (`16 → 1 SQL RTT`), pipelined `XACK + XDEL` in `RedisWriteBehindWorker`, and `EVALSHA` in `RedisDurabilityTracker` / `RedisVersionedHydrator` / `RedisStandaloneIndexSnapshot`.
-- **Redis index diffs, residual preload & Spring/JSON/Spool tuning:** Preloaded residual filter entities (-50% `MGET`+decode), diff-only index metadata updates with non-score `ZREM` skipped (-33% commands), lock-free `CacheDbCache` L1 + cached scalars, lower-allocation `MicrometerCacheObservationRecorder` (-17% allocation), single/final-page `count()` skip in `AbstractCacheDbSpringDataRepository` (-50% calls), raw binary DEFLATE in `SnapshotSpool` (-25% disk, 2× faster, -83% allocation), single-pass `JsonTokenWriter` + `UnsynchronizedStringReader`, and lock-free CAS `JdbcPooledSequenceIdGenerator`.
+- **Faster codecs, SQL batching & Spring/Spool tuning:** Zero-CAS binary codecs (**+18–21% faster**), batched PostgreSQL/SQL Server/Oracle flushers & multi-tenant guards (**-94% SQL RTTs**), pipelined write-behind acks, lock-free Spring Cache L1, binary `SnapshotSpool` (**2× faster**, **-83% heap**), and redundant `count()` skips (**-50%**).
 
 ### Fixed
-- **`ProjectionSchema` null-field `BINARY_V2` decoding:** Marked all schema ordinals present in `fromWireBytes` and `fromBinaryRedisValue` so nullable projection columns decode cleanly as `null` instead of throwing `IllegalArgumentException`.
-- **`RedisWriteBehindWorker` dead-code compaction guard & `MssqlWriteBehindFlusher` probe sizing:** Fixed the unreachable protection guard before batch compaction and corrected `maxProbeRows` to use SQL Server's 2-parameter-per-row probe limit.
+- Fixed null-field `BINARY_V2` projection decoding, write-behind compaction guard ordering, and SQL Server probe sizing.
 
 ### Upgrade Notes
-- Drop-in upgrade from `0.19.0` through `0.19.3`.
-- `RedisFunctionsConfig` advances `libraryVersion` to `"0.19.4"` on `cachedb_v019` so startup performs automatic lease-coordinated `FUNCTION LOAD REPLACE` without `FUNCTION FLUSH`.
+- Drop-in upgrade from `0.19.0`–`0.19.3`; `libraryVersion` advances to `"0.19.4"` automatically without `FUNCTION FLUSH`.
 
 ---
 
