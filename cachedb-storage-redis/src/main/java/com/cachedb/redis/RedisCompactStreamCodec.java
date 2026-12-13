@@ -41,10 +41,24 @@ final class RedisCompactStreamCodec {
     }
 
     static <T, ID> String encode(WriteOperation<T, ID> operation, String encodedTrace, boolean ordinalMode) {
+        return encodeInternal(operation, encodedTrace, ordinalMode, false);
+    }
+
+    static <T, ID> String encodeForFcall(WriteOperation<T, ID> operation, String encodedTrace, boolean ordinalMode) {
+        return encodeInternal(operation, encodedTrace, ordinalMode, true);
+    }
+
+    private static <T, ID> String encodeInternal(
+            WriteOperation<T, ID> operation,
+            String encodedTrace,
+            boolean ordinalMode,
+            boolean skipLuaInjectedColumns) {
         EntityMetadata<T, ID> meta = operation.metadata();
         Map<String, Object> cols = operation.columns();
         boolean isPatch = operation.type() == OperationType.PATCH;
         boolean useOrdinal = ordinalMode && !isPatch && meta.columns() != null && !meta.columns().isEmpty();
+        String versionCol = skipLuaInjectedColumns ? meta.versionColumn() : null;
+        String deletedCol = (skipLuaInjectedColumns && !isPatch) ? meta.deletedColumn() : null;
 
         if (useOrdinal) {
             List<String> schemaCols = meta.columns();
@@ -70,6 +84,10 @@ final class RedisCompactStreamCodec {
                     null);
             for (int i = 0; i < schemaCols.size(); i++) {
                 String colName = schemaCols.get(i);
+                if (skipLuaInjectedColumns
+                        && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
+                    continue;
+                }
                 Object v = cols.get(colName);
                 if (v != null) {
                     w.writeString(HEADER_FIELDS + i, String.valueOf(v));
@@ -79,6 +97,10 @@ final class RedisCompactStreamCodec {
         }
 
         int colCount = cols.size();
+        if (skipLuaInjectedColumns) {
+            if (versionCol != null && cols.containsKey(versionCol)) colCount--;
+            if (deletedCol != null && !deletedCol.equals(versionCol) && cols.containsKey(deletedCol)) colCount--;
+        }
         int totalFields = HEADER_FIELDS + 1 + (colCount * 2);
         BinaryPayloadCodec.StringWriter w = BinaryPayloadCodec.stringWriter(totalFields, 224);
         writeHeader(
@@ -100,10 +122,14 @@ final class RedisCompactStreamCodec {
                 operation.dependency() == null ? 0L : operation.dependency().version(),
                 null);
         w.writeInt(HEADER_FIELDS, colCount);
-        int ord = HEADER_FIELDS + 1;
-        for (Map.Entry<String, Object> entry : cols.entrySet()) {
-            w.writeString(ord++, entry.getKey());
-            Object val = entry.getValue();
+        int[] ordRef = {HEADER_FIELDS + 1};
+        cols.forEach((colName, val) -> {
+            if (skipLuaInjectedColumns
+                    && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
+                return;
+            }
+            int ord = ordRef[0];
+            w.writeString(ord++, colName);
             if (isPatch) {
                 w.writeString(ord++, PatchColumnValues.encode(val));
             } else if (val != null) {
@@ -111,7 +137,8 @@ final class RedisCompactStreamCodec {
             } else {
                 ord++;
             }
-        }
+            ordRef[0] = ord;
+        });
         return PREFIX_NAMED + w.toString();
     }
 

@@ -238,14 +238,38 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
 
                 long currentBacklog = backlogLength(now);
                 lastObservedBacklog.set(currentBacklog);
-                for (Entry<String, List<StreamEntry>> response : responses) {
-                    processEntries(response.getKey(), response.getValue(), currentBacklog);
-                }
+                processResponses(responses, currentBacklog);
             } catch (RuntimeException exception) {
                 captureError(exception);
                 sleepQuietly(config.retryBackoffMillis());
             }
         }
+    }
+
+    void processResponses(List<Entry<String, List<StreamEntry>>> responses, long currentBacklog) {
+        if (responses == null || responses.isEmpty()) {
+            return;
+        }
+        Entry<String, List<StreamEntry>> singleNonEmpty = null;
+        int nonEmptyCount = 0;
+        for (Entry<String, List<StreamEntry>> response : responses) {
+            if (response.getValue() != null && !response.getValue().isEmpty()) {
+                singleNonEmpty = response;
+                nonEmptyCount++;
+            }
+        }
+        if (nonEmptyCount == 0) {
+            return;
+        }
+        if (nonEmptyCount == 1) {
+            processEntries(singleNonEmpty.getKey(), singleNonEmpty.getValue(), currentBacklog);
+            return;
+        }
+        List<PendingEntry> candidates =
+                config.compactionActive()
+                        ? resolveCompactionEntriesMultiStream(responses)
+                        : rawEntriesMultiStream(responses);
+        processCandidates(candidates, currentBacklog);
     }
 
     private void processEntries(
@@ -258,6 +282,13 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 config.compactionActive()
                         ? resolveCompactionEntries(sourceStreamKey, entries)
                         : rawEntries(sourceStreamKey, entries);
+        processCandidates(candidates, currentBacklog);
+    }
+
+    private void processCandidates(List<PendingEntry> candidates, long currentBacklog) {
+        if (candidates == null || candidates.isEmpty()) {
+            return;
+        }
 
         List<PendingEntry> ordinary = new ArrayList<>(candidates.size());
         for (var candidate : candidates) {
@@ -327,6 +358,68 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         return candidates;
     }
 
+    private List<PendingEntry> rawEntriesMultiStream(List<Entry<String, List<StreamEntry>>> responses) {
+        int total = 0;
+        for (Entry<String, List<StreamEntry>> response : responses) {
+            if (response.getValue() != null) total += response.getValue().size();
+        }
+        List<PendingEntry> candidates = new ArrayList<>(total);
+        for (Entry<String, List<StreamEntry>> response : responses) {
+            List<StreamEntry> entries = response.getValue();
+            if (entries == null || entries.isEmpty()) continue;
+            String sourceStreamKey = response.getKey();
+            for (StreamEntry entry : entries) {
+                candidates.add(
+                        stampedEntry(entry, entry.getFields(), List.of(entry.getID()), false, sourceStreamKey));
+            }
+        }
+        return candidates;
+    }
+
+    private List<PendingEntry> resolveCompactionEntriesMultiStream(
+            List<Entry<String, List<StreamEntry>>> responses) {
+        LinkedHashMap<CompactionStreamGenerationKey, CompactionTokenGroup> tokenGroups = new LinkedHashMap<>();
+        ArrayList<PendingEntry> atomic = new ArrayList<>();
+        for (Entry<String, List<StreamEntry>> response : responses) {
+            List<StreamEntry> entries = response.getValue();
+            if (entries == null || entries.isEmpty()) continue;
+            String sourceStreamKey = response.getKey();
+            for (StreamEntry entry : entries) {
+                if (entry.getFields().containsKey("batchCount")
+                        || "PATCH".equals(entry.getFields().get("type"))) {
+                    atomic.add(
+                            stampedEntry(entry, entry.getFields(), List.of(entry.getID()), false, sourceStreamKey));
+                    continue;
+                }
+                mapper.validateGenerationNotice(entry.getFields());
+                String namespace = entry.getFields().get("namespace");
+                String id = entry.getFields().get("id");
+                if (namespace == null || id == null) {
+                    ackToken(sourceStreamKey, entry.getID());
+                    continue;
+                }
+                tokenGroups.compute(
+                        CompactionStreamGenerationKey.of(sourceStreamKey, namespace, id, entry.getFields()),
+                        (ignored, currentGroup) ->
+                                currentGroup == null
+                                        ? CompactionTokenGroup.initial(sourceStreamKey, entry, namespace, id)
+                                        : currentGroup.merge(entry));
+            }
+        }
+        if (tokenGroups.isEmpty()) {
+            return atomic;
+        }
+        ArrayList<CompactionTokenGroup> orderedGroups = new ArrayList<>(tokenGroups.values());
+        ArrayList<PendingEntry> candidates = new ArrayList<>(orderedGroups.size());
+        int chunkSize = compactionPayloadFetchChunkSize(orderedGroups.size());
+        for (int start = 0; start < orderedGroups.size(); start += chunkSize) {
+            int end = Math.min(orderedGroups.size(), start + chunkSize);
+            candidates.addAll(resolveCompactionChunk(orderedGroups.subList(start, end)));
+        }
+        atomic.addAll(candidates);
+        return atomic;
+    }
+
     private List<PendingEntry> resolveCompactionEntries(
             String sourceStreamKey, List<StreamEntry> entries) {
         LinkedHashMap<CompactionGenerationKey, CompactionTokenGroup> tokenGroups = new LinkedHashMap<>();
@@ -349,7 +442,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                     CompactionGenerationKey.of(namespace,id,entry.getFields()),
                     (ignored, currentGroup) ->
                             currentGroup == null
-                                    ? CompactionTokenGroup.initial(entry, namespace, id)
+                                    ? CompactionTokenGroup.initial(sourceStreamKey, entry, namespace, id)
                                     : currentGroup.merge(entry));
         }
         if (tokenGroups.isEmpty()) {
@@ -361,43 +454,45 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         int chunkSize = compactionPayloadFetchChunkSize(orderedGroups.size());
         for (int start = 0; start < orderedGroups.size(); start += chunkSize) {
             int end = Math.min(orderedGroups.size(), start + chunkSize);
-            candidates.addAll(
-                    resolveCompactionChunk(sourceStreamKey, orderedGroups.subList(start, end)));
+            candidates.addAll(resolveCompactionChunk(orderedGroups.subList(start, end)));
         }
         atomic.addAll(candidates);
         return atomic;
     }
 
-    private List<PendingEntry> resolveCompactionChunk(
-            String sourceStreamKey, List<CompactionTokenGroup> tokenGroups) {
-        LinkedHashMap<EntityKey, Response<Map<String, String>>> payloadResponses =
-                new LinkedHashMap<>(tokenGroups.size());
-        AbstractPipeline pipeline = jedis.pipeline();
-        try {
+    private List<PendingEntry> resolveCompactionChunk(List<CompactionTokenGroup> tokenGroups) {
+        AbstractPipeline pipeline = null;
+        if (!jedis.clustered()) {
+            try {
+                pipeline = jedis.pipeline();
+            } catch (UnsupportedOperationException ignored) {
+                pipeline = null;
+            }
+        }
+        if (pipeline == null) {
+            return resolveCompactionChunkSequential(tokenGroups);
+        }
+        ArrayList<Response<Map<String, String>>> payloadResponses = new ArrayList<>(tokenGroups.size());
+        try (AbstractPipeline activePipe = pipeline) {
             for (CompactionTokenGroup tokenGroup : tokenGroups) {
-                payloadResponses.put(
-                        EntityKey.of(tokenGroup.namespace(), tokenGroup.id()),
-                        pipeline.hgetAll(
+                payloadResponses.add(
+                        activePipe.hgetAll(
                                 keyStrategy.compactionPayloadKey(
                                         tokenGroup.namespace(), tokenGroup.id())));
             }
-            pipeline.sync();
+            activePipe.sync();
         } catch (RuntimeException exception) {
             if (!isTransientRedisTimeout(exception)) {
                 throw exception;
             }
-            return resolveCompactionChunkSequential(sourceStreamKey, tokenGroups);
-        } finally {
-            pipeline.close();
+            return resolveCompactionChunkSequential(tokenGroups);
         }
 
         ArrayList<PendingEntry> candidates = new ArrayList<>(tokenGroups.size());
-        for (CompactionTokenGroup tokenGroup : tokenGroups) {
-            Map<String, String> body =
-                    payloadResponses
-                            .get(EntityKey.of(tokenGroup.namespace(), tokenGroup.id()))
-                            .get();
-            PendingEntry pendingEntry = resolveCompactionEntry(sourceStreamKey, tokenGroup, body);
+        for (int i = 0; i < tokenGroups.size(); i++) {
+            CompactionTokenGroup tokenGroup = tokenGroups.get(i);
+            Map<String, String> body = payloadResponses.get(i).get();
+            PendingEntry pendingEntry = resolveCompactionEntry(tokenGroup.sourceStreamKey(), tokenGroup, body);
             if (pendingEntry != null) {
                 candidates.add(pendingEntry);
             }
@@ -405,8 +500,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         return candidates;
     }
 
-    private List<PendingEntry> resolveCompactionChunkSequential(
-            String sourceStreamKey, List<CompactionTokenGroup> tokenGroups) {
+    private List<PendingEntry> resolveCompactionChunkSequential(List<CompactionTokenGroup> tokenGroups) {
         ArrayList<PendingEntry> candidates = new ArrayList<>(tokenGroups.size());
         for (CompactionTokenGroup tokenGroup : tokenGroups) {
             Map<String, String> body;
@@ -422,7 +516,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 }
                 throw exception;
             }
-            PendingEntry pendingEntry = resolveCompactionEntry(sourceStreamKey, tokenGroup, body);
+            PendingEntry pendingEntry = resolveCompactionEntry(tokenGroup.sourceStreamKey(), tokenGroup, body);
             if (pendingEntry != null) {
                 candidates.add(pendingEntry);
             }
@@ -511,9 +605,9 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         // A delta needs its predecessor even when a newer delta is already accepted.
         if (entries.stream().anyMatch(entry -> entry.operation().type()
                 == com.reactor.cachedb.core.model.OperationType.PATCH)) return coalesceUnversionedPatches(entries);
-        LinkedHashMap<EntityKey, PendingEntry> latestEntries = new LinkedHashMap<>();
+        LinkedHashMap<StreamEntityKey, PendingEntry> latestEntries = new LinkedHashMap<>();
         for (PendingEntry entry : entries) {
-            EntityKey key = EntityKey.of(entry.operation());
+            StreamEntityKey key = StreamEntityKey.of(entry.sourceStreamKey(), entry.operation());
             PendingEntry current = latestEntries.get(key);
             if (current == null) {
                 latestEntries.put(key, entry);
@@ -881,17 +975,19 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         jedis.commands().xdel(pendingEntry.sourceStreamKey(), ackIds);
     }
 
-    private void ackPendingEntries(List<PendingEntry> pendingEntries) {
+    void ackPendingEntries(List<PendingEntry> pendingEntries) {
         if (pendingEntries == null || pendingEntries.isEmpty()) {
             return;
         }
         LinkedHashMap<String, ArrayList<StreamEntryID>> ackIdsByStream = new LinkedHashMap<>();
-        ArrayList<QueuedWriteOperation> pipelineableCompactions = null;
+        ArrayList<QueuedWriteOperation> batchableCompactions = null;
         String compactionFnName =
                 functionExecutor != null && functionExecutor.enabled()
                         ? functionExecutor.compactionCompleteFunctionName()
                         : null;
-        boolean canPipelineCompaction = !jedis.clustered() && compactionFnName != null;
+        boolean batchCompactionSupported =
+                functionExecutor != null && functionExecutor.supportsBatchCompactionComplete();
+        boolean canBatchCompaction = compactionFnName != null && (batchCompactionSupported || !jedis.clustered());
         boolean hasGlobalStamps = com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps();
         for (PendingEntry pendingEntry : pendingEntries) {
             if (pendingEntry.ackIds().isEmpty()) {
@@ -900,11 +996,11 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             if (pendingEntry.compacted()) {
                 var envelope = pendingEntry.generationEnvelope();
                 boolean unprotectedEnvelope = envelope == null || !envelope.protectedEnvelope();
-                if (canPipelineCompaction && unprotectedEnvelope && !hasGlobalStamps) {
-                    if (pipelineableCompactions == null) {
-                        pipelineableCompactions = new ArrayList<>(pendingEntries.size());
+                if (canBatchCompaction && unprotectedEnvelope && !hasGlobalStamps) {
+                    if (batchableCompactions == null) {
+                        batchableCompactions = new ArrayList<>(pendingEntries.size());
                     }
-                    pipelineableCompactions.add(pendingEntry.operation());
+                    batchableCompactions.add(pendingEntry.operation());
                 } else {
                     try(var original=com.reactor.cachedb.core.protection.TenantWriteStampContext.restore(
                             List.of(pendingEntry.generationEnvelope()))){
@@ -916,16 +1012,71 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                     .computeIfAbsent(pendingEntry.sourceStreamKey(), ignored -> new ArrayList<>())
                     .addAll(pendingEntry.ackIds());
         }
-        if (pipelineableCompactions != null || !ackIdsByStream.isEmpty()) {
-            var pipe = jedis.pipeline();
+
+        if (!jedis.clustered() && (batchableCompactions != null || !ackIdsByStream.isEmpty())) {
+            AbstractPipeline pipe = null;
+            try {
+                pipe = jedis.pipeline();
+            } catch (UnsupportedOperationException ignored) {
+                pipe = null;
+            }
             if (pipe != null) {
-                try (pipe) {
+                try (AbstractPipeline activePipe = pipe) {
+                    if (batchableCompactions != null && batchCompactionSupported && batchableCompactions.size() > 1) {
+                        String batchFnName = functionExecutor.compactionCompleteBatchFunctionName();
+                        LinkedHashMap<String, ArrayList<QueuedWriteOperation>> byStats =
+                                groupCompactionsByStatsKey(batchableCompactions, false);
+                        ArrayList<List<QueuedWriteOperation>> dispatchedChunks = new ArrayList<>(byStats.size());
+                        ArrayList<redis.clients.jedis.Response<Object>> chunkResponses = new ArrayList<>(byStats.size());
+                        for (Entry<String, ArrayList<QueuedWriteOperation>> group : byStats.entrySet()) {
+                            String statsKey = group.getKey();
+                            ArrayList<QueuedWriteOperation> ops = group.getValue();
+                            for (int start = 0; start < ops.size(); start += 128) {
+                                int end = Math.min(ops.size(), start + 128);
+                                List<QueuedWriteOperation> chunk = ops.subList(start, end);
+                                ArrayList<String> keys = new ArrayList<>(1 + (chunk.size() * 3));
+                                ArrayList<String> args = new ArrayList<>(1 + (chunk.size() * 3));
+                                keys.add(statsKey);
+                                args.add(Integer.toString(chunk.size()));
+                                for (QueuedWriteOperation op : chunk) {
+                                    keys.add(keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()));
+                                    keys.add(keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id()));
+                                    keys.add(keyStrategy.compactionStreamKey(
+                                            config.compactionStreamKey(),
+                                            op.redisNamespace(),
+                                            op.id(),
+                                            config.compactionShardCount()));
+                                    args.add(op.redisNamespace());
+                                    args.add(op.id());
+                                    args.add(String.valueOf(op.version()));
+                                }
+                                dispatchedChunks.add(chunk);
+                                chunkResponses.add(activePipe.fcall(batchFnName, keys, args));
+                            }
+                        }
+                        for (Entry<String, ArrayList<StreamEntryID>> entry : ackIdsByStream.entrySet()) {
+                            StreamEntryID[] ackIds = entry.getValue().toArray(StreamEntryID[]::new);
+                            activePipe.xack(entry.getKey(), config.activeConsumerGroup(), ackIds);
+                            activePipe.xdel(entry.getKey(), ackIds);
+                        }
+                        activePipe.sync();
+                        for (int i = 0; i < chunkResponses.size(); i++) {
+                            try {
+                                chunkResponses.get(i).get();
+                            } catch (RuntimeException compError) {
+                                for (QueuedWriteOperation op : dispatchedChunks.get(i)) {
+                                    completeCompaction(op);
+                                }
+                            }
+                        }
+                        return;
+                    }
                     ArrayList<redis.clients.jedis.Response<Object>> compResponses = null;
-                    if (pipelineableCompactions != null) {
-                        compResponses = new ArrayList<>(pipelineableCompactions.size());
-                        for (QueuedWriteOperation op : pipelineableCompactions) {
+                    if (batchableCompactions != null) {
+                        compResponses = new ArrayList<>(batchableCompactions.size());
+                        for (QueuedWriteOperation op : batchableCompactions) {
                             compResponses.add(
-                                    pipe.fcall(
+                                    activePipe.fcall(
                                             compactionFnName,
                                             List.of(
                                                     keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()),
@@ -941,16 +1092,16 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                     }
                     for (Entry<String, ArrayList<StreamEntryID>> entry : ackIdsByStream.entrySet()) {
                         StreamEntryID[] ackIds = entry.getValue().toArray(StreamEntryID[]::new);
-                        pipe.xack(entry.getKey(), config.activeConsumerGroup(), ackIds);
-                        pipe.xdel(entry.getKey(), ackIds);
+                        activePipe.xack(entry.getKey(), config.activeConsumerGroup(), ackIds);
+                        activePipe.xdel(entry.getKey(), ackIds);
                     }
-                    pipe.sync();
+                    activePipe.sync();
                     if (compResponses != null) {
                         for (int i = 0; i < compResponses.size(); i++) {
                             try {
                                 compResponses.get(i).get();
                             } catch (RuntimeException compError) {
-                                completeCompaction(pipelineableCompactions.get(i));
+                                completeCompaction(batchableCompactions.get(i));
                             }
                         }
                     }
@@ -958,9 +1109,51 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 }
             }
         }
-        if (pipelineableCompactions != null) {
-            for (QueuedWriteOperation op : pipelineableCompactions) {
-                completeCompaction(op);
+        if (batchableCompactions != null) {
+            if (batchCompactionSupported && batchableCompactions.size() > 1) {
+                ArrayList<QueuedWriteOperation> fallbackOps = new ArrayList<>();
+                LinkedHashMap<String, ArrayList<QueuedWriteOperation>> byStats =
+                        groupCompactionsByStatsKey(batchableCompactions, jedis.clustered(), fallbackOps);
+                for (Entry<String, ArrayList<QueuedWriteOperation>> group : byStats.entrySet()) {
+                    String statsKey = group.getKey();
+                    ArrayList<QueuedWriteOperation> ops = group.getValue();
+                    for (int start = 0; start < ops.size(); start += 128) {
+                        int end = Math.min(ops.size(), start + 128);
+                        List<QueuedWriteOperation> chunk = ops.subList(start, end);
+                        if (chunk.size() == 1) {
+                            completeCompaction(chunk.get(0));
+                            continue;
+                        }
+                        ArrayList<RedisFunctionExecutor.CompactionCompletion> items = new ArrayList<>(chunk.size());
+                        for (QueuedWriteOperation op : chunk) {
+                            items.add(new RedisFunctionExecutor.CompactionCompletion(
+                                    keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()),
+                                    keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id()),
+                                    keyStrategy.compactionStreamKey(
+                                            config.compactionStreamKey(),
+                                            op.redisNamespace(),
+                                            op.id(),
+                                            config.compactionShardCount()),
+                                    op.redisNamespace(),
+                                    op.id(),
+                                    op.version()));
+                        }
+                        try {
+                            functionExecutor.compactionCompleteBatch(statsKey, items);
+                        } catch (RuntimeException batchError) {
+                            for (QueuedWriteOperation op : chunk) {
+                                completeCompaction(op);
+                            }
+                        }
+                    }
+                }
+                for (QueuedWriteOperation op : fallbackOps) {
+                    completeCompaction(op);
+                }
+            } else {
+                for (QueuedWriteOperation op : batchableCompactions) {
+                    completeCompaction(op);
+                }
             }
         }
         for (Entry<String, ArrayList<StreamEntryID>> entry : ackIdsByStream.entrySet()) {
@@ -968,6 +1161,38 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             jedis.commands().xack(entry.getKey(), config.activeConsumerGroup(), ackIds);
             jedis.commands().xdel(entry.getKey(), ackIds);
         }
+    }
+
+    private LinkedHashMap<String, ArrayList<QueuedWriteOperation>> groupCompactionsByStatsKey(
+            List<QueuedWriteOperation> operations, boolean enforceSameSlot) {
+        return groupCompactionsByStatsKey(operations, enforceSameSlot, null);
+    }
+
+    private LinkedHashMap<String, ArrayList<QueuedWriteOperation>> groupCompactionsByStatsKey(
+            List<QueuedWriteOperation> operations,
+            boolean enforceSameSlot,
+            List<QueuedWriteOperation> crossSlotFallback) {
+        LinkedHashMap<String, ArrayList<QueuedWriteOperation>> byStats = new LinkedHashMap<>();
+        for (QueuedWriteOperation op : operations) {
+            String statsKey = keyStrategy.compactionStatsKey(op.redisNamespace());
+            if (enforceSameSlot) {
+                int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(statsKey);
+                String pendingKey = keyStrategy.compactionPendingKey(op.redisNamespace(), op.id());
+                String payloadKey = keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id());
+                String streamKey = keyStrategy.compactionStreamKey(
+                        config.compactionStreamKey(), op.redisNamespace(), op.id(), config.compactionShardCount());
+                if (redis.clients.jedis.util.JedisClusterCRC16.getSlot(pendingKey) != slot
+                        || redis.clients.jedis.util.JedisClusterCRC16.getSlot(payloadKey) != slot
+                        || redis.clients.jedis.util.JedisClusterCRC16.getSlot(streamKey) != slot) {
+                    if (crossSlotFallback != null) {
+                        crossSlotFallback.add(op);
+                    }
+                    continue;
+                }
+            }
+            byStats.computeIfAbsent(statsKey, ignored -> new ArrayList<>()).add(op);
+        }
+        return byStats;
     }
 
     private void ackToken(String sourceStreamKey, StreamEntryID streamEntryID) {
@@ -1439,16 +1664,31 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         }
     }
 
+    private record CompactionStreamGenerationKey(
+            String sourceStreamKey, String namespace, String id, String generation, String tenant, String scope) {
+        static CompactionStreamGenerationKey of(
+                String sourceStreamKey, String namespace, String id, Map<String, String> fields) {
+            return new CompactionStreamGenerationKey(
+                    sourceStreamKey,
+                    namespace,
+                    id,
+                    fields.get("tenantGeneration"),
+                    fields.get("tenantToken"),
+                    fields.get("generationScope"));
+        }
+    }
+
     private record CompactionTokenGroup(
+            String sourceStreamKey,
             StreamEntry entry,
             String namespace,
             String id,
             List<StreamEntryID> ackIds,
             long streamVersion) {
         private static CompactionTokenGroup initial(
-                StreamEntry entry, String namespace, String id) {
+                String sourceStreamKey, StreamEntry entry, String namespace, String id) {
             return new CompactionTokenGroup(
-                    entry, namespace, id, List.of(entry.getID()), parseStreamVersion(entry));
+                    sourceStreamKey, entry, namespace, id, List.of(entry.getID()), parseStreamVersion(entry));
         }
 
         private CompactionTokenGroup merge(StreamEntry newerEntry) {
@@ -1458,10 +1698,10 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             long newerVersion = parseStreamVersion(newerEntry);
             if (newerVersion >= streamVersion) {
                 return new CompactionTokenGroup(
-                        newerEntry, namespace, id, List.copyOf(mergedAckIds), newerVersion);
+                        sourceStreamKey, newerEntry, namespace, id, List.copyOf(mergedAckIds), newerVersion);
             }
             return new CompactionTokenGroup(
-                    entry, namespace, id, List.copyOf(mergedAckIds), streamVersion);
+                    sourceStreamKey, entry, namespace, id, List.copyOf(mergedAckIds), streamVersion);
         }
 
         private static long parseStreamVersion(StreamEntry entry) {
@@ -1495,6 +1735,12 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         private static FlushGroupKey singleGroup() {
             return new FlushGroupKey(
                     "__single__", "__single__", "__single__", "__single__", List.of("__single__"));
+        }
+    }
+
+    private record StreamEntityKey(String sourceStreamKey, String namespace, String id) {
+        private static StreamEntityKey of(String sourceStreamKey, QueuedWriteOperation operation) {
+            return new StreamEntityKey(sourceStreamKey, operation.redisNamespace(), operation.id());
         }
     }
 

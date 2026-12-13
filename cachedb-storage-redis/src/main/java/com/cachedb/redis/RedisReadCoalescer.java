@@ -46,6 +46,10 @@ final class RedisReadCoalescer implements AutoCloseable {
         long bytes;
         DeliveryLease(long bytes) { this.bytes = bytes; }
     }
+    record AsyncBatchRead(
+            CompletableFuture<RedisPointRead[]> result,
+            CompletableFuture<Void> physical) {}
+
     record State(int inFlight, int asyncDirect, int syncDirect, int queued, long queuedBytes,
             int asyncAdmitted, int deadlineAlarms, int deadlineDeliveries,
             long reservedReplyBytes, int deliveryBatches, int pendingContinuations,
@@ -175,6 +179,156 @@ final class RedisReadCoalescer implements AutoCloseable {
             request.deliver(null, failure);
         }
         return request.future;
+    }
+
+    /**
+     * Batched async point-read fast path for bulk windows ({@code findAllAsync}): collapses up to
+     * 512 misses into 1 {@code RedisBoundedPointRead} RTT, 1 Virtual Thread, 1 delivery lease,
+     * and 1 deadline timer. Returns {@code null} when saturated so caller falls back to FIFO queue.
+     */
+    AsyncBatchRead tryReadBatchAsync(List<RedisBoundedPointRead.KeyPair> keys) {
+        if (keys == null || keys.size() <= 1 || keys.size() > 512) {
+            return null;
+        }
+        for (int i = 0; i < keys.size(); i++) {
+            RedisBoundedPointRead.KeyPair kp = keys.get(i);
+            validKey(kp.entity());
+            validKey(kp.tombstone());
+        }
+        if (!asyncAdmission.tryAcquire()) {
+            return null;
+        }
+        DeliveryLease lease = null;
+        lock.lock();
+        try {
+            if (closed || firstSyncOverflow != null || inFlight >= maxInFlight || !deliveryAvailable()) {
+                asyncAdmission.release();
+                return null;
+            }
+            inFlight++;
+            lease = reserveDelivery();
+        } finally {
+            lock.unlock();
+        }
+        DeliveryLease ownedLease = lease;
+        CompletableFuture<RedisPointRead[]> result = new CompletableFuture<>();
+        CompletableFuture<Void> physical = new CompletableFuture<>();
+        AtomicBoolean deliveryClaimed = new AtomicBoolean();
+        AtomicBoolean admissionReleased = new AtomicBoolean();
+        AtomicBoolean rawFinished = new AtomicBoolean();
+        AtomicBoolean alarmDone = new AtomicBoolean();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.timeoutMillis());
+        Runnable releaseAdmission = () -> {
+            if (rawFinished.get() && alarmDone.get() && admissionReleased.compareAndSet(false, true)) {
+                asyncAdmission.release();
+            }
+        };
+        ScheduledFuture<?> alarm = deadlines.schedule(() -> {
+            if (deliveryClaimed.compareAndSet(false, true)) {
+                result.completeExceptionally(timeout(new TimeoutException("Redis batched point-read deadline elapsed")));
+            }
+            alarmDone.set(true);
+            releaseAdmission.run();
+        }, Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        try {
+            beforeWorkerStart.run();
+            Thread.ofVirtual().name("cachedb-redis-read-batch").inheritInheritableThreadLocals(false).start(() -> {
+                RedisPointRead[] reads = null;
+                Throwable failure = null;
+                long contentBytes = 0L;
+                try {
+                    if (!result.isDone() && deadline - System.nanoTime() > 0) {
+                        batches.increment();
+                        transported.add(keys.size());
+                        coalesced.add(keys.size() - 1L);
+                        var measured = RedisBoundedPointRead.readMeasured(client, keys, config.maxReplyBytes());
+                        reads = measured.reads();
+                        contentBytes = measured.contentBytes();
+                    }
+                } catch (Throwable transportFailure) {
+                    if (transportFailure instanceof JedisDataException budget
+                            && ("CACHEDB_READ_BUDGET".equals(budget.getMessage())
+                                    || "ERR CACHEDB_READ_BUDGET".equals(budget.getMessage()))) {
+                        // Budget-only retry: fall back to sequential bounded individual reads.
+                        try {
+                            reads = new RedisPointRead[keys.size()];
+                            for (int i = 0; i < keys.size(); i++) {
+                                if (result.isDone() || deadline - System.nanoTime() <= 0) break;
+                                var single = RedisBoundedPointRead.readMeasured(
+                                        client, List.of(keys.get(i)), config.maxReplyBytes());
+                                reads[i] = single.reads()[0];
+                                contentBytes += single.contentBytes();
+                            }
+                        } catch (Throwable retryFailure) {
+                            failure = retryFailure;
+                            reads = null;
+                        }
+                    } else {
+                        failure = transportFailure;
+                    }
+                } finally {
+                    List<Batch> next;
+                    lock.lock();
+                    try {
+                        inFlight--;
+                        long delta = contentBytes - ownedLease.bytes;
+                        ownedLease.bytes = contentBytes;
+                        reservedReplyBytes += delta;
+                        signalSyncOverflow();
+                        next = drain();
+                        if (inFlight == 0 && asyncDirect == 0 && syncDirect == 0) {
+                            rawIdle.signalAll();
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                    for (Batch nextBatch : next) dispatch(nextBatch);
+                    try {
+                        if (alarm.cancel(false)) {
+                            alarmDone.set(true);
+                        }
+                        if (deliveryClaimed.compareAndSet(false, true)) {
+                            if (failure != null) result.completeExceptionally(failure);
+                            else if (reads != null) result.complete(reads);
+                            else result.completeExceptionally(timeout(new TimeoutException("Redis batched point-read deadline elapsed")));
+                        }
+                    } finally {
+                        lock.lock();
+                        try {
+                            reservedReplyBytes -= ownedLease.bytes;
+                            ownedLease.bytes = 0L;
+                            deliveryBatches--;
+                            signalSyncOverflow();
+                            next = drain();
+                        } finally {
+                            lock.unlock();
+                        }
+                        for (Batch nextBatch : next) dispatch(nextBatch);
+                        physical.complete(null);
+                        rawFinished.set(true);
+                        releaseAdmission.run();
+                    }
+                }
+            });
+        } catch (Throwable dispatchFailure) {
+            if (alarm.cancel(false)) alarmDone.set(true);
+            lock.lock();
+            try {
+                inFlight--;
+                reservedReplyBytes -= ownedLease.bytes;
+                ownedLease.bytes = 0L;
+                deliveryBatches--;
+                signalSyncOverflow();
+                if (inFlight == 0 && asyncDirect == 0 && syncDirect == 0) rawIdle.signalAll();
+            } finally {
+                lock.unlock();
+            }
+            if (deliveryClaimed.compareAndSet(false, true)) result.completeExceptionally(dispatchFailure);
+            physical.complete(null);
+            rawFinished.set(true);
+            releaseAdmission.run();
+        }
+        return new AsyncBatchRead(result, physical);
     }
 
     private Batch admit(Request request) {

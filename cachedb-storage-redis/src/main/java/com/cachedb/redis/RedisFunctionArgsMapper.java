@@ -40,6 +40,29 @@ public final class RedisFunctionArgsMapper {
     }
 
     private String nearInvalidationChannel = "cachedb:near-invalidation";
+    private volatile boolean compactBinaryStream;
+    private volatile boolean compactOrdinalMode;
+
+    public RedisFunctionArgsMapper withCompactBinaryStream(boolean enabled) {
+        return withCompactBinaryStream(enabled, false);
+    }
+
+    public RedisFunctionArgsMapper withCompactBinaryStream(boolean enabled, boolean ordinalMode) {
+        this.compactBinaryStream = enabled;
+        this.compactOrdinalMode = enabled && ordinalMode;
+        return this;
+    }
+
+    public boolean compactBinaryStream() {
+        return compactBinaryStream;
+    }
+
+    private boolean shouldUseCompact(WriteOperation<?, ?> operation) {
+        return compactBinaryStream
+                && !operation.metadata().tenantPurgeEnabled()
+                && !com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(operation.metadata());
+    }
+
     public RedisFunctionArgsMapper withNearInvalidationChannel(String channel) {
         nearInvalidationChannel = java.util.Objects.requireNonNull(channel); return this;
     }
@@ -82,6 +105,43 @@ public final class RedisFunctionArgsMapper {
         String versionCol = operation.metadata().versionColumn();
         String deletedCol = operation.metadata().deletedColumn();
         boolean isPatch = operation.type() == com.reactor.cachedb.core.model.OperationType.PATCH;
+        boolean compact = shouldUseCompact(operation);
+        if (compact) {
+            String encodedTrace = com.reactor.cachedb.core.trace.TraceMetadataCodec.encode(
+                    operation.traceMetadata().isEmpty() ? trace.capture() : operation.traceMetadata());
+            String packed = RedisCompactStreamCodec.encodeForFcall(operation, encodedTrace, compactOrdinalMode);
+            List<String> args = new ArrayList<>(30);
+            args.add(operation.redisPayload());
+            args.add(cacheEntity ? "1" : "0");
+            args.add(String.valueOf(cachePolicy.entityTtlSeconds()));
+            args.add("0");
+            args.add("0");
+            args.add("0");
+            args.add(String.valueOf(guardrailConfig.tombstoneTtlSeconds()));
+            args.add(writeBehindConfig.compactionActive() && !isPatch ? "1C" : "0C");
+            args.add(normalizeObservationTag(PerformanceObservationContext.currentTag()));
+            args.add(operation.type().name());
+            args.add(operation.metadata().entityName());
+            args.add("");
+            args.add(operation.metadata().redisNamespace());
+            args.add("");
+            args.add("");
+            args.add(deletedCol == null ? "" : deletedCol);
+            args.add(operation.metadata().activeMarkerValue());
+            args.add(String.valueOf(operation.id()));
+            args.add("");
+            args.add("1");
+            args.add(RedisCompactStreamCodec.FIELD_NAME);
+            args.add(packed);
+            args.add(String.valueOf(expectedVersion));
+            args.add("");
+            args.add("");
+            args.add("0");
+            args.add("");
+            boolean publish = appendNearInvalidation(args, operation, cachePolicy);
+            addTenant(args, operation, publish);
+            return args;
+        }
         int columnCount = rawColumns.size();
         if (versionCol != null && rawColumns.containsKey(versionCol)) columnCount--;
         if (deletedCol != null && !deletedCol.equals(versionCol) && rawColumns.containsKey(deletedCol)) columnCount--;
@@ -173,6 +233,9 @@ public final class RedisFunctionArgsMapper {
     private static final byte[] OP_UPSERT_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("UPSERT");
     private static final byte[] OP_PATCH_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("PATCH");
     private static final byte[] OP_DELETE_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("DELETE");
+    private static final byte[] COMPACT_ONE_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("1C");
+    private static final byte[] COMPACT_ZERO_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("0C");
+    private static final byte[] COMPACT_FIELD_BYTES = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(RedisCompactStreamCodec.FIELD_NAME);
     private final java.util.concurrent.ConcurrentHashMap<com.reactor.cachedb.core.model.EntityMetadata<?, ?>, PreEncodedEntityMeta>
             binaryMetaCache = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -208,6 +271,58 @@ public final class RedisFunctionArgsMapper {
         PreEncodedEntityMeta metaBytes = binaryMeta(operation.metadata());
         Map<String, Object> rawColumns = operation.columns();
         boolean isPatch = operation.type() == com.reactor.cachedb.core.model.OperationType.PATCH;
+        if (shouldUseCompact(operation)) {
+            Map<String, String> traceMeta = operation.traceMetadata().isEmpty() ? trace.capture() : operation.traceMetadata();
+            String encodedTrace = traceMeta.isEmpty()
+                    ? ""
+                    : com.reactor.cachedb.core.trace.TraceMetadataCodec.encode(traceMeta);
+            String packed = RedisCompactStreamCodec.encodeForFcall(operation, encodedTrace, compactOrdinalMode);
+            List<byte[]> args = new ArrayList<>(30);
+            args.add(rawPayload == null ? RedisBinaryKeyPrefixes.EMPTY_BYTES : rawPayload);
+            args.add(cacheEntity ? RedisBinaryKeyPrefixes.ONE_BYTES : RedisBinaryKeyPrefixes.ZERO_BYTES);
+            args.add(RedisBinaryKeyPrefixes.encodeLongAscii(cachePolicy.entityTtlSeconds()));
+            args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+            args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+            args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+            args.add(RedisBinaryKeyPrefixes.encodeLongAscii(guardrailConfig.tombstoneTtlSeconds()));
+            args.add(writeBehindConfig.compactionActive() && !isPatch ? COMPACT_ONE_BYTES : COMPACT_ZERO_BYTES);
+            String obsTag = normalizeObservationTag(PerformanceObservationContext.currentTag());
+            args.add(obsTag.isEmpty() ? RedisBinaryKeyPrefixes.EMPTY_BYTES : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(obsTag));
+            args.add(opTypeBytes(operation.type()));
+            args.add(metaBytes.entityName);
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(metaBytes.redisNamespace);
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(metaBytes.deletedColumn);
+            args.add(metaBytes.activeMarker);
+            args.add(RedisBinaryKeyPrefixes.encodeObjectValue(operation.id()));
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(RedisBinaryKeyPrefixes.ONE_BYTES);
+            args.add(COMPACT_FIELD_BYTES);
+            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(packed));
+            args.add(RedisBinaryKeyPrefixes.encodeLongAscii(expectedVersion));
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            args.add(RedisBinaryKeyPrefixes.ZERO_BYTES);
+            args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+            NearInvalidation inv = nearInvalidation(operation.metadata().redisNamespace(), operation.id(), cachePolicy);
+            boolean publish = !inv.channel().isEmpty();
+            if (publish) {
+                args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.channel()));
+                args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.message()));
+            }
+            String tenant = RedisTenantWriteGuard.tenant(operation);
+            if (tenant != null) {
+                if (!publish) {
+                    args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+                    args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+                }
+                args.add(RedisBinaryKeyPrefixes.TENANT_TAG_BYTES);
+                args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tenant));
+            }
+            return args;
+        }
         boolean directView = !isPatch && rawColumns instanceof com.reactor.cachedb.core.model.DirectEntityColumnMap<?>;
 
         int columnCount;

@@ -433,25 +433,50 @@ public final class RedisEntityRepository<T, ID>
     }
 
     private RedisAsyncReadWindow.Row<T> nearAsyncRow(ID id, RedisAsyncReadDelivery<?> delivery) {
+        return nearAsyncRow(id, delivery, System.nanoTime());
+    }
+
+    private RedisAsyncReadWindow.Row<T> nearAsyncRow(ID id, RedisAsyncReadDelivery<?> delivery, long now) {
         if (!nearCacheActive()) return null;
         String identity = String.valueOf(id);
-        long now = System.nanoTime();
-        var entry = nearCache.lookup(identity, requiredVersion(id), now);
-        if (entry == null || !nearCacheActive()) return null;
-        int utf8Bytes = entry.payloadUtf8Bytes();
-        delivery.charge(utf8Bytes);
-        @SuppressWarnings("unchecked") T entity =
-                entry.decoded() != null && (entry.payload() == null || canShareNear(entry.payload()))
-                        ? (T) entry.decoded()
-                        : codec.fromRedisValue(entry.payload());
-        verifyTenant(entity);
-        if (!pageCacheManager.shouldServeCachedEntity(entity)) { invalidateNear(id); return null; }
-        if (entry.softExpired(now)) {
-            Runnable refresh = com.reactor.cachedb.core.tenant.CacheTenantContext.wrap(() -> refreshNear(id));
-            nearCacheCoordinator.refresh(nearCache, identity, refresh);
+        long minVersion = requiredVersion(id);
+        var entry = nearCache.lookup(identity, minVersion, now);
+        if (entry != null) {
+            if (!nearCacheActive()) return null;
+            int utf8Bytes = entry.payloadUtf8Bytes();
+            delivery.charge(utf8Bytes);
+            @SuppressWarnings("unchecked") T entity =
+                    entry.decoded() != null && (entry.payload() == null || canShareNear(entry.payload()))
+                            ? (T) entry.decoded()
+                            : codec.fromRedisValue(entry.payload());
+            verifyTenant(entity);
+            if (!pageCacheManager.shouldServeCachedEntity(entity)) { invalidateNear(id); return null; }
+            if (entry.softExpired(now)) {
+                Runnable refresh = com.reactor.cachedb.core.tenant.CacheTenantContext.wrap(() -> refreshNear(id));
+                nearCacheCoordinator.refresh(nearCache, identity, refresh);
+            }
+            observationTier(Tier.L1);
+            return new RedisAsyncReadWindow.Row<>(entity, utf8Bytes, false, entry.payload());
         }
-        observationTier(Tier.L1);
-        return new RedisAsyncReadWindow.Row<>(entity, utf8Bytes, false, entry.payload());
+        OffHeapNearCacheSlab offHeap = nearCache.offHeapSlab();
+        if (offHeap != null) {
+            OffHeapNearCacheSlab.LookupResult offHit = offHeap.lookup(identity, minVersion, now);
+            if (offHit != null && nearCacheActive()) {
+                byte[] wire = offHit.payload();
+                delivery.charge(wire.length);
+                T entity = codec.fromWireBytes(wire);
+                verifyTenant(entity);
+                if (!pageCacheManager.shouldServeCachedEntity(entity)) { invalidateNear(id); return null; }
+                if (offHit.softExpired(now)) {
+                    Runnable refresh = com.reactor.cachedb.core.tenant.CacheTenantContext.wrap(() -> refreshNear(id));
+                    nearCacheCoordinator.refresh(nearCache, identity, refresh);
+                }
+                observationTier(Tier.L1);
+                String encodedFallback = metadata.deeplyImmutable() ? null : codec.toRedisValue(entity);
+                return new RedisAsyncReadWindow.Row<>(entity, wire.length, false, encodedFallback);
+            }
+        }
+        return null;
     }
 
     private final class NativeAsyncRepository implements com.reactor.cachedb.core.api.AsyncEntityRepository<T, ID> {
@@ -670,6 +695,82 @@ public final class RedisEntityRepository<T, ID>
                     lookup.isHit() ? read.payload() : null);
         }
 
+        private com.reactor.cachedb.core.async.CacheAsyncExecutor.ExternalOperation<List<RedisAsyncReadWindow.Row<T>>>
+                batchRows(List<ID> batch, RedisAsyncReadDelivery<?> delivery) {
+            delivery.checkActive();
+            int size = batch.size();
+            boolean local = nearCacheActive();
+            long now = local ? System.nanoTime() : 0L;
+            @SuppressWarnings("unchecked")
+            RedisAsyncReadWindow.Row<T>[] resolved = new RedisAsyncReadWindow.Row[size];
+            ArrayList<Integer> missPositions = null;
+            ArrayList<RedisBoundedPointRead.KeyPair> missKeys = null;
+            ArrayList<RedisNearCacheCoordinator.Store.Stamp> missStamps = null;
+            for (int i = 0; i < size; i++) {
+                ID id = batch.get(i);
+                if (local) {
+                    var cached = nearAsyncRow(id, delivery, now);
+                    if (cached != null) {
+                        resolved[i] = cached;
+                        continue;
+                    }
+                }
+                if (missPositions == null) {
+                    missPositions = new ArrayList<>(size - i);
+                    missKeys = new ArrayList<>(size - i);
+                    if (local) missStamps = new ArrayList<>(size - i);
+                }
+                missPositions.add(i);
+                missKeys.add(new RedisBoundedPointRead.KeyPair(
+                        fastEntityKey(id), fastTombstoneKey(id), local));
+                if (local) missStamps.add(nearCache.capture(String.valueOf(id)));
+            }
+            if (missPositions == null) {
+                return new com.reactor.cachedb.core.async.CacheAsyncExecutor.ExternalOperation<>(
+                        java.util.concurrent.CompletableFuture.completedFuture(java.util.Arrays.asList(resolved)),
+                        java.util.concurrent.CompletableFuture.completedFuture(null));
+            }
+            if (missPositions.size() <= 1) {
+                return null;
+            }
+            observationTier(Tier.REDIS);
+            var batchRead = pointReads.runtime().tryReadBatchAsync(missKeys);
+            if (batchRead == null) {
+                return null;
+            }
+            final ArrayList<Integer> finalMissPos = missPositions;
+            final ArrayList<RedisBoundedPointRead.KeyPair> finalMissKeys = missKeys;
+            final ArrayList<RedisNearCacheCoordinator.Store.Stamp> finalMissStamps = missStamps;
+            return gate.mapExternal(
+                    new com.reactor.cachedb.core.async.CacheAsyncExecutor.ExternalOperation<>(
+                            batchRead.result(), batchRead.physical()),
+                    reads -> {
+                        for (int m = 0; m < finalMissPos.size(); m++) {
+                            int pos = finalMissPos.get(m);
+                            ID id = batch.get(pos);
+                            RedisPointRead read = reads[m];
+                            if (read.payload() != null && read.tombstone() == null) {
+                                delivery.charge(com.reactor.cachedb.core.codec.Utf8Length.of(read.payload()));
+                            } else {
+                                delivery.checkActive();
+                            }
+                            var lookup = decodeAsyncPoint(
+                                    id,
+                                    finalMissKeys.get(m).entity(),
+                                    read,
+                                    local,
+                                    finalMissStamps == null ? null : finalMissStamps.get(m),
+                                    false);
+                            resolved[pos] = new RedisAsyncReadWindow.Row<>(
+                                    lookup.value(),
+                                    lookup.isHit() ? com.reactor.cachedb.core.codec.Utf8Length.of(read.payload()) : 0,
+                                    lookup.isHit(),
+                                    lookup.isHit() ? read.payload() : null);
+                        }
+                        return java.util.Arrays.asList(resolved);
+                    });
+        }
+
         @Override public java.util.concurrent.CompletableFuture<List<T>> findAllAsync(Collection<ID> input) {
             return guarded(() -> {
                 java.util.Objects.requireNonNull(input, "ids");
@@ -700,7 +801,8 @@ public final class RedisEntityRepository<T, ID>
                         delivery.bind(operation.result(), operation.physical());
                     } else {
                         if (!pointReads.useAsyncTransport(0)) throw new IllegalStateException("Native transport unavailable");
-                        var window = new RedisAsyncReadWindow<T, ID>(unique, gate, id -> row(id, delivery));
+                        var window = new RedisAsyncReadWindow<T, ID>(
+                                unique, gate, id -> row(id, delivery), batch -> batchRows(batch, delivery));
                         var prepared = window.prepare();
                         var result = gate.submitExternal(() -> prepared,
                                 rows -> finishBulk(ids, unique, indexes, rows, delivery));
@@ -978,6 +1080,14 @@ public final class RedisEntityRepository<T, ID>
         return Optional.of(entity);
     }
 
+    private redis.clients.jedis.AbstractPipeline openPipelineQuietly() {
+        try {
+            return jedis.pipeline();
+        } catch (RuntimeException unsupported) {
+            return null;
+        }
+    }
+
     private void findAllBatchBinary(
             List<ID> batch,
             Map<ID, T> found,
@@ -997,16 +1107,52 @@ public final class RedisEntityRepository<T, ID>
             }
         }
         observationTier(Tier.REDIS);
-        List<byte[]> values = jedis.mgetBytes(rawKeys);
+        List<byte[]> values = null;
         List<redis.clients.jedis.Response<Long>> ttls = local ? new ArrayList<>(size) : List.of();
+        long[] ttlValues = null;
         if (local) {
-            try (var pipeline = jedis.pipeline()) {
-                for (int i = 0; i < size; i++) {
-                    ttls.add(pipeline.pttl(rawKeys[i]));
+            var pipeline = openPipelineQuietly();
+            if (pipeline != null && !jedis.clustered()) {
+                try (pipeline) {
+                    var mgetResp = pipeline.mget(rawKeys);
+                    for (int i = 0; i < size; i++) ttls.add(pipeline.pttl(rawKeys[i]));
+                    pipeline.sync();
+                    values = mgetResp.get();
+                } catch (UnsupportedOperationException unsupported) {
+                    values = null;
+                    ttls.clear();
                 }
-                pipeline.sync();
+            } else if (pipeline != null && !causal) {
+                try (pipeline) {
+                    var entityResps = new ArrayList<redis.clients.jedis.Response<byte[]>>(size);
+                    var tombResps = new ArrayList<redis.clients.jedis.Response<byte[]>>(size);
+                    for (int i = 0; i < size; i++) {
+                        entityResps.add(pipeline.get(rawKeys[i]));
+                        tombResps.add(pipeline.get(rawKeys[size + i]));
+                        ttls.add(pipeline.pttl(rawKeys[i]));
+                    }
+                    pipeline.sync();
+                    values = new ArrayList<>(size * 2);
+                    for (int i = 0; i < size; i++) values.add(entityResps.get(i).get());
+                    for (int i = 0; i < size; i++) values.add(tombResps.get(i).get());
+                } catch (UnsupportedOperationException unsupported) {
+                    values = null;
+                    ttls.clear();
+                }
             }
         }
+        if (values == null) {
+            values = jedis.mgetBytes(rawKeys);
+            if (local) {
+                try (var pipeline = jedis.pipeline()) {
+                    for (int i = 0; i < size; i++) {
+                        ttls.add(pipeline.pttl(rawKeys[i]));
+                    }
+                    pipeline.sync();
+                }
+            }
+        }
+        long elapsedMillis = local ? (System.nanoTime() - fetched + 999_999L) / 1_000_000L : 0L;
         for (int i = 0; i < size; i++) {
             ID id = batch.get(i);
             byte[] versionBytes = causal ? values.get(size * 2 + i) : null;
@@ -1029,7 +1175,7 @@ public final class RedisEntityRepository<T, ID>
                 accessed.add(id);
                 if (local && nearCacheActive()) {
                     long ttl = ttls.get(i).get();
-                    if (ttl > 0) ttl = Math.max(0, ttl - (System.nanoTime() - fetched + 999_999L) / 1_000_000L);
+                    if (ttl > 0) ttl = Math.max(0, ttl - elapsedMillis);
                     putNearBinary(String.valueOf(id), payloadBytes, entity, ttl, stamps[i], version);
                 }
             } else if (effectiveCachePolicy().hotPolicy().evictWhenRejected()) {
@@ -1802,8 +1948,9 @@ public final class RedisEntityRepository<T, ID>
             var found = new LinkedHashMap<ID, T>();
             for (ID id : ids) if (id != null) found.putIfAbsent(id, null);
             var missing = new ArrayList<ID>();
+            long nearNow = nearCacheActive() ? System.nanoTime() : 0L;
             for (ID id : found.keySet()) {
-                T value = nearValue(id);
+                T value = nearNow != 0L ? nearValue(id, nearNow) : null;
                 if (value == null) missing.add(id); else found.put(id, value);
             }
             List<ID> accessed = new ArrayList<>(missing.size());
@@ -1820,21 +1967,56 @@ public final class RedisEntityRepository<T, ID>
                     continue;
                 }
                 var keys = new ArrayList<String>(batch.size() * (causal ? 3 : 2));
-                for (ID id : batch) keys.add(keyStrategy.entityKey(metadata.redisNamespace(), id));
-                for (ID id : batch) keys.add(keyStrategy.tombstoneKey(metadata.redisNamespace(), id));
+                for (ID id : batch) keys.add(fastEntityKey(id));
+                for (ID id : batch) keys.add(fastTombstoneKey(id));
                 if (causal) {
-                    for (ID id : batch) keys.add(keyStrategy.versionKey(metadata.redisNamespace(), id));
+                    for (ID id : batch) keys.add(fastVersionKey(id));
                 }
                 observationTier(Tier.REDIS);
-                var values = causal && jedis.clustered() ? RedisCausalReads.read(jedis, keys.subList(0, batch.size()),
-                        keys.subList(batch.size(), batch.size() * 2), keys.subList(batch.size() * 2, keys.size()),
-                        (index, observed) -> verifyCausalVersion(batch.get(index), observed))
-                        : jedis.mget(keys.toArray(String[]::new));
-                var ttls = new ArrayList<redis.clients.jedis.Response<Long>>();
-                if (local) try (var pipeline = jedis.pipeline()) {
-                    for (int i = 0; i < batch.size(); i++) ttls.add(pipeline.pttl(keys.get(i)));
-                    pipeline.sync();
+                List<String> values = null;
+                var ttls = new ArrayList<redis.clients.jedis.Response<Long>>(local ? batch.size() : 0);
+                if (local && !(causal && jedis.clustered())) {
+                    var pipeline = openPipelineQuietly();
+                    if (pipeline != null && !jedis.clustered()) {
+                        try (pipeline) {
+                            var mgetResp = pipeline.mget(keys.toArray(String[]::new));
+                            for (int i = 0; i < batch.size(); i++) ttls.add(pipeline.pttl(keys.get(i)));
+                            pipeline.sync();
+                            values = mgetResp.get();
+                        } catch (UnsupportedOperationException unsupported) {
+                            values = null;
+                            ttls.clear();
+                        }
+                    } else if (pipeline != null && !causal) {
+                        try (pipeline) {
+                            var entResps = new ArrayList<redis.clients.jedis.Response<String>>(batch.size());
+                            var tombResps = new ArrayList<redis.clients.jedis.Response<String>>(batch.size());
+                            for (int i = 0; i < batch.size(); i++) {
+                                entResps.add(pipeline.get(keys.get(i)));
+                                tombResps.add(pipeline.get(keys.get(batch.size() + i)));
+                                ttls.add(pipeline.pttl(keys.get(i)));
+                            }
+                            pipeline.sync();
+                            values = new ArrayList<>(batch.size() * 2);
+                            for (int i = 0; i < batch.size(); i++) values.add(entResps.get(i).get());
+                            for (int i = 0; i < batch.size(); i++) values.add(tombResps.get(i).get());
+                        } catch (UnsupportedOperationException unsupported) {
+                            values = null;
+                            ttls.clear();
+                        }
+                    }
                 }
+                if (values == null) {
+                    values = causal && jedis.clustered() ? RedisCausalReads.read(jedis, keys.subList(0, batch.size()),
+                            keys.subList(batch.size(), batch.size() * 2), keys.subList(batch.size() * 2, keys.size()),
+                            (index, observed) -> verifyCausalVersion(batch.get(index), observed))
+                            : jedis.mget(keys.toArray(String[]::new));
+                    if (local) try (var pipeline = jedis.pipeline()) {
+                        for (int i = 0; i < batch.size(); i++) ttls.add(pipeline.pttl(keys.get(i)));
+                        pipeline.sync();
+                    }
+                }
+                long elapsedMillis = local ? (System.nanoTime() - fetched + 999_999L) / 1_000_000L : 0L;
                 for (int i = 0; i < batch.size(); i++) {
                     ID id = batch.get(i);
                     String version = causal ? values.get(batch.size() * 2 + i) : null;
@@ -1846,7 +2028,7 @@ public final class RedisEntityRepository<T, ID>
                         found.put(id, entity); accessed.add(id);
                         if (local && nearCacheActive()) {
                             long ttl = ttls.get(i).get();
-                            if (ttl > 0) ttl = Math.max(0, ttl - (System.nanoTime() - fetched + 999_999L) / 1_000_000L);
+                            if (ttl > 0) ttl = Math.max(0, ttl - elapsedMillis);
                             putNear(String.valueOf(id), encoded, entity, ttl, stamps[i],
                                     version == null ? 0 : Long.parseLong(version));
                         }
@@ -1906,11 +2088,11 @@ public final class RedisEntityRepository<T, ID>
     private List<T> loadPageCoalesced(PageWindow pageWindow) {
         if (!readThroughConfig.singleFlight().enabled()) return loadPageFromSource(pageWindow);
         @SuppressWarnings("unchecked")
-        List<String> values = (List<String>) readFlights.load(
+        SingleFlightList<T> box = (SingleFlightList<T>) readFlights.load(
                 new ReadFlightKey("page", pageWindow, RouteCacheContext.currentContract()),
-                () -> encodeFlightRows(pageCacheManager.getCachedPage(pageWindow)
+                () -> new SingleFlightList<>(pageCacheManager.getCachedPage(pageWindow)
                         .orElseGet(() -> loadPageFromSource(pageWindow))));
-        return decodeFlightRows(values);
+        return unwrapFlightList(box);
     }
 
     private List<T> loadPageFromSource(PageWindow pageWindow) {
@@ -2317,6 +2499,7 @@ public final class RedisEntityRepository<T, ID>
                     effectiveCachePolicy(),
                     readShapeGuardrailConfig);
             observationTier(Tier.REDIS);
+            try (var indexScope = queryIndexManager.openQueryScope()) {
             if (queryIndexManager.hasCompositeSortIndexes() && !readThroughConfig.mode().queryEnabled()) {
                 var rejected = new java.util.LinkedHashSet<ID>();
                 java.util.Optional<RedisQueryIndexManager.CompositeWindow<T>> compositeWindow;
@@ -2371,31 +2554,25 @@ public final class RedisEntityRepository<T, ID>
             boolean requiresResidualEvaluation;
             boolean requiresInMemorySort;
             Map<String, T> preloadedResidual;
-            try (var indexScope = queryIndexManager.openQueryScope()) {
-                if (compositeCandidates.isEmpty()) queryIndexManager.warm(querySpec);
-                sortedIndexScan = compositeCandidates.isEmpty() && queryIndexManager.supportsSortedIndexScan(querySpec);
-                primarySortedScan =
-                        compositeCandidates.isEmpty() && !sortedIndexScan && queryIndexManager.shouldUsePrimarySortedScan(querySpec);
-                candidateIds = compositeCandidates.isPresent() ? compositeCandidates.get() :
-                        sortedIndexScan
-                                ? queryIndexManager.resolveSortedIds(querySpec)
-                                : (primarySortedScan
-                                        ? queryIndexManager.resolvePrimarySortedIds(querySpec)
-                                        : queryIndexManager.resolveCandidateIds(querySpec));
-                completeSortOrderResolved =
-                        primarySortedScan
-                                && queryIndexManager.resolvesCompleteSortOrder(
-                                        querySpec, candidateIds.size());
-                requiresResidualEvaluation =
-                        compositeCandidates.isPresent() || !queryIndexManager.fullyIndexed(querySpec.rootGroup());
-                requiresInMemorySort =
-                        !querySpec.sorts().isEmpty() && !sortedIndexScan && !completeSortOrderResolved;
-                preloadedResidual = compositeCandidates.isEmpty() ? queryIndexManager.consumePreloadedEntities() : null;
-            } catch (RuntimeException exception) {
-                throw exception;
-            } catch (Exception impossible) {
-                throw new IllegalStateException(impossible);
-            }
+            if (compositeCandidates.isEmpty()) queryIndexManager.warm(querySpec);
+            sortedIndexScan = compositeCandidates.isEmpty() && queryIndexManager.supportsSortedIndexScan(querySpec);
+            primarySortedScan =
+                    compositeCandidates.isEmpty() && !sortedIndexScan && queryIndexManager.shouldUsePrimarySortedScan(querySpec);
+            candidateIds = compositeCandidates.isPresent() ? compositeCandidates.get() :
+                    sortedIndexScan
+                            ? queryIndexManager.resolveSortedIds(querySpec)
+                            : (primarySortedScan
+                                    ? queryIndexManager.resolvePrimarySortedIds(querySpec)
+                                    : queryIndexManager.resolveCandidateIds(querySpec));
+            completeSortOrderResolved =
+                    primarySortedScan
+                            && queryIndexManager.resolvesCompleteSortOrder(
+                                    querySpec, candidateIds.size());
+            requiresResidualEvaluation =
+                    compositeCandidates.isPresent() || !queryIndexManager.fullyIndexed(querySpec.rootGroup());
+            requiresInMemorySort =
+                    !querySpec.sorts().isEmpty() && !sortedIndexScan && !completeSortOrderResolved;
+            preloadedResidual = compositeCandidates.isEmpty() ? queryIndexManager.consumePreloadedEntities() : null;
             if (candidateIds.isEmpty()) {
                 List<T> loaded = loadQueryFromSource(querySpec);
                 queryIndexManager.observe(querySpec, loaded.size());
@@ -2569,6 +2746,11 @@ public final class RedisEntityRepository<T, ID>
                 pageCacheManager.recordEntityAccessBatch(sliced.stream().map(metadata.idAccessor()).toList());
             applyFetchPlan(sliced, querySpec.fetchPlan());
             return sliced;
+            } catch (RuntimeException exception) {
+                throw exception;
+            } catch (Exception impossible) {
+                throw new IllegalStateException(impossible);
+            }
         } finally {
             recordRedisRead(startedAt);
         }
@@ -2836,30 +3018,47 @@ public final class RedisEntityRepository<T, ID>
         if (metadata.tenantPurgeEnabled()) return protectedPointReads().findHotById(activeTenant(), id, requiredVersion(id));
         activeTenant();
         if (pointReads != null) pointReads.ensureOpen();
-        long startedAt = System.nanoTime();
+        long startedAt = performanceCollector != null || nearCacheActive() ? System.nanoTime() : 0L;
         try {
             boolean local = nearCacheActive();
+            if (local) {
+                T cached = nearValue(id, startedAt);
+                if (cached != null) {
+                    if (!fetchPlan.includes().isEmpty()) applyFetchPlan(List.of(cached));
+                    return HotLookup.hit(cached);
+                }
+            }
             String localId = local ? String.valueOf(id) : null;
-            T cached = nearValue(id);
-            if (cached != null) { applyFetchPlan(List.of(cached)); return HotLookup.hit(cached); }
             var stamp = local ? nearCache.capture(localId) : null;
-            String entityKey = keyStrategy.entityKey(metadata.redisNamespace(), id);
-            String tombstoneKey = keyStrategy.tombstoneKey(metadata.redisNamespace(), id);
             long minimumVersion = requiredVersion(id);
+            if (useBinaryWire() && !(pointReads != null && pointReads.coalesce(minimumVersion))
+                    && !(minimumVersion > 0 && jedis.clustered())) {
+                return findHotByIdBinary(id, local, localId, stamp, minimumVersion);
+            }
+            String entityKey = fastEntityKey(id);
+            String tombstoneKey = fastTombstoneKey(id);
             RedisPointRead read = null;
+            PointReadBundle bundle = null;
             List<String> values = null;
             observationTier(Tier.REDIS);
             if (pointReads != null && pointReads.coalesce(minimumVersion)) {
                 read = pointReads.runtime().readSync(entityKey, tombstoneKey, local);
+            } else if (local) {
+                bundle = pointValuesWithTtl(
+                        entityKey, tombstoneKey, minimumVersion > 0 ? fastVersionKey(id) : null, minimumVersion > 0);
+                if (bundle == null) {
+                    values = pointValues(id, minimumVersion > 0);
+                }
             } else {
                 values = pointValues(id, minimumVersion > 0);
             }
-            if (minimumVersion > 0) verifyCausalVersion(id, values.get(2));
-            if ((read == null ? values.get(1) : read.tombstone()) != null) {
+            if (minimumVersion > 0) verifyCausalVersion(id, bundle != null ? bundle.version() : values.get(2));
+            String tombstone = read != null ? read.tombstone() : (bundle != null ? bundle.tombstone() : values.get(1));
+            if (tombstone != null) {
                 observationOutcome(Outcome.TOMBSTONE);
                 return HotLookup.tombstoned();
             }
-            String encoded = read == null ? values.get(0) : read.payload();
+            String encoded = read != null ? read.payload() : (bundle != null ? bundle.payload() : values.get(0));
             if (encoded == null) {
                 return HotLookup.notCached();
             }
@@ -2872,13 +3071,72 @@ public final class RedisEntityRepository<T, ID>
                 return HotLookup.outsidePolicy();
             }
             pageCacheManager.recordEntityAccess(id);
-            if (local && nearCacheActive()) nearCache.put(localId, encoded, shareableNearEntity(entity, encoded),
-                    pointReadTtl(read, entityKey), stamp, values != null && values.size() > 2 && values.get(2) != null ? Long.parseLong(values.get(2)) : 0);
-            applyFetchPlan(List.of(entity));
+            if (local && nearCacheActive()) {
+                long nearTtl = bundle != null
+                        ? adjustedTtl(bundle.ttlMillis(), bundle.observedAtNanos())
+                        : pointReadTtl(read, entityKey);
+                long nearVersion = bundle != null
+                        ? (bundle.version() != null ? Long.parseLong(bundle.version()) : 0L)
+                        : (values != null && values.size() > 2 && values.get(2) != null ? Long.parseLong(values.get(2)) : 0L);
+                putNear(localId, encoded, entity, nearTtl, stamp, nearVersion);
+            }
+            if (!fetchPlan.includes().isEmpty()) applyFetchPlan(List.of(entity));
             return HotLookup.hit(entity);
         } finally {
             recordRedisRead(startedAt);
         }
+    }
+
+    private HotLookup<T> findHotByIdBinary(
+            ID id,
+            boolean local,
+            String localId,
+            RedisNearCacheCoordinator.Store.Stamp stamp,
+            long minimumVersion) {
+        byte[] entityKey = binaryKeyPrefixes.entityKey(id);
+        byte[] tombstoneKey = binaryKeyPrefixes.tombstoneKey(id);
+        byte[] versionKey = minimumVersion > 0 ? binaryKeyPrefixes.versionKey(id) : null;
+        observationTier(Tier.REDIS);
+        BinaryPointReadBundle bundle = local
+                ? pointValuesBinaryWithTtl(entityKey, tombstoneKey, versionKey, minimumVersion > 0)
+                : null;
+        List<byte[]> values = bundle != null ? null
+                : (minimumVersion > 0
+                        ? jedis.mgetBytes(entityKey, tombstoneKey, versionKey)
+                        : jedis.mgetBytes(entityKey, tombstoneKey));
+        byte[] versionBytes = bundle != null ? bundle.version() : (minimumVersion > 0 ? values.get(2) : null);
+        long observedVersion = 0L;
+        if (minimumVersion > 0) {
+            if (versionBytes == null || (observedVersion = RedisBinaryKeyPrefixes.parseAsciiLong(versionBytes)) < minimumVersion) {
+                throw new IllegalStateException("Causal version is not available for " + metadata.entityName());
+            }
+        }
+        byte[] tombstoneBytes = bundle != null ? bundle.tombstone() : values.get(1);
+        if (tombstoneBytes != null) {
+            observationOutcome(Outcome.TOMBSTONE);
+            return HotLookup.tombstoned();
+        }
+        byte[] payloadBytes = bundle != null ? bundle.payload() : values.get(0);
+        if (payloadBytes == null) {
+            return HotLookup.notCached();
+        }
+        T entity = codec.fromWireBytes(payloadBytes);
+        verifyTenant(entity);
+        if (!pageCacheManager.shouldServeCachedEntity(entity)) {
+            if (effectiveCachePolicy().hotPolicy().evictWhenRejected()) {
+                pageCacheManager.removeEntity(id);
+            }
+            return HotLookup.outsidePolicy();
+        }
+        pageCacheManager.recordEntityAccess(id);
+        if (local && nearCacheActive()) {
+            long nearTtl = bundle != null
+                    ? adjustedTtl(bundle.ttlMillis(), bundle.observedAtNanos())
+                    : jedis.commands().pttl(entityKey);
+            putNearBinary(localId, payloadBytes, entity, nearTtl, stamp, observedVersion);
+        }
+        if (!fetchPlan.includes().isEmpty()) applyFetchPlan(List.of(entity));
+        return HotLookup.hit(entity);
     }
 
     @Override
@@ -4695,18 +4953,56 @@ public final class RedisEntityRepository<T, ID>
         return (EntityQueryLoader<T>) binding.queryLoader();
     }
 
+    private static final class SingleFlightEntity<T> {
+        final T direct;
+        final java.util.concurrent.atomic.AtomicBoolean directClaimed = new java.util.concurrent.atomic.AtomicBoolean();
+        volatile String encoded;
+
+        SingleFlightEntity(T direct, String encoded) {
+            this.direct = direct;
+            this.encoded = encoded;
+        }
+    }
+
+    private static final class SingleFlightList<T> {
+        final List<T> direct;
+        final java.util.concurrent.atomic.AtomicBoolean directClaimed = new java.util.concurrent.atomic.AtomicBoolean();
+        volatile List<String> encoded;
+
+        SingleFlightList(List<T> direct) {
+            this.direct = direct == null ? List.of() : List.copyOf(direct);
+        }
+    }
+
     private Optional<T> loadByIdFromSource(ID id) {
         if (!readThroughConfig.mode().byIdEnabled() || !readThroughConfig.singleFlight().enabled())
             return loadByIdUncoalesced(id);
-        String encoded = (String) readFlights.load(
+        @SuppressWarnings("unchecked")
+        SingleFlightEntity<T> box = (SingleFlightEntity<T>) readFlights.load(
                 new ReadFlightKey("id", id, RouteCacheContext.currentContract()), () -> {
-                    var values = jedis.mget(keyStrategy.entityKey(metadata.redisNamespace(), id),
-                            keyStrategy.tombstoneKey(metadata.redisNamespace(), id));
-                    if (values.get(1) != null) return null;
-                    if (values.get(0) != null) return values.get(0);
-                    return loadByIdUncoalesced(id).map(codec::toRedisValue).orElse(null);
+                    if (useBinaryWire()) {
+                        var raw = jedis.mgetBytes(binaryKeyPrefixes.entityKey(id), binaryKeyPrefixes.tombstoneKey(id));
+                        if (raw.get(1) != null) return null;
+                        if (raw.get(0) != null) return new SingleFlightEntity<>(codec.fromWireBytes(raw.get(0)), null);
+                    } else {
+                        var values = jedis.mget(fastEntityKey(id), fastTombstoneKey(id));
+                        if (values.get(1) != null) return null;
+                        if (values.get(0) != null) {
+                            return new SingleFlightEntity<>(codec.fromRedisValue(values.get(0)), values.get(0));
+                        }
+                    }
+                    return loadByIdUncoalesced(id).map(e -> new SingleFlightEntity<>(e, null)).orElse(null);
                 });
-        return encoded == null ? Optional.empty() : Optional.of(codec.fromRedisValue(encoded));
+        if (box == null) return Optional.empty();
+        if (metadata.deeplyImmutable() || box.directClaimed.compareAndSet(false, true)) {
+            return Optional.of(box.direct);
+        }
+        String serialized = box.encoded;
+        if (serialized == null) {
+            serialized = codec.toRedisValue(box.direct);
+            box.encoded = serialized;
+        }
+        return Optional.of(codec.fromRedisValue(serialized));
     }
 
     private Optional<T> loadByIdUncoalesced(ID id) {
@@ -4767,10 +5063,23 @@ public final class RedisEntityRepository<T, ID>
                 querySpec.limit(), querySpec.queryTimeoutSeconds(), querySpec.fetchPlan().includes(),
                 querySpec.fetchPlan().relationLimits());
         @SuppressWarnings("unchecked")
-        List<String> values = (List<String>) readFlights.load(
+        SingleFlightList<T> box = (SingleFlightList<T>) readFlights.load(
                 new ReadFlightKey("query", selection, RouteCacheContext.currentContract()),
-                () -> encodeFlightRows(loadQueryUncoalesced(querySpec)));
-        return decodeFlightRows(values);
+                () -> new SingleFlightList<>(loadQueryUncoalesced(querySpec)));
+        return unwrapFlightList(box);
+    }
+
+    private List<T> unwrapFlightList(SingleFlightList<T> box) {
+        if (box == null || box.direct.isEmpty()) return List.of();
+        if (metadata.deeplyImmutable() || box.directClaimed.compareAndSet(false, true)) {
+            return box.direct;
+        }
+        List<String> serialized = box.encoded;
+        if (serialized == null) {
+            serialized = encodeFlightRows(box.direct);
+            box.encoded = serialized;
+        }
+        return decodeFlightRows(serialized);
     }
 
     private List<String> encodeFlightRows(List<T> rows) {

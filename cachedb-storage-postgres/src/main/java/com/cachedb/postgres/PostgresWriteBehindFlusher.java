@@ -13,8 +13,6 @@ import com.reactor.cachedb.jdbc.AbstractJdbcWriteBehindFlusher;
 import com.reactor.cachedb.jdbc.JdbcWriteBehindSupport;
 import com.reactor.cachedb.jdbc.JdbcWriteFence;
 import com.reactor.cachedb.jdbc.VersionGuardedWriteSupport;
-import java.io.ByteArrayInputStream;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -25,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
 import javax.sql.DataSource;
+import org.postgresql.copy.CopyIn;
 import org.postgresql.copy.CopyManager;
 import org.postgresql.core.BaseConnection;
 
@@ -300,10 +299,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             throws SQLException {
         int maxBatchSize = effectiveMaxBatchSize(flushPolicy, operations.size());
         boolean copyEligible = flushPolicy.preferCopy() && config.postgresCopyBulkLoadEnabled();
+        boolean pg = isRealPostgres(connection);
+        boolean multiRowEligible = flushPolicy.preferMultiRow() && config.postgresMultiRowFlushEnabled();
         for (int start = 0; start < operations.size(); start += maxBatchSize) {
             int end = Math.min(operations.size(), start + maxBatchSize);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
-            int distinctLimit = copyEligible ? maxBatchSize : flushPolicy.statementRowLimit();
+            int distinctLimit = (copyEligible || (pg && multiRowEligible))
+                    ? maxBatchSize
+                    : flushPolicy.statementRowLimit();
             for (List<QueuedWriteOperation> distinctChunk :
                     partitionDistinctIdentityBatches(chunk, distinctLimit)) {
                 if (copyEligible && distinctChunk.size() >= flushPolicy.copyThreshold()) {
@@ -352,8 +355,9 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             throws SQLException {
         int rowLimit = Math.max(1, rowLimitOverride);
         boolean pg = isRealPostgres(connection);
-        for (int start = 0; start < operations.size(); start += rowLimit) {
-            int end = Math.min(operations.size(), start + rowLimit);
+        int effectiveLimit = pg ? Math.max(rowLimit, 512) : rowLimit;
+        for (int start = 0; start < operations.size(); start += effectiveLimit) {
+            int end = Math.min(operations.size(), start + effectiveLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             QueuedWriteOperation template = chunk.get(0);
             String idTypeName = columnType(template, template.idColumn());
@@ -363,19 +367,22 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 flushDeleteUnnest(connection, template, chunk, idKind, pgIdArrayType);
                 continue;
             }
-            String sql = dialect.deleteMultiRowSql(template, chunk.size());
-            try (PreparedStatement statement = prepareStatement(connection, sql)) {
-                int parameterIndex = 1;
-                for (QueuedWriteOperation operation : chunk) {
-                    JdbcWriteBehindSupport.bindTypedValue(statement, parameterIndex++, operation.id(), idKind);
-                    statement.setLong(parameterIndex++, operation.version());
+            for (int subStart = 0; subStart < chunk.size(); subStart += rowLimit) {
+                List<QueuedWriteOperation> subChunk = chunk.subList(subStart, Math.min(chunk.size(), subStart + rowLimit));
+                String sql = dialect.deleteMultiRowSql(template, subChunk.size());
+                try (PreparedStatement statement = prepareStatement(connection, sql)) {
+                    int parameterIndex = 1;
+                    for (QueuedWriteOperation operation : subChunk) {
+                        JdbcWriteBehindSupport.bindTypedValue(statement, parameterIndex++, operation.id(), idKind);
+                        statement.setLong(parameterIndex++, operation.version());
+                    }
+                    VersionGuardedWriteSupport.verifyAggregateOutcome(
+                            connection,
+                            entityRegistry,
+                            subChunk,
+                            statement.executeUpdate(),
+                            config.statementTimeoutSeconds());
                 }
-                VersionGuardedWriteSupport.verifyAggregateOutcome(
-                        connection,
-                        entityRegistry,
-                        chunk,
-                        statement.executeUpdate(),
-                        config.statementTimeoutSeconds());
             }
         }
     }
@@ -417,8 +424,9 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             throws SQLException {
         int rowLimit = Math.max(1, rowLimitOverride);
         boolean pg = isRealPostgres(connection);
-        for (int start = 0; start < operations.size(); start += rowLimit) {
-            int end = Math.min(operations.size(), start + rowLimit);
+        int effectiveLimit = pg ? Math.max(rowLimit, 512) : rowLimit;
+        for (int start = 0; start < operations.size(); start += effectiveLimit) {
+            int end = Math.min(operations.size(), start + effectiveLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             QueuedWriteOperation template = chunk.get(0);
             List<Map.Entry<String, String>> entries =
@@ -433,22 +441,25 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 flushUpsertUnnest(connection, template, chunk, colNames, kinds);
                 continue;
             }
-            String sql = upsertMultiRowSql(template, entries, chunk.size());
-            try (PreparedStatement statement = prepareStatement(connection, sql)) {
-                int parameterIndex = 1;
-                for (QueuedWriteOperation operation : chunk) {
-                    Map<String, String> cols = operation.columns();
-                    for (int valueIndex = 0; valueIndex < colNames.size(); valueIndex++) {
-                        JdbcWriteBehindSupport.bindTypedValue(
-                                statement, parameterIndex++, cols.get(colNames.get(valueIndex)), kinds[valueIndex]);
+            for (int subStart = 0; subStart < chunk.size(); subStart += rowLimit) {
+                List<QueuedWriteOperation> subChunk = chunk.subList(subStart, Math.min(chunk.size(), subStart + rowLimit));
+                String sql = upsertMultiRowSql(template, entries, subChunk.size());
+                try (PreparedStatement statement = prepareStatement(connection, sql)) {
+                    int parameterIndex = 1;
+                    for (QueuedWriteOperation operation : subChunk) {
+                        Map<String, String> cols = operation.columns();
+                        for (int valueIndex = 0; valueIndex < colNames.size(); valueIndex++) {
+                            JdbcWriteBehindSupport.bindTypedValue(
+                                    statement, parameterIndex++, cols.get(colNames.get(valueIndex)), kinds[valueIndex]);
+                        }
                     }
+                    VersionGuardedWriteSupport.verifyAggregateOutcome(
+                            connection,
+                            entityRegistry,
+                            subChunk,
+                            statement.executeUpdate(),
+                            config.statementTimeoutSeconds());
                 }
-                VersionGuardedWriteSupport.verifyAggregateOutcome(
-                        connection,
-                        entityRegistry,
-                        chunk,
-                        statement.executeUpdate(),
-                        config.statementTimeoutSeconds());
             }
         }
     }
@@ -574,30 +585,21 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private void flushDeleteCopy(Connection connection, List<QueuedWriteOperation> operations)
             throws SQLException {
         QueuedWriteOperation template = operations.get(0);
-        String stagingTable = tempTableName("delete_stage");
+        List<String> columns = List.of(template.idColumn(), template.versionColumn());
+        String stagingTable = sessionTempTableName("cachedb_ds", template.tableName(), columns);
         try (PreparedStatement createStatement =
                 prepareStatement(
                         connection,
-                        "CREATE TEMP TABLE "
+                        "CREATE TEMP TABLE IF NOT EXISTS "
                                 + stagingTable
                                 + " ("
                                 + template.idColumn()
                                 + " TEXT, "
                                 + template.versionColumn()
-                                + " BIGINT) ON COMMIT DROP")) {
+                                + " BIGINT) ON COMMIT DELETE ROWS")) {
             createStatement.executeUpdate();
         }
-        copyCsv(
-                connection,
-                stagingTable,
-                List.of(template.idColumn(), template.versionColumn()),
-                operations.stream()
-                        .map(
-                                operation ->
-                                        List.of(
-                                                operation.id(),
-                                                String.valueOf(operation.version())))
-                        .toList());
+        streamDeleteCsv(connection, stagingTable, columns, operations);
         try (PreparedStatement statement =
                 prepareStatement(
                         connection,
@@ -632,29 +634,19 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private void flushUpsertCopy(Connection connection, List<QueuedWriteOperation> operations)
             throws SQLException {
         QueuedWriteOperation template = operations.get(0);
-        String stagingTable = tempTableName("upsert_stage");
+        List<String> columns = new ArrayList<>(template.columns().keySet());
+        String stagingTable = sessionTempTableName("cachedb_us", template.tableName(), columns);
         try (PreparedStatement createStatement =
                 prepareStatement(
                         connection,
-                        "CREATE TEMP TABLE "
+                        "CREATE TEMP TABLE IF NOT EXISTS "
                                 + stagingTable
                                 + " (LIKE "
                                 + template.tableName()
-                                + " INCLUDING DEFAULTS) ON COMMIT DROP")) {
+                                + " INCLUDING DEFAULTS) ON COMMIT DELETE ROWS")) {
             createStatement.executeUpdate();
         }
-        List<String> columns = new ArrayList<>(template.columns().keySet());
-        copyCsv(
-                connection,
-                stagingTable,
-                columns,
-                operations.stream()
-                        .map(
-                                operation ->
-                                        columns.stream()
-                                                .map(column -> operation.columns().get(column))
-                                                .toList())
-                        .toList());
+        streamUpsertCsv(connection, stagingTable, columns, operations);
         StringJoiner insertColumns = new StringJoiner(", ");
         StringJoiner updateSet = new StringJoiner(", ");
         for (String column : columns) {
@@ -738,73 +730,152 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         return dialect.sqlCastType(columnType(operation, columnName));
     }
 
-    private void copyCsv(
+    private void streamDeleteCsv(
             Connection connection,
             String stagingTable,
             List<String> columns,
-            List<List<String>> rows)
-            throws SQLException {
-        if (rows.isEmpty()) {
-            return;
-        }
+            List<QueuedWriteOperation> operations) throws SQLException {
+        if (operations.isEmpty()) return;
         CopyManager copyManager = new CopyManager(connection.unwrap(BaseConnection.class));
-        StringBuilder csv = new StringBuilder(rows.size() * Math.max(32, columns.size() * 12));
-        for (List<String> row : rows) {
-            for (int index = 0; index < row.size(); index++) {
-                if (index > 0) {
-                    csv.append(',');
-                }
-                appendCsvValue(csv, row.get(index));
-            }
-            csv.append('\n');
-        }
-        String copySql =
-                "COPY "
-                        + stagingTable
-                        + " ("
-                        + String.join(", ", columns)
-                        + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
+        String copySql = "COPY " + stagingTable + " (" + String.join(", ", columns)
+                + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
+        CopyIn copyIn = null;
         try {
-            copyManager.copyIn(
-                    copySql,
-                    new ByteArrayInputStream(csv.toString().getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception exception) {
-            if (exception instanceof SQLException sqlException) {
-                throw sqlException;
+            copyIn = copyManager.copyIn(copySql);
+            CsvChunkWriter writer = new CsvChunkWriter(copyIn);
+            for (QueuedWriteOperation op : operations) {
+                writer.writeValue(op.id());
+                writer.writeByte((byte) ',');
+                writer.writeValue(Long.toString(op.version()));
+                writer.writeByte((byte) '\n');
             }
+            writer.flush();
+            copyIn.endCopy();
+        } catch (Exception exception) {
+            if (copyIn != null && copyIn.isActive()) {
+                try { copyIn.cancelCopy(); } catch (SQLException ignored) {}
+            }
+            if (exception instanceof SQLException sqlException) throw sqlException;
             throw new SQLException("COPY failed for staging table " + stagingTable, exception);
         }
     }
 
-    private void appendCsvValue(StringBuilder builder, String value) {
-        if (value == null) {
-            builder.append("\\N");
-            return;
-        }
-        boolean quote =
-                value.contains(",")
-                        || value.contains("\"")
-                        || value.contains("\n")
-                        || value.contains("\r")
-                        || "\\N".equals(value);
-        if (!quote) {
-            builder.append(value);
-            return;
-        }
-        builder.append('"');
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            if (character == '"') {
-                builder.append("\"\"");
-            } else {
-                builder.append(character);
+    private void streamUpsertCsv(
+            Connection connection,
+            String stagingTable,
+            List<String> columns,
+            List<QueuedWriteOperation> operations) throws SQLException {
+        if (operations.isEmpty()) return;
+        CopyManager copyManager = new CopyManager(connection.unwrap(BaseConnection.class));
+        String copySql = "COPY " + stagingTable + " (" + String.join(", ", columns)
+                + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
+        int colCount = columns.size();
+        CopyIn copyIn = null;
+        try {
+            copyIn = copyManager.copyIn(copySql);
+            CsvChunkWriter writer = new CsvChunkWriter(copyIn);
+            for (QueuedWriteOperation op : operations) {
+                Map<String, String> values = op.columns();
+                for (int c = 0; c < colCount; c++) {
+                    if (c > 0) writer.writeByte((byte) ',');
+                    writer.writeValue(values.get(columns.get(c)));
+                }
+                writer.writeByte((byte) '\n');
             }
+            writer.flush();
+            copyIn.endCopy();
+        } catch (Exception exception) {
+            if (copyIn != null && copyIn.isActive()) {
+                try { copyIn.cancelCopy(); } catch (SQLException ignored) {}
+            }
+            if (exception instanceof SQLException sqlException) throw sqlException;
+            throw new SQLException("COPY failed for staging table " + stagingTable, exception);
         }
-        builder.append('"');
     }
 
-    private String tempTableName(String prefix) {
-        return prefix + "_" + Long.toUnsignedString(System.nanoTime(), 36);
+    private static final class CsvChunkWriter {
+        private final CopyIn copyIn;
+        private final byte[] buffer = new byte[8192];
+        private int pos;
+
+        CsvChunkWriter(CopyIn copyIn) {
+            this.copyIn = copyIn;
+        }
+
+        void writeByte(byte b) throws SQLException {
+            if (pos >= buffer.length) flush();
+            buffer[pos++] = b;
+        }
+
+        void writeValue(String value) throws SQLException {
+            if (value == null) {
+                writeByte((byte) '\\');
+                writeByte((byte) 'N');
+                return;
+            }
+            int len = value.length();
+            boolean quote = len == 2 && value.charAt(0) == '\\' && value.charAt(1) == 'N';
+            if (!quote) {
+                for (int i = 0; i < len; i++) {
+                    char c = value.charAt(i);
+                    if (c == ',' || c == '"' || c == '\n' || c == '\r') {
+                        quote = true;
+                        break;
+                    }
+                }
+            }
+            if (quote) writeByte((byte) '"');
+            for (int i = 0; i < len; i++) {
+                char c = value.charAt(i);
+                if (c < 0x80) {
+                    if (quote && c == '"') {
+                        writeByte((byte) '"');
+                        writeByte((byte) '"');
+                    } else {
+                        writeByte((byte) c);
+                    }
+                } else if (c < 0x800) {
+                    writeByte((byte) (0xC0 | (c >> 6)));
+                    writeByte((byte) (0x80 | (c & 0x3F)));
+                } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(value.charAt(i + 1))) {
+                    int cp = Character.toCodePoint(c, value.charAt(++i));
+                    writeByte((byte) (0xF0 | (cp >> 18)));
+                    writeByte((byte) (0x80 | ((cp >> 12) & 0x3F)));
+                    writeByte((byte) (0x80 | ((cp >> 6) & 0x3F)));
+                    writeByte((byte) (0x80 | (cp & 0x3F)));
+                } else {
+                    writeByte((byte) (0xE0 | (c >> 12)));
+                    writeByte((byte) (0x80 | ((c >> 6) & 0x3F)));
+                    writeByte((byte) (0x80 | (c & 0x3F)));
+                }
+            }
+            if (quote) writeByte((byte) '"');
+        }
+
+        void flush() throws SQLException {
+            if (pos > 0) {
+                copyIn.writeToCopy(buffer, 0, pos);
+                pos = 0;
+            }
+        }
+    }
+
+    private static String sessionTempTableName(String prefix, String tableName, List<String> columns) {
+        long hash = 0xcbf29ce484222325L;
+        hash = fnv1a(hash, tableName);
+        for (String col : columns) {
+            hash = fnv1a(hash, "\0");
+            hash = fnv1a(hash, col);
+        }
+        return prefix + "_" + Long.toUnsignedString(hash, 36);
+    }
+
+    private static long fnv1a(long hash, String text) {
+        for (int i = 0; i < text.length(); i++) {
+            hash ^= text.charAt(i);
+            hash *= 0x100000001b3L;
+        }
+        return hash;
     }
 
     private List<QueuedWriteOperation> normalizeOperations(List<QueuedWriteOperation> operations) {

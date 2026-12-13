@@ -14,7 +14,9 @@ local function cachedb_upsert(keys, args)
     local compactionPayloadTtl = tonumber(args[4])
     local compactionPendingTtl = tonumber(args[5])
     local versionKeyTtl = tonumber(args[6])
-    local durableCompaction = args[8] == '1'
+    local compactFlag = args[8]
+    local compactMode = compactFlag == '1C' or compactFlag == '0C'
+    local durableCompaction = compactFlag == '1' or compactFlag == '1C'
     local observationTag = args[9]
     local operationType = args[10]
     local entityName = args[11]
@@ -119,71 +121,103 @@ local function cachedb_upsert(keys, args)
     end
     redis.call('DEL', tombstoneKey)
 
-    local fields = {
-        'type', operationType,
-        'entity', entityName,
-        'table', tableName,
-        'namespace', namespace,
-        'observationTag', observationTag,
-        'idColumn', idColumn,
-        'versionColumn', versionColumn,
-        'deletedColumn', deletedColumn,
-        'id', id,
-        'version', versionText,
-        'createdAt', createdAt
-    }
+    local fields
+    if compactMode then
+        fields = {
+            '_b', args[22],
+            'namespace', namespace,
+            'id', id,
+            'entity', entityName,
+            'version', versionText
+        }
+        if operationType == 'PATCH' then
+            table.insert(fields, 'type')
+            table.insert(fields, 'PATCH')
+        end
+        if operationType ~= 'PATCH' and deletedColumn ~= nil and deletedColumn ~= '' then
+            table.insert(fields, 'col:' .. deletedColumn)
+            table.insert(fields, activeMarkerValue)
+        end
+        if generation then
+            table.insert(fields, 'tenantGeneration'); table.insert(fields, generation)
+            table.insert(fields, 'tenantToken'); table.insert(fields, tenantToken)
+            table.insert(fields, 'generationScope'); table.insert(fields, generationScope)
+        end
+    else
+        fields = {
+            'type', operationType,
+            'entity', entityName,
+            'table', tableName,
+            'namespace', namespace,
+            'observationTag', observationTag,
+            'idColumn', idColumn,
+            'versionColumn', versionColumn,
+            'deletedColumn', deletedColumn,
+            'id', id,
+            'version', versionText,
+            'createdAt', createdAt
+        }
 
-    table.insert(fields, 'col:' .. versionColumn)
-    table.insert(fields, versionText)
+        table.insert(fields, 'col:' .. versionColumn)
+        table.insert(fields, versionText)
 
-    if operationType ~= 'PATCH' and deletedColumn ~= nil and deletedColumn ~= '' then
-        table.insert(fields, 'col:' .. deletedColumn)
-        table.insert(fields, activeMarkerValue)
-    end
+        if operationType ~= 'PATCH' and deletedColumn ~= nil and deletedColumn ~= '' then
+            table.insert(fields, 'col:' .. deletedColumn)
+            table.insert(fields, activeMarkerValue)
+        end
 
-    if dependencyNamespace ~= '' and dependencyId ~= '' and dependencyVersion > 0 then
-        table.insert(fields, 'dependencyNamespace')
-        table.insert(fields, dependencyNamespace)
-        table.insert(fields, 'dependencyId')
-        table.insert(fields, dependencyId)
-        table.insert(fields, 'dependencyVersion')
-        table.insert(fields, args[trailerIndex + 3])
-    end
+        if dependencyNamespace ~= '' and dependencyId ~= '' and dependencyVersion > 0 then
+            table.insert(fields, 'dependencyNamespace')
+            table.insert(fields, dependencyNamespace)
+            table.insert(fields, 'dependencyId')
+            table.insert(fields, dependencyId)
+            table.insert(fields, 'dependencyVersion')
+            table.insert(fields, args[trailerIndex + 3])
+        end
 
-    local index = 21
-    for i = 1, columnCount do
-        local columnName = args[index]
-        local columnValue = args[index + 1]
-        table.insert(fields, 'col:' .. columnName)
-        table.insert(fields, columnValue)
-        index = index + 2
-    end
+        local index = 21
+        for i = 1, columnCount do
+            local columnName = args[index]
+            local columnValue = args[index + 1]
+            table.insert(fields, 'col:' .. columnName)
+            table.insert(fields, columnValue)
+            index = index + 2
+        end
 
-    if generation then
-        table.insert(fields, 'tenantGeneration'); table.insert(fields, generation)
-        table.insert(fields, 'tenantToken'); table.insert(fields, tenantToken)
-        table.insert(fields, 'generationScope'); table.insert(fields, generationScope)
-    end
+        if generation then
+            table.insert(fields, 'tenantGeneration'); table.insert(fields, generation)
+            table.insert(fields, 'tenantToken'); table.insert(fields, tenantToken)
+            table.insert(fields, 'generationScope'); table.insert(fields, generationScope)
+        end
 
-    if traceMetadata ~= '' then
-        table.insert(fields, 'traceMetadata')
-        table.insert(fields, traceMetadata)
+        if traceMetadata ~= '' then
+            table.insert(fields, 'traceMetadata')
+            table.insert(fields, traceMetadata)
+        end
     end
 
     if durableCompaction then
         local payloadExists = redis.call('EXISTS', compactionPayloadKey)
         if payloadExists == 1 then
-            if traceMetadata == '' then redis.call('HDEL', compactionPayloadKey, 'traceMetadata') end
-            if not generation then
-                redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
+            if compactMode then
+                redis.call('DEL', compactionPayloadKey)
+            else
+                if traceMetadata == '' then
+                    redis.call('HDEL', compactionPayloadKey, 'traceMetadata', '_b')
+                else
+                    redis.call('HDEL', compactionPayloadKey, '_b')
+                end
+                if not generation then
+                    redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
+                end
             end
         end
         redis.call('HSET', compactionPayloadKey, unpack(fields))
         if payloadExists == 0 then
             redis.call('HINCRBY', compactionStatsKey, 'payloadCount', 1)
         end
-        local pendingAdded = redis.call('SETNX', compactionPendingKey, versionText)
-        if pendingAdded == 1 then
+        local prevPending = redis.call('SET', compactionPendingKey, versionText, 'GET')
+        if prevPending == false then
             redis.call('HINCRBY', compactionStatsKey, 'pendingCount', 1)
             local notification = {'namespace', namespace, 'id', id, 'version', versionText,
                 'entity', entityName, 'observationTag', observationTag}
@@ -193,8 +227,6 @@ local function cachedb_upsert(keys, args)
                 table.insert(notification, 'generationScope'); table.insert(notification, generationScope)
             end
             redis.call('XADD', compactionStreamKey, '*', unpack(notification))
-        else
-            redis.call('SET', compactionPendingKey, versionText)
         end
     else
         redis.call('XADD', streamKey, '*', unpack(fields))

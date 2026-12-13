@@ -58,7 +58,7 @@ local function cachedb_delete(keys, args, allocatorRunId)
         if not generation or args[30]~='cachedb:runtime:v1' or not ri or ri%1~=0
             or ri<9 or ri>=#keys or ri==tonumber(args[23]) or ri==tonumber(args[28])
             or ri==tonumber(args[29]) or #args~=32 then return redis.error_reply('CDB_RUNTIME_INCOMPLETE') end
-        cachedb_runtime_admit(keys[ri],args[32])
+        cachedb_runtime_admit(keys[ri],args[32],allocatorRunId)
     end
     if expectedVersion ~= nil and expectedVersion >= 0 and currentVersion ~= expectedVersion then
         return -(currentVersion + 1)
@@ -82,7 +82,7 @@ local function cachedb_delete(keys, args, allocatorRunId)
             return redis.error_reply('CDB_VERSION_MIGRATION_REQUIRED')
         end
         versionText=cachedb_version_next(keys[tonumber(args[23])],keys[allocatorIndex],keys[counterIndex],
-            generation,redis.call('GET',versionKey) or '0',allocatorRunId)
+            generation,tostring(currentVersion),allocatorRunId)
         redis.call('SET',versionKey,versionText)
     else
         local nextVer = redis.call('INCR',versionKey)
@@ -128,16 +128,22 @@ local function cachedb_delete(keys, args, allocatorRunId)
     end
     if durableCompaction then
         local payloadExists = redis.call('EXISTS', compactionPayloadKey)
-        if traceMetadata == '' then redis.call('HDEL', compactionPayloadKey, 'traceMetadata') end
-        if generation == nil then
-            redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
+        if payloadExists == 1 then
+            if traceMetadata == '' then
+                redis.call('HDEL', compactionPayloadKey, 'traceMetadata', '_b')
+            else
+                redis.call('HDEL', compactionPayloadKey, '_b')
+            end
+            if generation == nil then
+                redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
+            end
         end
         redis.call('HSET', compactionPayloadKey, unpack(fields))
         if payloadExists == 0 then
             redis.call('HINCRBY', compactionStatsKey, 'payloadCount', 1)
         end
-        local pendingAdded = redis.call('SETNX', compactionPendingKey, versionText)
-        if pendingAdded == 1 then
+        local prevPending = redis.call('SET', compactionPendingKey, versionText, 'GET')
+        if prevPending == false then
             redis.call('HINCRBY', compactionStatsKey, 'pendingCount', 1)
             local notice = {'namespace', namespace, 'id', id, 'version', versionText,
                 'entity', entityName, 'observationTag', observationTag}
@@ -147,8 +153,6 @@ local function cachedb_delete(keys, args, allocatorRunId)
                 table.insert(notice, 'generationScope'); table.insert(notice, generationScope)
             end
             redis.call('XADD', compactionStreamKey, '*', unpack(notice))
-        else
-            redis.call('SET', compactionPendingKey, versionText)
         end
     else
         redis.call('XADD', streamKey, '*', unpack(fields))

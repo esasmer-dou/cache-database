@@ -166,7 +166,7 @@ public record WriteBehindConfig(
         private boolean postgresMultiRowFlushEnabled = true;
         private int postgresMultiRowStatementRowLimit = 64;
         private boolean postgresCopyBulkLoadEnabled = true;
-        private int postgresCopyThreshold = 128;
+        private int postgresCopyThreshold = 512;
         private int statementTimeoutSeconds = 30;
         private long blockTimeoutMillis = 2_000;
         private long idleSleepMillis = 250;

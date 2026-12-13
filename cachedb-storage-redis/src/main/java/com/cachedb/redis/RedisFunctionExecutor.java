@@ -517,6 +517,57 @@ public final class RedisFunctionExecutor {
         return config == null ? null : config.compactionCompleteFunctionName();
     }
 
+    String compactionCompleteBatchFunctionName() {
+        String base = compactionCompleteFunctionName();
+        return base == null ? null : base + "_batch";
+    }
+
+    boolean supportsBatchCompactionComplete() {
+        return enabled()
+                && "/functions/cachedb-functions.lua".equals(config.templateResourcePath())
+                && (config.sourceOverride() == null || config.sourceOverride().isBlank());
+    }
+
+    record CompactionCompletion(
+            String pendingKey,
+            String payloadKey,
+            String streamKey,
+            String namespace,
+            String id,
+            long flushedVersion) {}
+
+    List<String> compactionCompleteBatch(String compactionStatsKey, List<CompactionCompletion> items) {
+        if (items == null || items.isEmpty()) {
+            return List.of();
+        }
+        if (items.size() > 128) {
+            throw new IllegalArgumentException("Batched compaction completion supports at most 128 items");
+        }
+        ArrayList<String> keys = new ArrayList<>(1 + (items.size() * 3));
+        ArrayList<String> args = new ArrayList<>(1 + (items.size() * 3));
+        keys.add(compactionStatsKey);
+        args.add(Integer.toString(items.size()));
+        for (CompactionCompletion item : items) {
+            keys.add(item.pendingKey());
+            keys.add(item.payloadKey());
+            keys.add(item.streamKey());
+            args.add(item.namespace());
+            args.add(item.id());
+            args.add(Long.toString(item.flushedVersion()));
+        }
+        Object raw = call(compactionCompleteBatchFunctionName(), keys, args);
+        if (!(raw instanceof List<?> list) || list.size() != items.size()) {
+            throw new IllegalStateException("Malformed batched compaction completion response");
+        }
+        ArrayList<String> outcomes = new ArrayList<>(list.size());
+        for (Object value : list) {
+            outcomes.add(value instanceof byte[] b
+                    ? new String(b, java.nio.charset.StandardCharsets.UTF_8)
+                    : String.valueOf(value));
+        }
+        return outcomes;
+    }
+
     public String compactionComplete(
             String compactionPendingKey,
             String compactionPayloadKey,
