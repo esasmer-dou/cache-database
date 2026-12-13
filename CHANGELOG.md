@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.6] - 2026-12-13
+
+Round-trip, write-behind memory, query-engine, and SQL provider efficiency release on Java 21 ([EN Notes](docs/releases/v0.19.6.md) · [TR Notlar](tr/docs/releases/v0.19.6.md)).
+
+### Added
+- **End-to-end compact write-behind & batched Cluster compaction:** Compact `_b` FCALL framing (**-76% hash fields**, **-38% to -53% hash bytes**), cross-shard worker SQL batch merging, and 1-RTT batched compaction completion (**128 → 1 RTT**, **-99.2%**) on both Standalone and Redis Cluster.
+- **Batched async bulk reads:** Collapses up to 128 async bulk misses into **1 round-trip and 1 virtual thread (-99.2%)**.
+
+### Changed
+- **Zero-write query planner & score-bounded ZSET scans:** Async debounced planner learning (**0 sync Redis writes**), score-bounded `ZRANGEBYSCORE` scans (**-99.3% elements scanned**), 1-MGET residual filter preload reuse, and strictly bounded planner caches.
+- **SQL provider & warm-runner tuning:** 512-row PostgreSQL `UNNEST` with reusable temp tables and streaming `COPY`, HikariCP-safe SQL Server lock timeouts, fixed-SQL Oracle write fences, 1-RTT multi-tenant write authorization (**32 → 1 SQL RTT**), pooled protection hashing (**1.6× faster**, **-65.8% heap**), and cursor-streaming zero-Map PostgreSQL warm hydration.
+- **Hot-set eviction, guardrails & L1 parity:** Pipelined eviction batches (**385 → 3 RTTs**, **-99.2%**), non-blocking foreground guardrails (**0 sync I/O**, **0 B/op**), fused page-cache reads (**52 → 2 RTTs**, **-96.2%**), 1-RTT bulk `MGET+PTTL`, binary/off-heap `findHotById`, and zero-waste single-flight reloads.
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0`–`0.19.5`; `libraryVersion` advances automatically to `"0.19.6"` without `FUNCTION FLUSH`.
+
+---
+
 ## [0.19.5] - 2026-12-12
 
 Throughput, memory, and round-trip optimization release on Java 21 ([EN Notes](docs/releases/v0.19.5.md) · [TR Notlar](tr/docs/releases/v0.19.5.md)).

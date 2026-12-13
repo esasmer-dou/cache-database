@@ -497,8 +497,14 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         try {
             var md = connection.getMetaData();
             String product = md == null ? null : md.getDatabaseProductName();
-            return product != null && product.toLowerCase(java.util.Locale.ROOT).contains("sql server")
-                    && connection.getClass().getName().contains("sqlserver");
+            if (product == null || !product.toLowerCase(java.util.Locale.ROOT).contains("sql server")) {
+                return false;
+            }
+            Connection physical = md.getConnection();
+            if (physical != null && physical.getClass().getName().contains("sqlserver")) {
+                return true;
+            }
+            return connection.getClass().getName().contains("sqlserver");
         } catch (SQLException ignored) {
             return false;
         }

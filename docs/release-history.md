@@ -4,13 +4,14 @@ English | [Türkçe](../tr/docs/surum-gecmisi.md) · [Changelog](../CHANGELOG.md
 
 All published CacheDB artifacts are available without authentication from the public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) and as downloadable bundles on [GitHub Releases](https://github.com/esasmer-dou/cache-database/releases).
 
-- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.5](releases/v0.19.5.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
+- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.6](releases/v0.19.6.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
 - **Java 17 applications:** Use **[0.18.1](releases/v0.18.1.md)** on the `0.18.x` maintenance line.
 
 ## Releases
 
 | Version | Date | Java | Highlights |
 | --- | --- | --- | --- |
+| **[0.19.6](releases/v0.19.6.md)** | 2026-12-13 | 21+ | Compact `_b` write-behind FCALLs (-76% hash fields, -38–53% bytes), cross-shard SQL batch merging, 1-RTT Cluster batched compaction completion (128 → 1 RTT), zero-write async query planner, score-bounded ZSET scans (-99.3% elements), 512-row PG UNNEST/streaming COPY, 1-RTT batched `findAllAsync` (128 → 1 RTT), pipelined hot-set eviction (385 → 3 RTTs), and non-blocking guardrails |
 | **[0.19.5](releases/v0.19.5.md)** | 2026-12-12 | 21+ | End-to-end raw `byte[]` binary Redis wire transport (-48% alloc, +34–55% RPS), zero-GC native off-heap ring-slab L1 tier (-99.5% heap, up to 2 GiB / 4M entries), 1-RTT atomic Lua tenant quota (-83% RTT), RocksDB-style adaptive write coalescer (-95.5% TCP RTTs), compact binary write-behind streams (-55.6% wire), zero-Map admission, O(N) batch decoder, and cache-line padded virtual-thread codec pools |
 | **[0.19.4](releases/v0.19.4.md)** | 2026-11-28 | 21+ | Lock-free Copy-On-Write registry, direct JDBC `fromResultSet` hydration, 3× denser decoded-only L1 near cache, zero-CAS `BinaryPayloadCodec`, request-scoped query planning RTT cuts (-81%), batched multi-tenant purge guards & SQL flushers, pipelined write-behind acks, binary `SnapshotSpool`, and `ProjectionSchema` null-field fix |
 | **[0.19.3](releases/v0.19.3.md)** | 2026-11-28 | 21+ | Custom `JedisPooled`/`JedisCluster` subclass `eval` interception compatibility with `EVALSHA` and single-pass `@CacheEncrypted` `~E1:` resident envelope preservation |

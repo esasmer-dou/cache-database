@@ -378,7 +378,8 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
                         : RedisStoragePerformanceMirror.disabled(
                                 storagePerformanceCollector, effectiveAdminMonitoringConfig);
 
-        RedisWriteOperationMapper mapper = new RedisWriteOperationMapper(runtimeTraceContextPropagator, entityRegistry);
+        RedisWriteOperationMapper mapper = new RedisWriteOperationMapper(runtimeTraceContextPropagator, entityRegistry)
+                .withCompactBinaryStream(true);
         RedisKeyStrategy keyStrategy =
                 foregroundJedis.clustered() || backgroundJedis.clustered()
                 ? new com.reactor.cachedb.redis.ClusterHashTagKeyStrategy(config.keyspace())
@@ -415,7 +416,9 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
                         config.redisFunctions(),
                         config.redisGuardrail(),
                         effectiveWriteBehindConfig,
-                        new RedisFunctionArgsMapper(runtimeTraceContextPropagator).withNearInvalidationChannel(keyStrategy.nearInvalidationChannel())
+                        new RedisFunctionArgsMapper(runtimeTraceContextPropagator)
+                                .withCompactBinaryStream(true)
+                                .withNearInvalidationChannel(keyStrategy.nearInvalidationChannel())
                                 .withNearInvalidationPublisher(nearCaches::publishLegacyInvalidations));
         RedisFunctionExecutor backgroundFunctionExecutor =
                 new RedisFunctionExecutor(
@@ -423,7 +426,9 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
                         config.redisFunctions(),
                         config.redisGuardrail(),
                         effectiveWriteBehindConfig,
-                        new RedisFunctionArgsMapper(runtimeTraceContextPropagator).withNearInvalidationChannel(keyStrategy.nearInvalidationChannel())
+                        new RedisFunctionArgsMapper(runtimeTraceContextPropagator)
+                                .withCompactBinaryStream(true)
+                                .withNearInvalidationChannel(keyStrategy.nearInvalidationChannel())
                                 .withNearInvalidationPublisher(nearCaches::publishLegacyInvalidations));
         RedisWriteBehindQueue queue =
                 new RedisWriteBehindQueue(

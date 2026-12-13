@@ -65,11 +65,15 @@ redis.register_function('__DELETE_FUNCTION___bulk', function(keys, args)
         rows[i]=row
     end
     if k~=#keys+1 or p~=#args+1 then return redis.error_reply('Trailing bounded delete data') end
-    local output, stopped={},false
+    local output, stopped, bulkRunId={},false,nil
     for i,row in ipairs(rows) do
         if stopped then output[i]={'N','0','N'}
         else
-            local ok,value=pcall(cachedb_delete_one,row.keys,row.args)
+            if bulkRunId == nil and row.args[22] ~= nil and row.args[22] ~= '' then
+                local okRun, resolvedRun = pcall(cachedb_version_run_id)
+                if okRun then bulkRunId = resolvedRun end
+            end
+            local ok,value=pcall(cachedb_delete,row.keys,row.args,bulkRunId)
             if not ok then output[i]={'U','0','N'}; stopped=true
             elseif type(value)=='table' and value.err then output[i]={'R','0','N'}; stopped=true
             elseif type(value)~='number' or value<=0 then output[i]={'R','0','N'}; stopped=true
@@ -129,4 +133,69 @@ redis.register_function('__COMPACTION_COMPLETE_FUNCTION__', function(keys, args)
         'id', id,
         'version', tostring(pendingVersion))
     return 'REQUEUED'
+end)
+
+redis.register_function('__COMPACTION_COMPLETE_FUNCTION___batch', function(keys, args)
+    local n = tonumber(args[1])
+    if not n or n < 1 or n > 128 or n % 1 ~= 0 or #keys ~= (1 + n * 3) or #args ~= (1 + n * 3) then
+        return redis.error_reply('Invalid batched compaction complete request')
+    end
+    local compactionStatsKey = keys[1]
+    local pendingKeys = {}
+    for i = 1, n do
+        pendingKeys[i] = keys[2 + ((i - 1) * 3)]
+    end
+    local pendingValues = redis.call('MGET', unpack(pendingKeys))
+    local pendingToDelete = {}
+    local payloadToDelete = {}
+    local seenPending = {}
+    local seenPayload = {}
+    local outcomes = {}
+    for i = 1, n do
+        local kBase = 1 + ((i - 1) * 3)
+        local aBase = 1 + ((i - 1) * 3)
+        local compactionPendingKey = keys[kBase + 1]
+        local compactionPayloadKey = keys[kBase + 2]
+        local compactionStreamKey = keys[kBase + 3]
+        local namespace = args[aBase + 1]
+        local id = args[aBase + 2]
+        local flushedVersion = tonumber(args[aBase + 3])
+        local pendingVersion = tonumber(pendingValues[i])
+        if pendingVersion == nil then
+            if not seenPayload[compactionPayloadKey] then
+                seenPayload[compactionPayloadKey] = true
+                payloadToDelete[#payloadToDelete + 1] = compactionPayloadKey
+            end
+            outcomes[i] = 'CLEARED'
+        elseif pendingVersion <= flushedVersion then
+            if not seenPending[compactionPendingKey] then
+                seenPending[compactionPendingKey] = true
+                pendingToDelete[#pendingToDelete + 1] = compactionPendingKey
+            end
+            if not seenPayload[compactionPayloadKey] then
+                seenPayload[compactionPayloadKey] = true
+                payloadToDelete[#payloadToDelete + 1] = compactionPayloadKey
+            end
+            outcomes[i] = 'CLEARED'
+        else
+            redis.call('XADD', compactionStreamKey, '*',
+                'namespace', namespace,
+                'id', id,
+                'version', tostring(pendingVersion))
+            outcomes[i] = 'REQUEUED'
+        end
+    end
+    if #pendingToDelete > 0 then
+        local pendingRemoved = redis.call('DEL', unpack(pendingToDelete))
+        if pendingRemoved > 0 then
+            redis.call('HINCRBY', compactionStatsKey, 'pendingCount', -pendingRemoved)
+        end
+    end
+    if #payloadToDelete > 0 then
+        local payloadRemoved = redis.call('DEL', unpack(payloadToDelete))
+        if payloadRemoved > 0 then
+            redis.call('HINCRBY', compactionStatsKey, 'payloadCount', -payloadRemoved)
+        end
+    end
+    return outcomes
 end)

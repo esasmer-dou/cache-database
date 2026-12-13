@@ -314,6 +314,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             }
         }
         var generations=new java.util.TreeMap<com.reactor.cachedb.core.protection.ProtectionKey,Long>();
+        java.util.HashMap<String, String> scopeHashes = null;
         for(var operation:operations){
             var binding=entityRegistry.find(operation.entityName());
             var original=com.reactor.cachedb.core.protection.TenantWriteStampContext.current(operation);
@@ -327,8 +328,10 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             if(!metadata.redisNamespace().equals(operation.redisNamespace()) || !metadata.tableName().equals(operation.tableName()))
                 throw new SQLException("Protected write binding mismatch","CDBGP");
             var generation=original;
-            if(generation==null || !generation.key().scopeToken().equals(
-                    com.reactor.cachedb.core.protection.ProtectionKey.hash(operation.redisNamespace())))
+            if (scopeHashes == null) scopeHashes = java.util.HashMap.newHashMap(4);
+            String scopeHash = scopeHashes.computeIfAbsent(operation.redisNamespace(),
+                    com.reactor.cachedb.core.protection.ProtectionKey::hash);
+            if(generation==null || !generation.key().scopeToken().equals(scopeHash))
                 throw new SQLException("Original tenant generation required","CDBGM");
             if(metadata.tenantFieldName()==null)throw new SQLException("Stamped writes require tenant metadata","CDBGP");
             String tenant=operation.columns().get(metadata.tenantFieldName());
@@ -338,8 +341,17 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             if(prior!=null && prior.longValue()!=generation.value())throw new SQLException("Mixed tenant generations","CDBGG");
             if(generations.size()>128)throw new SQLException("Tenant guard batch exceeds 128","CDBGP");
         }
-        for(var entry:generations.entrySet())tenantGuard.authorizeWrite(connection,
-                new com.reactor.cachedb.core.protection.TenantPurgeProtocol.Generation(entry.getKey(),entry.getValue()));
+        if (generations.size() == 1) {
+            var single = generations.firstEntry();
+            tenantGuard.authorizeWrite(connection,
+                    new com.reactor.cachedb.core.protection.TenantPurgeProtocol.Generation(single.getKey(), single.getValue()));
+        } else if (generations.size() > 1) {
+            var batch = new java.util.ArrayList<com.reactor.cachedb.core.protection.TenantPurgeProtocol.Generation>(generations.size());
+            for (var entry : generations.entrySet()) {
+                batch.add(new com.reactor.cachedb.core.protection.TenantPurgeProtocol.Generation(entry.getKey(), entry.getValue()));
+            }
+            tenantGuard.authorizeWrites(connection, batch);
+        }
     }
 
     protected boolean coalesceWrites(List<QueuedWriteOperation> operations) {

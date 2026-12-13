@@ -30,6 +30,51 @@ final class OracleValueBinder {
             statement.setNull(parameterIndex, Types.VARCHAR);
             return;
         }
+        if (encodedValue == null) {
+            statement.setNull(parameterIndex, sqlTypeFor(javaTypeName));
+            return;
+        }
+        if (javaTypeName != null) {
+            switch (javaTypeName) {
+                case "java.lang.String" -> {
+                    statement.setString(parameterIndex, encodedValue);
+                    return;
+                }
+                case "int", "java.lang.Integer" -> {
+                    statement.setInt(parameterIndex, Integer.parseInt(encodedValue));
+                    return;
+                }
+                case "long", "java.lang.Long" -> {
+                    statement.setLong(parameterIndex, Long.parseLong(encodedValue));
+                    return;
+                }
+                case "short", "java.lang.Short" -> {
+                    statement.setShort(parameterIndex, Short.parseShort(encodedValue));
+                    return;
+                }
+                case "byte", "java.lang.Byte" -> {
+                    statement.setByte(parameterIndex, Byte.parseByte(encodedValue));
+                    return;
+                }
+                case "double", "java.lang.Double" -> {
+                    statement.setDouble(parameterIndex, Double.parseDouble(encodedValue));
+                    return;
+                }
+                case "float", "java.lang.Float" -> {
+                    statement.setFloat(parameterIndex, Float.parseFloat(encodedValue));
+                    return;
+                }
+                case "boolean", "java.lang.Boolean" -> {
+                    statement.setInt(parameterIndex, Boolean.parseBoolean(encodedValue) ? 1 : 0);
+                    return;
+                }
+                case "java.math.BigDecimal" -> {
+                    statement.setBigDecimal(parameterIndex, new java.math.BigDecimal(encodedValue));
+                    return;
+                }
+                default -> {}
+            }
+        }
         Object value = JdbcWriteBehindSupport.convertValue(encodedValue, javaTypeName);
         if (value == null) {
             statement.setNull(parameterIndex, sqlTypeFor(javaTypeName));

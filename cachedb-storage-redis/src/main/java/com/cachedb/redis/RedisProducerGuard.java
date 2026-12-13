@@ -48,6 +48,8 @@ public final class RedisProducerGuard {
     private final AtomicReference<String> manualRuntimeProfileOverride = new AtomicReference<>();
     private final ArrayDeque<RedisRuntimeProfileEvent> recentRuntimeProfileEvents =
             new ArrayDeque<>();
+    private final java.util.concurrent.ConcurrentHashMap<CachePolicy, CachePolicy[]> effectivePolicyCache =
+            new java.util.concurrent.ConcurrentHashMap<>(8);
 
     public RedisProducerGuard(
             JedisPooled jedis,
@@ -84,7 +86,7 @@ public final class RedisProducerGuard {
         if (!config.enabled() || !config.producerBackpressureEnabled()) {
             return;
         }
-        RedisGuardrailSnapshot snapshot = sampleSafely();
+        RedisGuardrailSnapshot snapshot = sampleForForegroundPath();
         if ("CRITICAL".equals(snapshot.pressureLevel())) {
             producerCriticalPressureDelayCount.incrementAndGet();
             if (config.rejectWritesOnHardLimit() && isHardLimitActive(snapshot)) {
@@ -109,13 +111,34 @@ public final class RedisProducerGuard {
     }
 
     public CachePolicy effectiveCachePolicy(CachePolicy basePolicy) {
-        RuntimeProfile profile = activeRuntimeProfile();
-        return profile.apply(basePolicy);
+        sampleForForegroundPath();
+        return cachedPolicyFor(basePolicy, RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile()));
     }
 
     /** Published profile only: capacity inspection must not initiate sampling I/O. */
     CachePolicy cachedEffectiveCachePolicy(CachePolicy basePolicy) {
-        return RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile()).apply(basePolicy);
+        return cachedPolicyFor(basePolicy, RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile()));
+    }
+
+    private CachePolicy cachedPolicyFor(CachePolicy basePolicy, RuntimeProfile profile) {
+        if (profile == RuntimeProfile.STANDARD && basePolicy.pageSize() >= 1
+                && basePolicy.entityTtlSeconds() <= Integer.MAX_VALUE
+                && basePolicy.pageTtlSeconds() <= Integer.MAX_VALUE) {
+            return basePolicy;
+        }
+        CachePolicy[] cached = effectivePolicyCache.get(basePolicy);
+        if (cached != null) {
+            CachePolicy existing = cached[profile.ordinal()];
+            if (existing != null) {
+                return existing;
+            }
+        }
+        CachePolicy computed = profile.apply(basePolicy);
+        if (effectivePolicyCache.size() < 64 || cached != null) {
+            CachePolicy[] slots = effectivePolicyCache.computeIfAbsent(basePolicy, ignored -> new CachePolicy[3]);
+            slots[profile.ordinal()] = computed;
+        }
+        return computed;
     }
 
     public boolean shouldShedPageCacheWrites() {
@@ -245,23 +268,31 @@ public final class RedisProducerGuard {
     }
 
     public void setManualRuntimeProfile(String profileName) {
+        RedisRuntimeProfileEvent switched;
         profileLock.lock();
         try {
             RuntimeProfile selected = RuntimeProfile.parse(profileName);
             manualRuntimeProfileOverride.set(selected.name());
-            applyRuntimeProfileOverride(selected, "MANUAL_OVERRIDE");
+            switched = applyRuntimeProfileOverrideLocked(selected, "MANUAL_OVERRIDE");
         } finally {
             profileLock.unlock();
+        }
+        if (switched != null) {
+            publishRuntimeProfileDiagnostics(switched);
         }
     }
 
     public void clearManualRuntimeProfileOverride() {
+        RedisRuntimeProfileEvent switched;
         profileLock.lock();
         try {
             manualRuntimeProfileOverride.set(null);
-            updateRuntimeProfile(lastSnapshot.get());
+            switched = updateRuntimeProfileLocked(lastSnapshot.get());
         } finally {
             profileLock.unlock();
+        }
+        if (switched != null) {
+            publishRuntimeProfileDiagnostics(switched);
         }
     }
 
@@ -306,13 +337,11 @@ public final class RedisProducerGuard {
         long maxMemory = parseLong(memoryStats.get("maxmemory"));
         String maxMemoryPolicy = memoryStats.getOrDefault("maxmemory_policy", "unknown");
         boolean maxMemoryPolicyExpected = maxmemoryPolicyExpected(maxMemoryPolicy);
-        Map<String, String> compactionStats = compactionStats();
-        long pendingCount = parseLong(compactionStats.get("pendingCount"));
-        long payloadCount = parseLong(compactionStats.get("payloadCount"));
-        long hardRejectedWriteCount = parseLong(compactionStats.get("hardRejectedWriteCount"));
-        long backlog =
-                RedisBacklogEstimator.estimateWriteBehindBacklog(
-                        jedis, keyStrategy, writeBehindConfig);
+        CompactionAndBacklogSample queueSample = sampleCompactionAndBacklog();
+        long pendingCount = queueSample.pendingCount();
+        long payloadCount = queueSample.payloadCount();
+        long hardRejectedWriteCount = queueSample.hardRejectedWriteCount();
+        long backlog = queueSample.backlog();
 
         String pressureLevel = "NORMAL";
         if (config.usedMemoryCriticalBytes() > 0
@@ -365,6 +394,107 @@ public final class RedisProducerGuard {
         return snapshot;
     }
 
+    private record CompactionAndBacklogSample(
+            long pendingCount, long payloadCount, long hardRejectedWriteCount, long backlog) {}
+
+    private static redis.clients.jedis.AbstractPipeline openPipelineQuietly(RedisClientOperations jedis) {
+        try {
+            return jedis.pipeline();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private CompactionAndBacklogSample sampleCompactionAndBacklog() {
+        var activeStreams = writeBehindConfig.activeStreamKeys();
+        boolean durableCompaction = writeBehindConfig.durableCompactionEnabled();
+        var pipe = openPipelineQuietly(jedis);
+        if (pipe != null) {
+            if (keyStrategy instanceof ClusterHashTagKeyStrategy cluster && cluster.namespaceSharded()) {
+                var namespaces = cluster.namespaces();
+                var statsResponses = new java.util.ArrayList<redis.clients.jedis.Response<Map<String, String>>>(namespaces.size());
+                var streamResponses = new java.util.ArrayList<java.util.List<redis.clients.jedis.Response<Long>>>(namespaces.size());
+                try (pipe) {
+                    for (String namespace : namespaces) {
+                        statsResponses.add(pipe.hgetAll(cluster.compactionStatsKey(namespace)));
+                        var nsStreams = new java.util.ArrayList<redis.clients.jedis.Response<Long>>(activeStreams.size());
+                        for (String stream : activeStreams) {
+                            nsStreams.add(pipe.xlen(cluster.writeStreamKey(stream, namespace)));
+                        }
+                        streamResponses.add(nsStreams);
+                    }
+                    pipe.sync();
+                } catch (RuntimeException ignored) {
+                    return sampleCompactionAndBacklogFallback();
+                }
+                long pendingCount = 0L;
+                long payloadCount = 0L;
+                long hardRejectedWriteCount = 0L;
+                long backlog = 0L;
+                for (int i = 0; i < namespaces.size(); i++) {
+                    Map<String, String> stats = safeResponse(statsResponses.get(i), Map.of());
+                    long nsPending = parseLong(stats.get("pendingCount"));
+                    pendingCount += nsPending;
+                    payloadCount += parseLong(stats.get("payloadCount"));
+                    hardRejectedWriteCount += parseLong(stats.get("hardRejectedWriteCount"));
+                    long streamCount = 0L;
+                    for (var resp : streamResponses.get(i)) {
+                        streamCount += Math.max(0L, safeResponse(resp, 0L));
+                    }
+                    backlog += (durableCompaction && !stats.isEmpty())
+                            ? Math.max(nsPending, streamCount)
+                            : streamCount;
+                }
+                return new CompactionAndBacklogSample(pendingCount, payloadCount, hardRejectedWriteCount, backlog);
+            }
+            redis.clients.jedis.Response<Map<String, String>> statsResp;
+            var streamResps = new java.util.ArrayList<redis.clients.jedis.Response<Long>>(activeStreams.size());
+            try (pipe) {
+                statsResp = pipe.hgetAll(keyStrategy.compactionStatsKey());
+                for (String stream : activeStreams) {
+                    streamResps.add(pipe.xlen(stream));
+                }
+                pipe.sync();
+            } catch (RuntimeException ignored) {
+                return sampleCompactionAndBacklogFallback();
+            }
+            Map<String, String> stats = safeResponse(statsResp, Map.of());
+            long pendingCount = parseLong(stats.get("pendingCount"));
+            long payloadCount = parseLong(stats.get("payloadCount"));
+            long hardRejectedWriteCount = parseLong(stats.get("hardRejectedWriteCount"));
+            long backlog;
+            if (durableCompaction && (pendingCount > 0L || !stats.isEmpty())) {
+                backlog = pendingCount;
+            } else {
+                long streamTotal = 0L;
+                for (var resp : streamResps) {
+                    streamTotal += Math.max(0L, safeResponse(resp, 0L));
+                }
+                backlog = streamTotal;
+            }
+            return new CompactionAndBacklogSample(pendingCount, payloadCount, hardRejectedWriteCount, backlog);
+        }
+        return sampleCompactionAndBacklogFallback();
+    }
+
+    private CompactionAndBacklogSample sampleCompactionAndBacklogFallback() {
+        Map<String, String> compactionStats = compactionStats();
+        long pendingCount = parseLong(compactionStats.get("pendingCount"));
+        long payloadCount = parseLong(compactionStats.get("payloadCount"));
+        long hardRejectedWriteCount = parseLong(compactionStats.get("hardRejectedWriteCount"));
+        long backlog = RedisBacklogEstimator.estimateWriteBehindBacklog(jedis, keyStrategy, writeBehindConfig);
+        return new CompactionAndBacklogSample(pendingCount, payloadCount, hardRejectedWriteCount, backlog);
+    }
+
+    private static <V> V safeResponse(redis.clients.jedis.Response<V> response, V fallback) {
+        try {
+            V value = response.get();
+            return value != null ? value : fallback;
+        } catch (RuntimeException ignored) {
+            return fallback;
+        }
+    }
+
     private Map<String, String> compactionStats() {
         if (!(keyStrategy instanceof ClusterHashTagKeyStrategy cluster) || !cluster.namespaceSharded())
             return jedis.commands().hgetAll(keyStrategy.compactionStatsKey());
@@ -379,6 +509,30 @@ public final class RedisProducerGuard {
         return result;
     }
 
+    /**
+     * Non-blocking foreground guardrail sampler: once warmed with an initial sample and a positive
+     * sample interval, refreshes run on a single coalesced background virtual thread so user
+     * requests never experience periodic INFO/HGETALL/XLEN latency spikes.
+     */
+    private RedisGuardrailSnapshot sampleForForegroundPath() {
+        long now = System.currentTimeMillis();
+        RedisGuardrailSnapshot current = lastSnapshot.get();
+        long configuredInterval = config.sampleIntervalMillis();
+        if (current.lastSampleAtEpochMillis() == 0L || configuredInterval <= 0L) {
+            return sampleSafely();
+        }
+        if (nextSampleAllowedAtEpochMillis.get() > now) {
+            return current;
+        }
+        if (samplingInProgress.compareAndSet(false, true)) {
+            long minSampleIntervalMillis = Math.max(1L, configuredInterval);
+            Thread.ofVirtual()
+                    .name("cachedb-producer-guard-sample")
+                    .start(() -> executeSampleAttempt(now, minSampleIntervalMillis));
+        }
+        return current;
+    }
+
     private RedisGuardrailSnapshot sampleSafely() {
         long now = System.currentTimeMillis();
         RedisGuardrailSnapshot current = lastSnapshot.get();
@@ -390,6 +544,10 @@ public final class RedisProducerGuard {
         if (!samplingInProgress.compareAndSet(false, true)) {
             return current;
         }
+        return executeSampleAttempt(now, minSampleIntervalMillis);
+    }
+
+    private RedisGuardrailSnapshot executeSampleAttempt(long now, long minSampleIntervalMillis) {
         try {
             RedisGuardrailSnapshot snapshot = sampleNow(now);
             nextSampleAllowedAtEpochMillis.set(now + minSampleIntervalMillis);
@@ -397,99 +555,110 @@ public final class RedisProducerGuard {
         } catch (RuntimeException ignored) {
             long failureCooldownMillis = Math.max(minSampleIntervalMillis, 1_000L);
             nextSampleAllowedAtEpochMillis.set(now + failureCooldownMillis);
-            return current;
+            return lastSnapshot.get();
         } finally {
             samplingInProgress.set(false);
         }
     }
 
     private void updateRuntimeProfile(RedisGuardrailSnapshot snapshot) {
+        RedisRuntimeProfileEvent switched;
         profileLock.lock();
         try {
-            RedisRuntimeProfileSnapshot current = runtimeProfileSnapshot.get();
-            long normalSamples =
-                    "NORMAL".equals(snapshot.pressureLevel())
-                            ? current.normalPressureSamples() + 1L
-                            : 0L;
-            long warnSamples =
-                    "WARN".equals(snapshot.pressureLevel()) ? current.warnPressureSamples() + 1L : 0L;
-            long criticalSamples =
-                    "CRITICAL".equals(snapshot.pressureLevel())
-                            ? current.criticalPressureSamples() + 1L
-                            : 0L;
-            RuntimeProfile activeProfile = RuntimeProfile.parse(current.activeProfile());
-            String manualOverride = manualRuntimeProfileOverride.get();
-
-            if (manualOverride != null && !manualOverride.isBlank()) {
-                applyRuntimeProfileOverride(
-                        RuntimeProfile.parse(manualOverride), snapshot.pressureLevel());
-                return;
-            }
-
-            if (config.automaticRuntimeProfileSwitchingEnabled()) {
-                if ("CRITICAL".equals(snapshot.pressureLevel())
-                        && criticalSamples >= Math.max(1, config.criticalSamplesToAggressive())) {
-                    activeProfile = RuntimeProfile.AGGRESSIVE;
-                } else if ("WARN".equals(snapshot.pressureLevel())
-                        && warnSamples >= Math.max(1, config.warnSamplesToBalanced())) {
-                    activeProfile =
-                            current.activeProfile().equals("AGGRESSIVE")
-                                    ? RuntimeProfile.AGGRESSIVE
-                                    : RuntimeProfile.BALANCED;
-                } else if ("WARN".equals(snapshot.pressureLevel())
-                        && current.activeProfile().equals("AGGRESSIVE")
-                        && warnSamples >= Math.max(1, config.warnSamplesToDeescalateAggressive())) {
-                    activeProfile = RuntimeProfile.BALANCED;
-                } else if ("NORMAL".equals(snapshot.pressureLevel())
-                        && normalSamples >= Math.max(1, config.normalSamplesToStandard())) {
-                    activeProfile = RuntimeProfile.STANDARD;
-                }
-            }
-
-            long switchCount = current.switchCount();
-            long lastSwitchedAtEpochMillis = current.lastSwitchedAtEpochMillis();
-            String previousProfile = current.activeProfile();
-            if (!activeProfile.name().equals(current.activeProfile())) {
-                switchCount++;
-                lastSwitchedAtEpochMillis = snapshot.lastSampleAtEpochMillis();
-                RedisRuntimeProfileEvent event =
-                        new RedisRuntimeProfileEvent(
-                                previousProfile,
-                                activeProfile.name(),
-                                snapshot.pressureLevel(),
-                                Instant.ofEpochMilli(snapshot.lastSampleAtEpochMillis()),
-                                switchCount,
-                                snapshot.usedMemoryBytes(),
-                                snapshot.writeBehindBacklog(),
-                                snapshot.compactionPendingCount());
-                recordRuntimeProfileEvent(event);
-            }
-
-            runtimeProfileSnapshot.set(
-                    new RedisRuntimeProfileSnapshot(
-                            activeProfile.name(),
-                            snapshot.pressureLevel(),
-                            switchCount,
-                            lastSwitchedAtEpochMillis,
-                            normalSamples,
-                            warnSamples,
-                            criticalSamples));
+            switched = updateRuntimeProfileLocked(snapshot);
         } finally {
             profileLock.unlock();
         }
+        if (switched != null) {
+            publishRuntimeProfileDiagnostics(switched);
+        }
     }
 
-    private void applyRuntimeProfileOverride(RuntimeProfile selectedProfile, String pressureLevel) {
+    private RedisRuntimeProfileEvent updateRuntimeProfileLocked(RedisGuardrailSnapshot snapshot) {
+        RedisRuntimeProfileSnapshot current = runtimeProfileSnapshot.get();
+        long normalSamples =
+                "NORMAL".equals(snapshot.pressureLevel())
+                        ? current.normalPressureSamples() + 1L
+                        : 0L;
+        long warnSamples =
+                "WARN".equals(snapshot.pressureLevel()) ? current.warnPressureSamples() + 1L : 0L;
+        long criticalSamples =
+                "CRITICAL".equals(snapshot.pressureLevel())
+                        ? current.criticalPressureSamples() + 1L
+                        : 0L;
+        RuntimeProfile activeProfile = RuntimeProfile.parse(current.activeProfile());
+        String manualOverride = manualRuntimeProfileOverride.get();
+
+        if (manualOverride != null && !manualOverride.isBlank()) {
+            return applyRuntimeProfileOverrideLocked(
+                    RuntimeProfile.parse(manualOverride), snapshot.pressureLevel());
+        }
+
+        if (config.automaticRuntimeProfileSwitchingEnabled()) {
+            if ("CRITICAL".equals(snapshot.pressureLevel())
+                    && criticalSamples >= Math.max(1, config.criticalSamplesToAggressive())) {
+                activeProfile = RuntimeProfile.AGGRESSIVE;
+            } else if ("WARN".equals(snapshot.pressureLevel())
+                    && warnSamples >= Math.max(1, config.warnSamplesToBalanced())) {
+                activeProfile =
+                        current.activeProfile().equals("AGGRESSIVE")
+                                ? RuntimeProfile.AGGRESSIVE
+                                : RuntimeProfile.BALANCED;
+            } else if ("WARN".equals(snapshot.pressureLevel())
+                    && current.activeProfile().equals("AGGRESSIVE")
+                    && warnSamples >= Math.max(1, config.warnSamplesToDeescalateAggressive())) {
+                activeProfile = RuntimeProfile.BALANCED;
+            } else if ("NORMAL".equals(snapshot.pressureLevel())
+                    && normalSamples >= Math.max(1, config.normalSamplesToStandard())) {
+                activeProfile = RuntimeProfile.STANDARD;
+            }
+        }
+
+        long switchCount = current.switchCount();
+        long lastSwitchedAtEpochMillis = current.lastSwitchedAtEpochMillis();
+        String previousProfile = current.activeProfile();
+        RedisRuntimeProfileEvent switched = null;
+        if (!activeProfile.name().equals(current.activeProfile())) {
+            switchCount++;
+            lastSwitchedAtEpochMillis = snapshot.lastSampleAtEpochMillis();
+            switched =
+                    new RedisRuntimeProfileEvent(
+                            previousProfile,
+                            activeProfile.name(),
+                            snapshot.pressureLevel(),
+                            Instant.ofEpochMilli(snapshot.lastSampleAtEpochMillis()),
+                            switchCount,
+                            snapshot.usedMemoryBytes(),
+                            snapshot.writeBehindBacklog(),
+                            snapshot.compactionPendingCount());
+            appendRuntimeProfileEventLocked(switched);
+        }
+
+        runtimeProfileSnapshot.set(
+                new RedisRuntimeProfileSnapshot(
+                        activeProfile.name(),
+                        snapshot.pressureLevel(),
+                        switchCount,
+                        lastSwitchedAtEpochMillis,
+                        normalSamples,
+                        warnSamples,
+                        criticalSamples));
+        return switched;
+    }
+
+    private RedisRuntimeProfileEvent applyRuntimeProfileOverrideLocked(
+            RuntimeProfile selectedProfile, String pressureLevel) {
         RedisRuntimeProfileSnapshot current = runtimeProfileSnapshot.get();
         long switchCount = current.switchCount();
         long lastSwitchedAtEpochMillis = current.lastSwitchedAtEpochMillis();
         String previousProfile = current.activeProfile();
         long sampledAt = System.currentTimeMillis();
+        RedisRuntimeProfileEvent switched = null;
         if (!selectedProfile.name().equals(previousProfile)) {
             switchCount++;
             lastSwitchedAtEpochMillis = sampledAt;
             RedisGuardrailSnapshot snapshot = lastSnapshot.get();
-            recordRuntimeProfileEvent(
+            switched =
                     new RedisRuntimeProfileEvent(
                             previousProfile,
                             selectedProfile.name(),
@@ -498,7 +667,8 @@ public final class RedisProducerGuard {
                             switchCount,
                             snapshot.usedMemoryBytes(),
                             snapshot.writeBehindBacklog(),
-                            snapshot.compactionPendingCount()));
+                            snapshot.compactionPendingCount());
+            appendRuntimeProfileEventLocked(switched);
         }
         runtimeProfileSnapshot.set(
                 new RedisRuntimeProfileSnapshot(
@@ -509,14 +679,16 @@ public final class RedisProducerGuard {
                         current.normalPressureSamples(),
                         current.warnPressureSamples(),
                         current.criticalPressureSamples()));
+        return switched;
     }
 
     private RuntimeProfile activeRuntimeProfile() {
-        return RuntimeProfile.parse(runtimeProfileSnapshot().activeProfile());
+        sampleForForegroundPath();
+        return RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile());
     }
 
     private boolean isHardLimitActive() {
-        return isHardLimitActive(sampleSafely());
+        return isHardLimitActive(sampleForForegroundPath());
     }
 
     private boolean isHardLimitActive(RedisGuardrailSnapshot snapshot) {
@@ -579,15 +751,18 @@ public final class RedisProducerGuard {
         return null;
     }
 
-    private void recordRuntimeProfileEvent(RedisRuntimeProfileEvent event) {
+    private void appendRuntimeProfileEventLocked(RedisRuntimeProfileEvent event) {
         if (recentRuntimeProfileEvents.size() >= 64) {
             recentRuntimeProfileEvents.removeFirst();
         }
         recentRuntimeProfileEvents.addLast(event);
+    }
+
+    private void publishRuntimeProfileDiagnostics(RedisRuntimeProfileEvent event) {
         if (diagnosticsStreamKey == null || diagnosticsStreamKey.isBlank()) {
             return;
         }
-        LinkedHashMap<String, String> fields = new LinkedHashMap<>();
+        LinkedHashMap<String, String> fields = LinkedHashMap.newLinkedHashMap(12);
         fields.put("source", "redis-runtime-profile");
         fields.put("note", event.fromProfile() + "->" + event.toProfile());
         fields.put("status", healthStatusForPressure(event.pressureLevel()));
@@ -627,19 +802,28 @@ public final class RedisProducerGuard {
     }
 
     private Map<String, String> parseInfo(String info) {
-        LinkedHashMap<String, String> values = new LinkedHashMap<>();
-        if (info == null || info.isBlank()) {
+        LinkedHashMap<String, String> values = LinkedHashMap.newLinkedHashMap(16);
+        if (info == null || info.isEmpty()) {
             return values;
         }
-        for (String line : info.split("\\r?\\n")) {
-            if (line.isBlank() || line.startsWith("#")) {
-                continue;
+        int len = info.length();
+        int start = 0;
+        while (start < len) {
+            int end = info.indexOf('\n', start);
+            if (end < 0) {
+                end = len;
             }
-            int separator = line.indexOf(':');
-            if (separator < 0) {
-                continue;
+            int lineEnd = end;
+            if (lineEnd > start && info.charAt(lineEnd - 1) == '\r') {
+                lineEnd--;
             }
-            values.put(line.substring(0, separator), line.substring(separator + 1));
+            if (lineEnd > start && info.charAt(start) != '#') {
+                int separator = info.indexOf(':', start);
+                if (separator > start && separator < lineEnd) {
+                    values.put(info.substring(start, separator), info.substring(separator + 1, lineEnd));
+                }
+            }
+            start = end + 1;
         }
         return values;
     }

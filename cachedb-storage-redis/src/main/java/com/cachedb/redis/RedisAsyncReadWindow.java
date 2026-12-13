@@ -22,6 +22,7 @@ final class RedisAsyncReadWindow<T, ID> {
     private static final int WINDOW = 512;
     private List<ID> ids;
     private Function<ID, CacheAsyncExecutor.ExternalOperation<Row<T>>> load;
+    private Function<List<ID>, CacheAsyncExecutor.ExternalOperation<List<Row<T>>>> batchLoad;
     private final ReentrantLock lock = new ReentrantLock();
     private final AtomicInteger work = new AtomicInteger();
     private final Object[] rows;
@@ -38,8 +39,15 @@ final class RedisAsyncReadWindow<T, ID> {
 
     RedisAsyncReadWindow(List<ID> ids, CacheAsyncExecutor gate,
             Function<ID, CacheAsyncExecutor.ExternalOperation<Row<T>>> load) {
+        this(ids, gate, load, null);
+    }
+
+    RedisAsyncReadWindow(List<ID> ids, CacheAsyncExecutor gate,
+            Function<ID, CacheAsyncExecutor.ExternalOperation<Row<T>>> load,
+            Function<List<ID>, CacheAsyncExecutor.ExternalOperation<List<Row<T>>>> batchLoad) {
         this.ids = List.copyOf(ids);
         this.load = Objects.requireNonNull(load);
+        this.batchLoad = batchLoad;
         rows = new Object[ids.size()];
         contextualSetup = gate.contextual(this::openWindow);
     }
@@ -83,7 +91,40 @@ final class RedisAsyncReadWindow<T, ID> {
             settingUp = true;
         } finally { lock.unlock(); }
         try {
-            for (int offset = 0; offset < size; offset++) {
+            boolean handledAsBatch = false;
+            if (batchLoad != null && size > 1) {
+                CacheAsyncExecutor.ExternalOperation<List<Row<T>>> batchOp = null;
+                boolean batchAborted = false;
+                try {
+                    batchOp = batchLoad.apply(ids.subList(start, start + size));
+                } catch (Throwable problem) {
+                    batchAborted = true;
+                    handledAsBatch = true;
+                    receivedBatch(start, size, null, problem);
+                }
+                if (!batchAborted && batchOp != null) {
+                    handledAsBatch = true;
+                    boolean cancel;
+                    lock.lock();
+                    try {
+                        if (done) {
+                            remaining -= size;
+                            cancel = true;
+                        } else {
+                            physicalPending++;
+                            active[0] = batchOp.result();
+                            cancel = false;
+                        }
+                    } finally { lock.unlock(); }
+                    if (cancel) {
+                        batchOp.result().cancel(false);
+                    } else {
+                        batchOp.physical().whenComplete((ignored, problem) -> physicalDone(problem));
+                        batchOp.result().whenComplete((batchRows, problem) -> receivedBatch(start, size, batchRows, problem));
+                    }
+                }
+            }
+            if (!handledAsBatch) for (int offset = 0; offset < size; offset++) {
                 lock.lock();
                 try {
                     if (done) { remaining -= size - offset; break; }
@@ -133,6 +174,43 @@ final class RedisAsyncReadWindow<T, ID> {
                 } else {
                     bytes += row.bytes();
                     rows[index] = row;
+                }
+            }
+        } finally { lock.unlock(); }
+        cancel.forEach(future -> future.cancel(false));
+        pump();
+    }
+
+    private void receivedBatch(int start, int size, List<Row<T>> batchRows, Throwable problem) {
+        List<CompletableFuture<?>> cancel = List.of();
+        lock.lock();
+        try {
+            active[0] = null;
+            remaining -= size;
+            if (!done) {
+                if (problem == null && (batchRows == null || batchRows.size() != size)) {
+                    problem = new IllegalStateException("Missing async batch rows");
+                }
+                if (problem == null) {
+                    for (int offset = 0; offset < size; offset++) {
+                        Row<T> row = batchRows.get(offset);
+                        if (row == null) {
+                            problem = new IllegalStateException("Missing async row");
+                            break;
+                        }
+                        if (row.bytes() > 16L * 1024 * 1024 - bytes) {
+                            problem = new IllegalArgumentException("Async bulk output exceeds 16 MiB");
+                            break;
+                        }
+                        bytes += row.bytes();
+                        rows[start + offset] = row;
+                    }
+                }
+                if (problem != null) {
+                    failure = unwrap(problem);
+                    done = true;
+                    Arrays.fill(rows, null);
+                    cancel = activeSnapshot();
                 }
             }
         } finally { lock.unlock(); }
@@ -224,6 +302,7 @@ final class RedisAsyncReadWindow<T, ID> {
                 Arrays.fill(active, null);
                 ids = List.of();
                 load = null;
+                batchLoad = null;
                 contextualSetup = null;
                 signal = true;
             }

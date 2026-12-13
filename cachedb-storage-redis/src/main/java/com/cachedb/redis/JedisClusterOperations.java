@@ -92,12 +92,31 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
         long largestUsed = -1;
         for (var pool : client.getClusterNodes().values()) {
             try (var jedis = new Jedis(pool.getResource())) {
-                if (!jedis.info("replication").contains("role:master")) continue;
-                String info = jedis.info("memory");
+                Response<String> replResp;
+                Response<String> memResp;
+                try (Pipeline p = jedis.pipelined()) {
+                    replResp = p.appendCommand(new CommandObject<>(
+                            new CommandArguments(Protocol.Command.INFO).add("replication"), BuilderFactory.STRING));
+                    memResp = p.appendCommand(new CommandObject<>(
+                            new CommandArguments(Protocol.Command.INFO).add("memory"), BuilderFactory.STRING));
+                    p.sync();
+                }
+                String repl = replResp.get();
+                if (repl == null || !repl.contains("role:master")) continue;
+                String info = memResp.get();
+                if (info == null) continue;
                 long used = 0, max = 0;
-                for (String line : info.split("\\r?\\n")) {
-                    if (line.startsWith("used_memory:")) used = Long.parseLong(line.substring(12));
-                    if (line.startsWith("maxmemory:")) max = Long.parseLong(line.substring(10));
+                int len = info.length(), start = 0;
+                while (start < len) {
+                    int end = info.indexOf('\n', start);
+                    if (end < 0) end = len;
+                    int lineEnd = (end > start && info.charAt(end - 1) == '\r') ? end - 1 : end;
+                    if (info.startsWith("used_memory:", start)) {
+                        used = Long.parseLong(info, start + 12, lineEnd, 10);
+                    } else if (info.startsWith("maxmemory:", start)) {
+                        max = Long.parseLong(info, start + 10, lineEnd, 10);
+                    }
+                    start = end + 1;
                 }
                 double pressure = max > 0 ? (double) used / max : 0;
                 if (pressure > worst || (pressure == worst && used > largestUsed)) {

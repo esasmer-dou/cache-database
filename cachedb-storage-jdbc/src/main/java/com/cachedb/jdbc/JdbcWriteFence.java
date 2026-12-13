@@ -221,13 +221,14 @@ public final class JdbcWriteFence {
                 entry.candidate = operation;
         }
         ArrayList<Entry> sorted = new ArrayList<>(entries.values());
-        if (!hasPatch && coalesce) {
-            if (provider == Provider.POSTGRES) {
+        boolean allDistinctIdentities = identities.size() == operations.size();
+        if (!hasPatch) {
+            if (provider == Provider.POSTGRES && (coalesce || (allDistinctIdentities && isRealPostgres(connection)))) {
                 for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE)
                     claimPostgres(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size())));
                 return identities.values().stream().filter(entry -> entry.changed).map(entry -> entry.candidate).toList();
             }
-            if (provider == Provider.MSSQL && isRealSqlServer(connection)) {
+            if (provider == Provider.MSSQL && (coalesce || allDistinctIdentities) && isRealSqlServer(connection)) {
                 for (int start = 0; start < sorted.size(); start += KEY_BATCH_SIZE)
                     claimMssqlOpenJson(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, sorted.size())));
                 return identities.values().stream().filter(entry -> entry.changed).map(entry -> entry.candidate).toList();
@@ -513,7 +514,17 @@ public final class JdbcWriteFence {
         }
     }
 
+    private static final String LOCK_ORACLE_JSON_TABLE_SQL =
+            "SELECT fence_key,identity_value,entity_version,deleted FROM "
+                    + TABLE
+                    + " WHERE fence_key IN (SELECT k FROM JSON_TABLE(?, '$[*]' COLUMNS (k VARCHAR2(64) PATH '$')))"
+                    + " ORDER BY fence_key FOR UPDATE";
+
     private void lock(Connection connection, List<Entry> entries) throws SQLException {
+        if (provider == Provider.ORACLE && entries.size() > 1 && isRealOracle(connection)) {
+            lockOracleJsonTable(connection, entries);
+            return;
+        }
         String markers = String.join(",", java.util.Collections.nCopies(entries.size(),
                 provider == Provider.MSSQL ? "CAST(? AS CHAR(64))" : "?"));
         String sql =
@@ -524,12 +535,44 @@ public final class JdbcWriteFence {
                         + markers
                         + ") ORDER BY fence_key"
                         + (provider == Provider.MSSQL ? "" : " FOR UPDATE");
-        Map<String, Entry> byKey = new HashMap<>();
+        Map<String, Entry> byKey = HashMap.newHashMap(entries.size());
         for (Entry entry : entries) byKey.put(entry.key, entry);
         try (PreparedStatement statement = prepare(connection, sql)) {
             try { statement.setFetchSize(Math.max(1, entries.size())); }
             catch (UnsupportedOperationException ignored) { }
             for (int i = 0; i < entries.size(); i++) statement.setString(i + 1, entries.get(i).key);
+            int found = 0;
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    Entry entry = byKey.get(result.getString(1));
+                    if (entry == null || !entry.identity.equals(result.getString(2)))
+                        throw collision();
+                    long version = result.getLong(3);
+                    entry.version = result.wasNull() ? null : version;
+                    entry.deleted = result.getInt(4) != 0;
+                    found++;
+                }
+            }
+            if (found != entries.size())
+                throw new SQLException("Incomplete write-fence lock set", "CDB03");
+        }
+    }
+
+    private void lockOracleJsonTable(Connection connection, List<Entry> entries) throws SQLException {
+        StringBuilder json = new StringBuilder(entries.size() * 68 + 2);
+        json.append('[');
+        Map<String, Entry> byKey = HashMap.newHashMap(entries.size());
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            byKey.put(entry.key, entry);
+            if (i > 0) json.append(',');
+            appendJsonString(json, entry.key);
+        }
+        json.append(']');
+        try (PreparedStatement statement = prepare(connection, LOCK_ORACLE_JSON_TABLE_SQL)) {
+            try { statement.setFetchSize(Math.max(1, entries.size())); }
+            catch (UnsupportedOperationException ignored) { }
+            statement.setString(1, json.toString());
             int found = 0;
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {

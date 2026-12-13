@@ -212,25 +212,19 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                 }
             }
             observationTier(Tier.REDIS);
-            readRuntime.queryIndexManager().warm(querySpec);
-            Optional<List<P>> rankedWindowResult = queryViaRankedProjectionWindow(querySpec);
-            if (rankedWindowResult.isPresent()) {
-                List<P> result = rankedWindowResult.get();
-                cacheHotQuery(hotQueryCacheKey, result);
-                return result;
-            }
-            boolean sortedIndexScan;
-            boolean primarySortedScan;
-            List<String> candidateIds;
-            boolean completeSortOrderResolved;
-            boolean requiresResidualEvaluation;
-            boolean requiresInMemorySort;
             try (var indexScope = readRuntime.queryIndexManager().openQueryScope()) {
-                sortedIndexScan = readRuntime.queryIndexManager().supportsSortedIndexScan(querySpec);
-                primarySortedScan =
+                readRuntime.queryIndexManager().warm(querySpec);
+                Optional<List<P>> rankedWindowResult = queryViaRankedProjectionWindow(querySpec);
+                if (rankedWindowResult.isPresent()) {
+                    List<P> result = rankedWindowResult.get();
+                    cacheHotQuery(hotQueryCacheKey, result);
+                    return result;
+                }
+                boolean sortedIndexScan = readRuntime.queryIndexManager().supportsSortedIndexScan(querySpec);
+                boolean primarySortedScan =
                         !sortedIndexScan
                                 && readRuntime.queryIndexManager().shouldUsePrimarySortedScan(querySpec);
-                candidateIds =
+                List<String> candidateIds =
                         sortedIndexScan
                                 ? readRuntime.queryIndexManager().resolveSortedIds(querySpec)
                                 : (primarySortedScan
@@ -240,55 +234,55 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                                         : readRuntime
                                                 .queryIndexManager()
                                                 .resolveCandidateIds(querySpec));
-                completeSortOrderResolved =
+                boolean completeSortOrderResolved =
                         primarySortedScan
                                 && readRuntime
                                         .queryIndexManager()
                                         .resolvesCompleteSortOrder(querySpec, candidateIds.size());
-                requiresResidualEvaluation =
+                boolean requiresResidualEvaluation =
                         !readRuntime.queryIndexManager().fullyIndexed(querySpec.rootGroup());
-                requiresInMemorySort =
+                boolean requiresInMemorySort =
                         !querySpec.sorts().isEmpty() && !sortedIndexScan && !completeSortOrderResolved;
+
+                if (candidateIds.isEmpty()) {
+                    List<P> warmed =
+                            Optional.ofNullable(queryWarmupLoader.apply(querySpec)).orElseGet(List::of);
+                    warmProjections(warmed);
+                    List<P> result = List.copyOf(warmed);
+                    cacheHotQuery(hotQueryCacheKey, result);
+                    return result;
+                }
+
+                if (!requiresResidualEvaluation && !requiresInMemorySort) {
+                    List<String> payloadIds =
+                            windowResolvedCandidateIds(
+                                    querySpec,
+                                    candidateIds,
+                                    sortedIndexScan,
+                                    completeSortOrderResolved);
+                    LinkedHashMap<String, P> resolved = loadProjectionMap(payloadIds);
+                    readRuntime.queryIndexManager().observe(querySpec, resolved.size());
+                    List<P> ordered = new ArrayList<>(resolved.values());
+                    if (sortedIndexScan || completeSortOrderResolved) {
+                        List<P> result = List.copyOf(ordered);
+                        cacheHotQuery(hotQueryCacheKey, result);
+                        return result;
+                    }
+                    int fromIndex = Math.min(querySpec.offset(), ordered.size());
+                    int toIndex = Math.min(fromIndex + querySpec.limit(), ordered.size());
+                    List<P> result = List.copyOf(ordered.subList(fromIndex, toIndex));
+                    cacheHotQuery(hotQueryCacheKey, result);
+                    return result;
+                }
+
+                List<P> result = queryViaProjectionPayload(querySpec, candidateIds, sortedIndexScan);
+                cacheHotQuery(hotQueryCacheKey, result);
+                return result;
             } catch (RuntimeException exception) {
                 throw exception;
             } catch (Exception impossible) {
                 throw new IllegalStateException(impossible);
             }
-
-            if (candidateIds.isEmpty()) {
-                List<P> warmed =
-                        Optional.ofNullable(queryWarmupLoader.apply(querySpec)).orElseGet(List::of);
-                warmProjections(warmed);
-                List<P> result = List.copyOf(warmed);
-                cacheHotQuery(hotQueryCacheKey, result);
-                return result;
-            }
-
-            if (!requiresResidualEvaluation && !requiresInMemorySort) {
-                List<String> payloadIds =
-                        windowResolvedCandidateIds(
-                                querySpec,
-                                candidateIds,
-                                sortedIndexScan,
-                                completeSortOrderResolved);
-                LinkedHashMap<String, P> resolved = loadProjectionMap(payloadIds);
-                readRuntime.queryIndexManager().observe(querySpec, resolved.size());
-                List<P> ordered = new ArrayList<>(resolved.values());
-                if (sortedIndexScan || completeSortOrderResolved) {
-                    List<P> result = List.copyOf(ordered);
-                    cacheHotQuery(hotQueryCacheKey, result);
-                    return result;
-                }
-                int fromIndex = Math.min(querySpec.offset(), ordered.size());
-                int toIndex = Math.min(fromIndex + querySpec.limit(), ordered.size());
-                List<P> result = List.copyOf(ordered.subList(fromIndex, toIndex));
-                cacheHotQuery(hotQueryCacheKey, result);
-                return result;
-            }
-
-            List<P> result = queryViaProjectionPayload(querySpec, candidateIds, sortedIndexScan);
-            cacheHotQuery(hotQueryCacheKey, result);
-            return result;
         } finally {
             recordRedisRead(startedAt);
         }
@@ -366,29 +360,37 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         }
 
         ArrayList<P> matched = new ArrayList<>(Math.max(querySpec.limit(), 16));
-        int rank = 0;
+        int offset = 0;
         int chunkSize = Math.max(Math.max(querySpec.limit(), 1) * 4, 64);
         boolean stopScanning = false;
+        boolean desc = plan.sort().direction() == QuerySortDirection.DESC;
+        ScoreRange range = plan.scoreRange();
+        String minBound = range == null ? null : range.minBound();
+        String maxBound = range == null ? null : range.maxBound();
         while (!stopScanning && matched.size() < targetCount) {
-            List<Tuple> batch =
-                    plan.sort().direction() == QuerySortDirection.DESC
-                            ? readRuntime
-                                    .jedis()
-                                    .commands()
-                                    .zrevrangeWithScores(plan.sortKey(), rank, rank + chunkSize - 1)
-                            : readRuntime
-                                    .jedis()
-                                    .commands()
-                                    .zrangeWithScores(plan.sortKey(), rank, rank + chunkSize - 1);
+            List<Tuple> batch;
+            if (range != null) {
+                batch = desc
+                        ? readRuntime.jedis().commands().zrevrangeByScoreWithScores(
+                                plan.sortKey(), maxBound, minBound, offset, chunkSize)
+                        : readRuntime.jedis().commands().zrangeByScoreWithScores(
+                                plan.sortKey(), minBound, maxBound, offset, chunkSize);
+            } else {
+                batch = desc
+                        ? readRuntime.jedis().commands().zrevrangeWithScores(
+                                plan.sortKey(), offset, offset + chunkSize - 1)
+                        : readRuntime.jedis().commands().zrangeWithScores(
+                                plan.sortKey(), offset, offset + chunkSize - 1);
+            }
             if (batch == null || batch.isEmpty()) {
                 break;
             }
 
             ArrayList<String> rawIds = new ArrayList<>(batch.size());
             for (Tuple tuple : batch) {
-                if (plan.scoreRange() != null) {
-                    if (!plan.scoreRange().matches(tuple.getScore())) {
-                        if (plan.scoreRange().canStop(tuple.getScore(), plan.sort().direction())) {
+                if (range != null) {
+                    if (!range.matches(tuple.getScore())) {
+                        if (range.canStop(tuple.getScore(), plan.sort().direction())) {
                             stopScanning = true;
                             break;
                         }
@@ -416,7 +418,10 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                 }
             }
 
-            rank += chunkSize;
+            if (batch.size() < chunkSize) {
+                break;
+            }
+            offset += chunkSize;
         }
 
         if (matched.isEmpty()) {
@@ -775,6 +780,16 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
     }
 
     private record ScoreRange(double min, boolean minInclusive, double max, boolean maxInclusive) {
+        private String minBound() {
+            if (Double.isInfinite(min) && min < 0) return "-inf";
+            return minInclusive ? Double.toString(min) : "(" + min;
+        }
+
+        private String maxBound() {
+            if (Double.isInfinite(max) && max > 0) return "+inf";
+            return maxInclusive ? Double.toString(max) : "(" + max;
+        }
+
         private boolean matches(double score) {
             boolean lower = minInclusive ? score >= min : score > min;
             boolean upper = maxInclusive ? score <= max : score < max;

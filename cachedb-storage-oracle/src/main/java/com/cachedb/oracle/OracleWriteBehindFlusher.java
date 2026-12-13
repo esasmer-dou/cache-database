@@ -32,6 +32,8 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
     private final StoragePerformanceCollector performanceCollector;
     private final OracleWriteBehindOptions options;
     private final int transactionBatchSize;
+    private final java.util.concurrent.ConcurrentHashMap<SqlShapeKey, StatementKey> statementKeyCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
 
     public OracleWriteBehindFlusher(DataSource dataSource, EntityRegistry entityRegistry) {
         this(
@@ -198,14 +200,14 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                         continue;
                     }
                     int end = index + 1;
-                    var key = StatementKey.of(operation, dialect);
+                    var key = cachedStatementKey(operation);
                     while (end < accepted.size() && sameWriteShape(operation, accepted.get(end))) end++;
                     executeGroup(connection, key, accepted.subList(index, end));
                     index = end;
                 }
                 return;
             }
-            var groups = groupOperations(accepted, operation -> StatementKey.of(operation, dialect));
+            var groups = groupOperations(accepted, this::cachedStatementKey);
             for (var group : groups.entrySet()) {
                 executeGroup(connection, group.getKey(), group.getValue());
             }
@@ -350,6 +352,38 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
     @Override
     public WriteFailureDetails classify(Exception exception) {
         return failureClassifier.classify(exception);
+    }
+
+    private StatementKey cachedStatementKey(QueuedWriteOperation operation) {
+        SqlShapeKey shape = SqlShapeKey.of(operation);
+        StatementKey cached = statementKeyCache.get(shape);
+        if (cached != null) {
+            return cached;
+        }
+        StatementKey computed = StatementKey.of(operation, dialect);
+        if (statementKeyCache.size() < 256) {
+            statementKeyCache.putIfAbsent(shape, computed);
+        }
+        return computed;
+    }
+
+    private record SqlShapeKey(
+            OperationType type,
+            String tableName,
+            String idColumn,
+            String versionColumn,
+            List<String> columnNames) {
+        private static SqlShapeKey of(QueuedWriteOperation operation) {
+            List<String> cols = operation.type() == OperationType.DELETE
+                    ? List.of()
+                    : List.copyOf(operation.columns().keySet());
+            return new SqlShapeKey(
+                    operation.type(),
+                    operation.tableName(),
+                    operation.idColumn(),
+                    operation.versionColumn(),
+                    cols);
+        }
     }
 
     private record StatementKey(OperationType type, String sql) {
