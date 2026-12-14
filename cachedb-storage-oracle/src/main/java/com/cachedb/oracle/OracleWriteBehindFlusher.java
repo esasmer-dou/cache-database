@@ -217,29 +217,25 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
     private void executeGroup(
             Connection connection, StatementKey key, List<QueuedWriteOperation> operations)
             throws SQLException {
-        QueuedWriteOperation template = operations.get(0);
         boolean isDelete = key.type() == OperationType.DELETE;
-        String idType = isDelete ? columnType(template, template.idColumn()) : null;
-        ArrayList<String> colNames = isDelete ? null : new ArrayList<>(template.columns().keySet());
-        String[] colTypes = null;
-        if (!isDelete) {
-            colTypes = new String[colNames.size()];
-            for (int i = 0; i < colNames.size(); i++) {
-                colTypes[i] = columnType(template, colNames.get(i));
-            }
-        }
+        String idType = key.idType();
+        JdbcWriteBehindSupport.ColumnKind idKind = key.idKind();
+        List<String> colNames = key.colNames();
+        String[] colTypes = key.colTypes();
+        JdbcWriteBehindSupport.ColumnKind[] colKinds = key.colKinds();
+        OracleWriteBehindOptions.EmptyStringPolicy emptyPolicy = options.emptyStringPolicy();
         try (PreparedStatement statement = connection.prepareStatement(key.sql())) {
             statement.setQueryTimeout(options.queryTimeoutSeconds());
             for (QueuedWriteOperation operation : operations) {
                 statement.clearParameters();
-                if (operation.type() == OperationType.DELETE) {
-                    OracleValueBinder.bind(statement, 1, operation.id(), idType, options.emptyStringPolicy());
+                if (isDelete) {
+                    OracleValueBinder.bind(statement, 1, operation.id(), idKind, idType, emptyPolicy);
                     statement.setLong(2, operation.version());
                 } else {
                     Map<String, String> cols = operation.columns();
                     for (int i = 0; i < colNames.size(); i++) {
                         OracleValueBinder.bind(
-                                statement, i + 1, cols.get(colNames.get(i)), colTypes[i], options.emptyStringPolicy());
+                                statement, i + 1, cols.get(colNames.get(i)), colKinds[i], colTypes[i], emptyPolicy);
                     }
                 }
                 statement.addBatch();
@@ -360,7 +356,7 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         if (cached != null) {
             return cached;
         }
-        StatementKey computed = StatementKey.of(operation, dialect);
+        StatementKey computed = StatementKey.of(operation, dialect, entityRegistry);
         if (statementKeyCache.size() < 256) {
             statementKeyCache.putIfAbsent(shape, computed);
         }
@@ -369,6 +365,7 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
 
     private record SqlShapeKey(
             OperationType type,
+            String entityName,
             String tableName,
             String idColumn,
             String versionColumn,
@@ -379,6 +376,7 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                     : List.copyOf(operation.columns().keySet());
             return new SqlShapeKey(
                     operation.type(),
+                    operation.entityName(),
                     operation.tableName(),
                     operation.idColumn(),
                     operation.versionColumn(),
@@ -386,15 +384,42 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         }
     }
 
-    private record StatementKey(OperationType type, String sql) {
+    private record StatementKey(
+            OperationType type,
+            String sql,
+            String idType,
+            JdbcWriteBehindSupport.ColumnKind idKind,
+            List<String> colNames,
+            String[] colTypes,
+            JdbcWriteBehindSupport.ColumnKind[] colKinds) {
         private static StatementKey of(
-                QueuedWriteOperation operation, OracleDatabaseDialect dialect) {
+                QueuedWriteOperation operation, OracleDatabaseDialect dialect, EntityRegistry registry) {
             if (operation.type() == OperationType.DELETE) {
-                return new StatementKey(operation.type(), dialect.deleteSql(operation));
+                String idType = JdbcWriteBehindSupport.columnType(registry, operation, operation.idColumn());
+                JdbcWriteBehindSupport.ColumnKind idKind = idType == null
+                        ? null
+                        : JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType);
+                return new StatementKey(
+                        operation.type(), dialect.deleteSql(operation), idType, idKind, List.of(), null, null);
             }
             List<Map.Entry<String, String>> entries =
                     new ArrayList<>(operation.columns().entrySet());
-            return new StatementKey(operation.type(), dialect.upsertSql(operation, entries));
+            List<String> colNames = List.copyOf(operation.columns().keySet());
+            String[] colTypes = new String[colNames.size()];
+            JdbcWriteBehindSupport.ColumnKind[] colKinds = new JdbcWriteBehindSupport.ColumnKind[colNames.size()];
+            for (int i = 0; i < colNames.size(); i++) {
+                String t = JdbcWriteBehindSupport.columnType(registry, operation, colNames.get(i));
+                colTypes[i] = t;
+                colKinds[i] = t == null ? null : JdbcWriteBehindSupport.ColumnKind.fromTypeName(t);
+            }
+            return new StatementKey(
+                    operation.type(),
+                    dialect.upsertSql(operation, entries),
+                    null,
+                    null,
+                    colNames,
+                    colTypes,
+                    colKinds);
         }
     }
 }

@@ -35,14 +35,18 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
         String sql = validateReadOnlySql(query.sql());
         int probeLimit = Math.min(10_001, query.maxRows() + 1);
         try (Connection connection = dataSource.getConnection()) {
-            boolean pgStream = isRealPostgres(connection) && connection.getAutoCommit();
+            boolean pgStream = query.maxRows() > 256 && isRealPostgres(connection) && connection.getAutoCommit();
             if (pgStream) {
                 connection.setAutoCommit(false);
             }
-            connection.setReadOnly(true);
+            boolean previousReadOnly = connection.isReadOnly();
+            boolean readOnlyChanged = !previousReadOnly;
+            if (readOnlyChanged) {
+                connection.setReadOnly(true);
+            }
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setQueryTimeout(query.queryTimeoutSeconds());
-                statement.setFetchSize(Math.min(query.maxRows(), 1_000));
+                statement.setFetchSize(pgStream ? Math.min(256, query.maxRows()) : Math.min(query.maxRows(), 1_000));
                 statement.setMaxRows(probeLimit);
                 for (int index = 0; index < query.parameters().size(); index++) {
                     dialect.bindParameter(statement, index + 1, query.parameters().get(index));
@@ -74,7 +78,11 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
             } finally {
                 if (pgStream) {
                     try { connection.rollback(); } catch (SQLException ignored) { }
+                }
+                if (readOnlyChanged) {
                     try { connection.setReadOnly(false); } catch (SQLException ignored) { }
+                }
+                if (pgStream) {
                     try { connection.setAutoCommit(true); } catch (SQLException ignored) { }
                 }
             }

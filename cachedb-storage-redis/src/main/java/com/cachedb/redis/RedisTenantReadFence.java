@@ -51,7 +51,12 @@ public final class RedisTenantReadFence implements AutoCloseable {
     public record Drain(UUID runtimeId, Generation closedGeneration, boolean drained, int active) {}
 
     private final Authority authority;
+    private final boolean realBarrierBacked;
+    private final java.util.concurrent.locks.ReentrantLock activeLock = new java.util.concurrent.locks.ReentrantLock();
     private final Ticket[] active;
+    private final int[] freeSlots;
+    private int freeTop;
+    private final ThreadLocal<Ticket> threadTickets = new ThreadLocal<>();
     private final List<RedisNearCacheCoordinator.Store> localStores;
     private final UUID runtimeId;
     private boolean stopped;
@@ -73,50 +78,63 @@ public final class RedisTenantReadFence implements AutoCloseable {
                         plan.body(), plan.keys(), plan.arguments());
             }
             public void assertClosed(Lease lease, long generation) { barrier.assertClosed(lease, generation); }
-        }, maxInFlight, localStores, runtimeId);
+        }, maxInFlight, localStores, runtimeId, true);
     }
 
     RedisTenantReadFence(Authority authority, int maxInFlight,
             List<RedisNearCacheCoordinator.Store> localStores) {
-        this(authority, maxInFlight, localStores, UUID.randomUUID());
+        this(authority, maxInFlight, localStores, UUID.randomUUID(), false);
     }
     private RedisTenantReadFence(Authority authority, int maxInFlight,
-            List<RedisNearCacheCoordinator.Store> localStores, UUID runtimeId) {
+            List<RedisNearCacheCoordinator.Store> localStores, UUID runtimeId, boolean realBarrierBacked) {
         this.runtimeId = Objects.requireNonNull(runtimeId);
         this.authority = Objects.requireNonNull(authority);
+        this.realBarrierBacked = realBarrierBacked;
         if (maxInFlight < 1 || maxInFlight > 4096 || localStores == null || localStores.size() > 64)
             throw failure(ProtectionException.Code.INVALID_REQUEST);
         this.active = new Ticket[maxInFlight];
+        this.freeSlots = new int[maxInFlight];
+        for (int i = 0; i < maxInFlight; i++) {
+            this.freeSlots[i] = maxInFlight - 1 - i;
+        }
+        this.freeTop = maxInFlight;
         this.localStores = List.copyOf(localStores);
     }
 
     public UUID runtimeId() { return runtimeId; }
 
+    boolean supportsBatchPointRead() { return realBarrierBacked; }
+
     /** Register BEFORE capture I/O, so closure cannot miss a capture already in flight. */
     public Ticket begin(ProtectionKey key) {
         Objects.requireNonNull(key);
         Ticket ticket;
-        synchronized (active) {
+        activeLock.lock();
+        try {
             if (stopped) throw failure(ProtectionException.Code.RECOVERY_REQUIRED);
-            for (Ticket current : active) {
-                if (current == null || current.owner != Thread.currentThread()
-                        || !current.key.equals(key) || current.sharing == 0) continue;
-                current.generation();
-                if (current.borrowers == 64) throw failure(ProtectionException.Code.BUSY);
-                var borrowed = new Ticket(current);
-                current.borrowers++;
-                return borrowed;
+            for (Ticket current = threadTickets.get(); current != null; current = current.prevOnThread) {
+                if (current.key.equals(key) && current.sharing > 0) {
+                    current.generation();
+                    if (current.borrowers == 64) throw failure(ProtectionException.Code.BUSY);
+                    var borrowed = new Ticket(current);
+                    current.borrowers++;
+                    return borrowed;
+                }
             }
-            int slot = 0;
-            while (slot < active.length && active[slot] != null) slot++;
-            if (slot == active.length) throw failure(ProtectionException.Code.BUSY);
-            ticket = new Ticket(key, slot);
+            if (freeTop == 0) throw failure(ProtectionException.Code.BUSY);
+            int slot = freeSlots[--freeTop];
+            ticket = new Ticket(key, slot, threadTickets.get());
             active[slot] = ticket;
+            threadTickets.set(ticket);
+        } finally {
+            activeLock.unlock();
         }
         try {
             Generation original = safe(() -> authority.capture(key));
             if (!key.equals(original.key())) throw failure(ProtectionException.Code.GENERATION_MISMATCH);
             ticket.original = original;
+            ticket.cachedFrame = "~G1:" + original.key().scopeToken() + ":" + original.key().tenantToken()
+                    + ":" + original.value() + ":";
             ticket.generation();
             return ticket;
         } catch (RuntimeException | Error error) {
@@ -133,19 +151,25 @@ public final class RedisTenantReadFence implements AutoCloseable {
         if (generation <= 0) throw failure(ProtectionException.Code.INVALID_REQUEST);
         safe(() -> { authority.assertClosed(lease, generation); return null; });
         int count = 0;
-        synchronized (active) {
+        activeLock.lock();
+        try {
             for (Ticket ticket : active) {
                 if (ticket == null || !ticket.key.equals(lease.key())) continue;
                 // Unknown capture and all older work must drain, not only exactly g.
                 ticket.revoked = true;
                 count++;
             }
+        } finally {
+            activeLock.unlock();
         }
         localStores.forEach(RedisNearCacheCoordinator.Store::clear);
         return new Drain(runtimeId, new Generation(lease.key(), generation), count == 0, count);
     }
 
     private static String frame(Ticket ticket) {
+        ticket.generation();
+        String cached = ticket.physical.cachedFrame;
+        if (cached != null) return cached;
         Generation original = ticket.generation();
         return "~G1:" + original.key().scopeToken() + ":" + original.key().tenantToken()
                 + ":" + original.value() + ":";
@@ -198,12 +222,16 @@ public final class RedisTenantReadFence implements AutoCloseable {
         private final int slot;
         private final Thread owner = Thread.currentThread();
         private final Ticket physical;
+        private Ticket prevOnThread;
         private volatile Generation original;
+        private volatile String cachedFrame;
         private volatile boolean revoked;
         private volatile boolean released;
         private int borrowers;
         private int sharing;
-        private Ticket(ProtectionKey key, int slot) { this.key = key; this.slot = slot; physical = this; }
+        private Ticket(ProtectionKey key, int slot, Ticket prevOnThread) {
+            this.key = key; this.slot = slot; this.physical = this; this.prevOnThread = prevOnThread;
+        }
         private Ticket(Ticket physical) { this.key = physical.key; this.slot = physical.slot; this.physical = physical; }
 
         private RedisTenantReadFence fence() { return RedisTenantReadFence.this; }
@@ -220,13 +248,18 @@ public final class RedisTenantReadFence implements AutoCloseable {
             Objects.requireNonNull(action);
             generation();
             if (physical != this) throw failure(ProtectionException.Code.INVALID_REQUEST);
-            synchronized (active) {
+            activeLock.lock();
+            try {
                 if (sharing == 64) throw failure(ProtectionException.Code.BUSY);
                 sharing++;
+            } finally {
+                activeLock.unlock();
             }
             try { return read(action); }
             finally {
-                synchronized (active) { sharing--; releasePhysicalIfCompleted(); }
+                activeLock.lock();
+                try { sharing--; releasePhysicalIfCompleted(); }
+                finally { activeLock.unlock(); }
             }
         }
 
@@ -277,24 +310,46 @@ public final class RedisTenantReadFence implements AutoCloseable {
 
         @Override public void close() {
             if (owner != Thread.currentThread()) throw failure(ProtectionException.Code.INVALID_REQUEST);
-            synchronized (active) {
+            activeLock.lock();
+            try {
                 if (released) return;
                 released = true;
                 if (physical != this) physical.borrowers--;
                 physical.releasePhysicalIfCompleted();
+            } finally {
+                activeLock.unlock();
             }
         }
         // Called only under the bounded bookkeeping lock; never releases a physically executing scope.
         private void releasePhysicalIfCompleted() {
-            if (released && borrowers == 0 && sharing == 0 && active[slot] == this) active[slot] = null;
+            if (released && borrowers == 0 && sharing == 0 && active[slot] == this) {
+                active[slot] = null;
+                freeSlots[freeTop++] = slot;
+                Ticket head = threadTickets.get();
+                if (head == this) {
+                    if (prevOnThread == null) threadTickets.remove();
+                    else threadTickets.set(prevOnThread);
+                } else {
+                    for (Ticket cursor = head; cursor != null; cursor = cursor.prevOnThread) {
+                        if (cursor.prevOnThread == this) {
+                            cursor.prevOnThread = prevOnThread;
+                            break;
+                        }
+                    }
+                }
+                prevOnThread = null;
+            }
         }
         @Override public String toString() { return "ProtectedReadTicket[redacted]"; }
     }
 
     @Override public void close() {
-        synchronized (active) {
+        activeLock.lock();
+        try {
             stopped = true;
             for (Ticket ticket : active) if (ticket != null) ticket.revoked = true;
+        } finally {
+            activeLock.unlock();
         }
         localStores.forEach(RedisNearCacheCoordinator.Store::clear);
     }

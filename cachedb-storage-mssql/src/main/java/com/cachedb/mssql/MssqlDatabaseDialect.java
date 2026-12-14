@@ -104,6 +104,14 @@ public final class MssqlDatabaseDialect implements JdbcDatabaseDialect {
                 + " ON target." + operation.idColumn() + " = source.entity_id";
     }
 
+    String currentVersionsOpenJsonSql(QueuedWriteOperation operation, String sqlIdType) {
+        return "SELECT source.operation_ordinal, target." + operation.versionColumn()
+                + " FROM OPENJSON(?) WITH (operation_ordinal INT '$.o', entity_id "
+                + sqlIdType + " '$.id') AS source"
+                + " INNER JOIN " + operation.tableName() + " AS target WITH (UPDLOCK, HOLDLOCK)"
+                + " ON target." + operation.idColumn() + " = source.entity_id";
+    }
+
     @Override
     public String sqlCastType(String javaTypeName) {
         return switch (javaTypeName) {

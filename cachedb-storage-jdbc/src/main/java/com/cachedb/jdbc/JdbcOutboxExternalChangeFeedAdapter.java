@@ -97,6 +97,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
             try (Connection connection = dataSource.getConnection()) {
                 boolean previousAutoCommit = connection.getAutoCommit();
                 int previousIsolation = connection.getTransactionIsolation();
+                boolean isolationChanged = false;
                 Exception primaryFailure = null;
                 long checkpoint = 0L;
                 long lastAcceptedId = 0L;
@@ -108,6 +109,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
                     }
                     if (previousIsolation != transactionIsolation) {
                         connection.setTransactionIsolation(transactionIsolation);
+                        isolationChanged = true;
                     }
                     ensuredCheckpoint = ensureCheckpoint(connection);
                     checkpoint = readCheckpointForUpdate(connection);
@@ -132,7 +134,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
                     throw exception;
                 } finally {
                     try {
-                        restoreConnection(connection, previousIsolation, previousAutoCommit);
+                        restoreConnection(connection, previousIsolation, isolationChanged, previousAutoCommit);
                     } catch (SQLException restoreFailure) {
                         if (primaryFailure == null) {
                             throw restoreFailure;
@@ -188,21 +190,25 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
     }
 
     private void restoreConnection(
-            Connection connection, int previousIsolation, boolean previousAutoCommit)
+            Connection connection, int previousIsolation, boolean isolationChanged, boolean previousAutoCommit)
             throws SQLException {
         SQLException failure = null;
-        try {
-            connection.setTransactionIsolation(previousIsolation);
-        } catch (SQLException exception) {
-            failure = exception;
-        }
-        try {
-            connection.setAutoCommit(previousAutoCommit);
-        } catch (SQLException exception) {
-            if (failure == null) {
+        if (isolationChanged) {
+            try {
+                connection.setTransactionIsolation(previousIsolation);
+            } catch (SQLException exception) {
                 failure = exception;
-            } else {
-                failure.addSuppressed(exception);
+            }
+        }
+        if (previousAutoCommit) {
+            try {
+                connection.setAutoCommit(true);
+            } catch (SQLException exception) {
+                if (failure == null) {
+                    failure = exception;
+                } else {
+                    failure.addSuppressed(exception);
+                }
             }
         }
         if (failure != null) {

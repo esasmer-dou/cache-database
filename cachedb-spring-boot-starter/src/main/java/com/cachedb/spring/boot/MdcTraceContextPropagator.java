@@ -35,18 +35,62 @@ public final class MdcTraceContextPropagator implements TraceContextPropagator {
         return true;
     }
 
+    private static final Scope NO_OP_SCOPE = () -> {};
+
     @Override public Scope restore(Map<String, String> metadata) {
+        if (metadata == null || metadata.isEmpty()) {
+            boolean anyMdc = false;
+            String[] previous = null;
+            for (int i = 0; i < KEYS.length; i++) {
+                String existing = MDC.get(KEYS[i]);
+                if (existing != null) {
+                    if (!anyMdc) {
+                        anyMdc = true;
+                        previous = new String[KEYS.length];
+                    }
+                    previous[i] = existing;
+                    MDC.remove(KEYS[i]);
+                }
+            }
+            if (!anyMdc && TraceContexts.current().isEmpty()) {
+                return NO_OP_SCOPE;
+            }
+            var context = TraceContexts.withMetadata(Map.of());
+            if (!anyMdc) {
+                return context;
+            }
+            String[] saved = previous;
+            return () -> {
+                try { context.close(); }
+                finally {
+                    for (int i = 0; i < KEYS.length; i++) {
+                        String val = saved[i];
+                        if (val != null) MDC.put(KEYS[i], val); else MDC.remove(KEYS[i]);
+                    }
+                }
+            };
+        }
         var values = TraceContexts.boundedCopy(metadata);
-        var previous = new LinkedHashMap<String, String>();
-        for (String key : KEYS) {
-            previous.put(key, MDC.get(key));
+        String[] previous = new String[KEYS.length];
+        for (int i = 0; i < KEYS.length; i++) {
+            String key = KEYS[i];
+            previous[i] = MDC.get(key);
             String value = values.get(key);
-            if (value == null) MDC.remove(key); else MDC.put(key, value);
+            if (value == null) {
+                if (previous[i] != null) MDC.remove(key);
+            } else {
+                MDC.put(key, value);
+            }
         }
         var context = TraceContexts.withMetadata(values);
         return () -> {
             try { context.close(); }
-            finally { previous.forEach((key, value) -> { if (value == null) MDC.remove(key); else MDC.put(key, value); }); }
+            finally {
+                for (int i = 0; i < KEYS.length; i++) {
+                    String val = previous[i];
+                    if (val == null) MDC.remove(KEYS[i]); else MDC.put(KEYS[i], val);
+                }
+            }
         };
     }
 }

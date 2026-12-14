@@ -201,32 +201,21 @@ public record EntityHotPolicy(
             case COUNT_WINDOW -> true;
             case TIME_WINDOW -> {
                 if (timeColumn == null || hotForSeconds <= 0L) yield false;
-                Instant value = toInstant(codec.entityColumnValue(entity, timeColumn));
-                if (value == null) yield false;
-                Instant effectiveNow = now == null ? Instant.now() : now;
-                yield !value.isBefore(effectiveNow.minusSeconds(hotForSeconds));
+                yield isWithinTimeWindow(codec.entityColumnValue(entity, timeColumn), now);
             }
             case STATE_WINDOW -> {
                 if (stateColumn == null || stateValues.isEmpty()) yield false;
                 Object value = codec.entityColumnValue(entity, stateColumn);
                 if (value == null) yield false;
-                String normalized = String.valueOf(value);
-                boolean matched = false;
-                for (String stateValue : stateValues) {
-                    if (normalized.equals(stateValue)) {
-                        matched = true;
-                        break;
-                    }
-                }
-                yield matched;
+                yield matchesStateValue(value);
             }
             case COMPOSITE -> {
                 if (children.isEmpty()) yield false;
-                Instant effectiveNow = now == null ? Instant.now() : now;
+                Instant effectiveNow = now == null && requiresClock(children) ? Instant.now() : now;
                 if (compositeOperator == EntityHotPolicyCompositeOperator.ANY) {
                     boolean any = false;
-                    for (EntityHotPolicy child : children) {
-                        if (child.shouldAdmit(entity, codec, source, effectiveNow)) {
+                    for (int i = 0, n = children.size(); i < n; i++) {
+                        if (children.get(i).shouldAdmit(entity, codec, source, effectiveNow)) {
                             any = true;
                             break;
                         }
@@ -234,8 +223,8 @@ public record EntityHotPolicy(
                     yield any;
                 }
                 boolean all = true;
-                for (EntityHotPolicy child : children) {
-                    if (!child.shouldAdmit(entity, codec, source, effectiveNow)) {
+                for (int i = 0, n = children.size(); i < n; i++) {
+                    if (!children.get(i).shouldAdmit(entity, codec, source, effectiveNow)) {
                         all = false;
                         break;
                     }
@@ -247,7 +236,7 @@ public record EntityHotPolicy(
     }
 
     public boolean shouldAdmit(Map<String, Object> columns, CacheAdmissionSource source) {
-        return shouldAdmit(columns, source, Instant.now());
+        return shouldAdmit(columns, source, null);
     }
 
     public boolean shouldAdmit(
@@ -255,14 +244,20 @@ public record EntityHotPolicy(
         if (!sourceAllowed(source)) {
             return false;
         }
+        if (mode == EntityHotPolicyMode.COUNT_WINDOW) {
+            return true;
+        }
         Map<String, Object> safeColumns = columns == null ? Map.of() : columns;
         return switch (mode) {
             case COUNT_WINDOW -> true;
-            case TIME_WINDOW -> withinTimeWindow(safeColumns, now == null ? Instant.now() : now);
+            case TIME_WINDOW -> withinTimeWindow(safeColumns, now);
             case STATE_WINDOW -> withinStateWindow(safeColumns);
             case CUSTOM_PREDICATE -> customPredicate != null && customPredicate.admit(safeColumns);
             case COMPOSITE ->
-                    withinCompositePolicy(safeColumns, source, now == null ? Instant.now() : now);
+                    withinCompositePolicy(
+                            safeColumns,
+                            source,
+                            now == null && requiresClock(children) ? Instant.now() : now);
         };
     }
 
@@ -301,11 +296,49 @@ public record EntityHotPolicy(
         if (timeColumn == null || hotForSeconds <= 0L) {
             return false;
         }
-        Instant value = toInstant(columnValue(columns, timeColumn));
+        return isWithinTimeWindow(columnValue(columns, timeColumn), now);
+    }
+
+    private boolean isWithinTimeWindow(Object rawValue, Instant now) {
+        if (rawValue == null) {
+            return false;
+        }
+        if (now == null && hotForSeconds <= Long.MAX_VALUE / 1000L) {
+            long cutoffMillis = System.currentTimeMillis() - hotForSeconds * 1000L;
+            if (rawValue instanceof Instant instant) {
+                long epochSec = instant.getEpochSecond();
+                long cutoffSec = Math.floorDiv(cutoffMillis, 1000L);
+                if (epochSec != cutoffSec) {
+                    return epochSec > cutoffSec;
+                }
+                return instant.getNano() >= Math.floorMod(cutoffMillis, 1000L) * 1_000_000L;
+            }
+            if (rawValue instanceof Date date) {
+                return date.getTime() >= cutoffMillis;
+            }
+            if (rawValue instanceof Number number) {
+                long epoch = number.longValue();
+                long millis = epoch > 9_999_999_999L ? epoch : epoch * 1000L;
+                return millis >= cutoffMillis;
+            }
+        }
+        Instant value = toInstant(rawValue);
         if (value == null) {
             return false;
         }
-        return !value.isBefore(now.minusSeconds(hotForSeconds));
+        Instant effectiveNow = now == null ? Instant.now() : now;
+        return !value.isBefore(effectiveNow.minusSeconds(hotForSeconds));
+    }
+
+    private static boolean requiresClock(List<EntityHotPolicy> policies) {
+        for (int i = 0, n = policies.size(); i < n; i++) {
+            EntityHotPolicy child = policies.get(i);
+            if (child.mode == EntityHotPolicyMode.TIME_WINDOW
+                    || (child.mode == EntityHotPolicyMode.COMPOSITE && requiresClock(child.children))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean withinStateWindow(Map<String, Object> columns) {
@@ -316,9 +349,13 @@ public record EntityHotPolicy(
         if (value == null) {
             return false;
         }
-        String normalized = String.valueOf(value);
-        for (String stateValue : stateValues) {
-            if (normalized.equals(stateValue)) {
+        return matchesStateValue(value);
+    }
+
+    private boolean matchesStateValue(Object value) {
+        String normalized = value instanceof String s ? s : String.valueOf(value);
+        for (int i = 0, n = stateValues.size(); i < n; i++) {
+            if (normalized.equals(stateValues.get(i))) {
                 return true;
             }
         }
@@ -366,9 +403,51 @@ public record EntityHotPolicy(
                     ? Instant.ofEpochMilli(epoch)
                     : Instant.ofEpochSecond(epoch);
         }
-        String raw = String.valueOf(value).trim();
+        String rawStr = value instanceof String s ? s : String.valueOf(value);
+        int rawLen = rawStr.length();
+        String raw = (rawLen > 0 && rawStr.charAt(0) > ' ' && rawStr.charAt(rawLen - 1) > ' ')
+                ? rawStr
+                : rawStr.trim();
         if (raw.isEmpty()) {
             return null;
+        }
+        int len = raw.length();
+        // Fast structural dispatch avoids cascading DateTimeParseException stack traces on common ISO formats.
+        if (len == 10 && raw.charAt(4) == '-' && raw.charAt(7) == '-') {
+            try {
+                return LocalDate.parse(raw).atStartOfDay().toInstant(ZoneOffset.UTC);
+            } catch (DateTimeParseException ignored) {
+                return null;
+            }
+        }
+        char last = raw.charAt(len - 1);
+        if (last == 'Z' || last == 'z') {
+            try {
+                return Instant.parse(raw);
+            } catch (DateTimeParseException ignored) {
+                // Fall through to full fallback chain.
+            }
+        } else {
+            int tIndex = raw.indexOf('T');
+            if (tIndex < 0) {
+                tIndex = raw.indexOf('t');
+            }
+            if (tIndex > 0) {
+                boolean hasOffset = raw.indexOf('+', tIndex) >= 0 || raw.indexOf('-', tIndex) >= 0;
+                if (hasOffset) {
+                    try {
+                        return OffsetDateTime.parse(raw).toInstant();
+                    } catch (DateTimeParseException ignored) {
+                        // Fall through to full fallback chain.
+                    }
+                } else {
+                    try {
+                        return LocalDateTime.parse(raw).toInstant(ZoneOffset.UTC);
+                    } catch (DateTimeParseException ignored) {
+                        // Fall through to full fallback chain.
+                    }
+                }
+            }
         }
         try {
             return Instant.parse(raw);

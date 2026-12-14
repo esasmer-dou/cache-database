@@ -9,12 +9,19 @@ import java.util.Objects;
 public final class AsyncRepositoryBounds {
     private AsyncRepositoryBounds() {}
 
+    @SuppressWarnings("unchecked")
     public static <V> List<V> copy(Collection<V> source, int maximum) {
         Objects.requireNonNull(source, "source");
         if (maximum < 0 || maximum > com.reactor.cachedb.core.query.QuerySpec.MAX_LIMIT)
             throw new IllegalArgumentException("Invalid async collection bound");
-        if (source.size() > maximum) throw new IllegalArgumentException("Async collection limit exceeded");
-        var copy = new ArrayList<V>(Math.min(source.size(), maximum));
+        int size = source.size();
+        if (size > maximum) throw new IllegalArgumentException("Async collection limit exceeded");
+        if (size == 0) return List.of();
+        if (source instanceof List<?> list && list.getClass().getName().startsWith("java.util.ImmutableCollections$List")) {
+            // ImmutableCollections lists are guaranteed immutable and null-free.
+            return (List<V>) list;
+        }
+        var copy = new ArrayList<V>(size);
         for (V value : source) {
             if (copy.size() == maximum) throw new IllegalArgumentException("Async collection limit exceeded");
             copy.add(Objects.requireNonNull(value, "collection element"));

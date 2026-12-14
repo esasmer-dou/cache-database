@@ -25,9 +25,12 @@ public final class WindowCursor {
     private static final String CONTRACT_VERSION = "2";
     private static final String REDIS_LEXICAL_VERSION = "3-redis-score-lex-id";
     private static final String REDIS_LONG_LEXICAL_VERSION = "4-redis-long-lex-id";
+    private static final int FINGERPRINT_CACHE_MAX = 1_024;
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
     private static final MessageDigest SHA_256_PROTOTYPE = initSha256Prototype();
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> CONTRACT_FINGERPRINT_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>(64);
 
     private WindowCursor() {
     }
@@ -236,10 +239,24 @@ public final class WindowCursor {
         if (contract == null || contract.isBlank() || contract.length() > 4_096) {
             throw new IllegalArgumentException("cursor contract must contain between 1 and 4096 characters");
         }
+        String cached = CONTRACT_FINGERPRINT_CACHE.get(contract);
+        if (cached != null) {
+            return cached;
+        }
         MessageDigest digest = newSha256();
-        return URL_ENCODER.encodeToString(
+        String computed = URL_ENCODER.encodeToString(
                 digest.digest(contract.getBytes(StandardCharsets.UTF_8))
         );
+        if (CONTRACT_FINGERPRINT_CACHE.size() >= FINGERPRINT_CACHE_MAX) {
+            int evict = FINGERPRINT_CACHE_MAX >>> 2;
+            var it = CONTRACT_FINGERPRINT_CACHE.keySet().iterator();
+            while (evict-- > 0 && it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        CONTRACT_FINGERPRINT_CACHE.putIfAbsent(contract, computed);
+        return computed;
     }
 
     private static MessageDigest initSha256Prototype() {

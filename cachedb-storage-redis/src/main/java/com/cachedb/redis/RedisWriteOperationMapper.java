@@ -282,7 +282,7 @@ public final class RedisWriteOperationMapper {
         boolean required=registry!=null&&registry.find(entity).map(b->b.metadata().tenantPurgeEnabled()).orElse(false);
         String generation=body.get("tenantGeneration"),scope=body.get("generationScope"),tenant=body.get("tenantToken");
         if(!required&&generation==null&&scope==null&&tenant==null)return;
-        if(generation==null||!generation.matches("[1-9][0-9]{0,18}")||scope==null||tenant==null||body.get("namespace")==null)
+        if(!isPositiveGeneration(generation)||scope==null||tenant==null||body.get("namespace")==null)
             throw new com.reactor.cachedb.core.protection.ProtectionException(
                     com.reactor.cachedb.core.protection.ProtectionException.Code.MIGRATION_REQUIRED);
         try{
@@ -293,6 +293,19 @@ public final class RedisWriteOperationMapper {
             throw new com.reactor.cachedb.core.protection.ProtectionException(
                     com.reactor.cachedb.core.protection.ProtectionException.Code.GENERATION_MISMATCH);
         }
+    }
+
+    private static boolean isPositiveGeneration(String value) {
+        if (value == null) return false;
+        int len = value.length();
+        if (len < 1 || len > 19) return false;
+        char first = value.charAt(0);
+        if (first < '1' || first > '9') return false;
+        for (int i = 1; i < len; i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 
     public com.reactor.cachedb.core.protection.QueuedGenerationEnvelope fromStampedBody(Map<String,String> body) {

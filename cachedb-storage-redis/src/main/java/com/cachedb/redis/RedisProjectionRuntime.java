@@ -8,8 +8,10 @@ import com.reactor.cachedb.core.projection.EntityProjectionBinding;
 import redis.clients.jedis.AbstractPipeline;
 import redis.clients.jedis.JedisPooled;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.concurrent.locks.ReentrantLock;
 
 final class RedisProjectionRuntime<P, ID> {
 
@@ -20,6 +22,7 @@ final class RedisProjectionRuntime<P, ID> {
     private final CachePolicy cachePolicy;
     private final RedisQueryIndexManager<P, ID> queryIndexManager;
     private final EntityProjectionBinding<?, P, ID> binding;
+    private final ReentrantLock invalidatorLock = new ReentrantLock();
     private volatile Runnable queryCacheInvalidator;
     private volatile boolean purgeQueryCacheOwnershipAmbiguous;
     private RedisProjectionRefreshQueue asyncQueue;
@@ -127,22 +130,43 @@ final class RedisProjectionRuntime<P, ID> {
         return keyStrategy.tombstoneKey(metadata.redisNamespace(), rawId);
     }
 
+    boolean useBinaryWire() {
+        return codec.binaryWireCodec() && jedis.supportsBinaryTransport();
+    }
+
     void upsert(P projection) {
         if (enqueueAsync(java.util.List.of(projection))) return;
         ID id = metadata.idAccessor().apply(projection);
         String payloadKey = payloadKey(id);
-        String encoded = codec.toRedisValue(projection);
+        String tombstoneKey = tombstoneKey(id);
         long ttlSeconds = cachePolicy.entityTtlSeconds();
-        if (ttlSeconds > 0) {
-            jedis.commands()
-                    .setex(
-                            payloadKey,
-                            Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)),
-                            encoded);
+        int effectiveTtlSeconds =
+                ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
+        if (useBinaryWire()) {
+            byte[] keyBytes = payloadKey.getBytes(StandardCharsets.UTF_8);
+            byte[] wireBytes = codec.toWireBytes(projection);
+            byte[] tombstoneBytes = tombstoneKey.getBytes(StandardCharsets.UTF_8);
+            try (AbstractPipeline pipeline = jedis.pipeline()) {
+                if (effectiveTtlSeconds > 0) {
+                    pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
+                } else {
+                    pipeline.set(keyBytes, wireBytes);
+                }
+                pipeline.del(tombstoneBytes);
+                pipeline.sync();
+            }
         } else {
-            jedis.commands().set(payloadKey, encoded);
+            String encoded = codec.toRedisValue(projection);
+            try (AbstractPipeline pipeline = jedis.pipeline()) {
+                if (effectiveTtlSeconds > 0) {
+                    pipeline.setex(payloadKey, effectiveTtlSeconds, encoded);
+                } else {
+                    pipeline.set(payloadKey, encoded);
+                }
+                pipeline.del(tombstoneKey);
+                pipeline.sync();
+            }
         }
-        jedis.commands().del(tombstoneKey(id));
         queryIndexManager.reindex(projection);
         invalidateQueryCache();
     }
@@ -164,17 +188,29 @@ final class RedisProjectionRuntime<P, ID> {
         long ttlSeconds = cachePolicy.entityTtlSeconds();
         int effectiveTtlSeconds =
                 ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
+        boolean binary = useBinaryWire();
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (P projection : candidates) {
                 ID id = metadata.idAccessor().apply(projection);
                 String payloadKey = payloadKey(id);
-                String encoded = codec.toRedisValue(projection);
-                if (effectiveTtlSeconds > 0) {
-                    pipeline.setex(payloadKey, effectiveTtlSeconds, encoded);
+                if (binary) {
+                    byte[] keyBytes = payloadKey.getBytes(StandardCharsets.UTF_8);
+                    byte[] wireBytes = codec.toWireBytes(projection);
+                    if (effectiveTtlSeconds > 0) {
+                        pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
+                    } else {
+                        pipeline.set(keyBytes, wireBytes);
+                    }
+                    pipeline.del(tombstoneKey(id).getBytes(StandardCharsets.UTF_8));
                 } else {
-                    pipeline.set(payloadKey, encoded);
+                    String encoded = codec.toRedisValue(projection);
+                    if (effectiveTtlSeconds > 0) {
+                        pipeline.setex(payloadKey, effectiveTtlSeconds, encoded);
+                    } else {
+                        pipeline.set(payloadKey, encoded);
+                    }
+                    pipeline.del(tombstoneKey(id));
                 }
-                pipeline.del(tombstoneKey(id));
             }
             pipeline.sync();
         }
@@ -199,17 +235,29 @@ final class RedisProjectionRuntime<P, ID> {
         long ttlSeconds = cachePolicy.entityTtlSeconds();
         int effectiveTtlSeconds =
                 ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
+        boolean binary = useBinaryWire();
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (P projection : candidates) {
                 ID id = metadata.idAccessor().apply(projection);
                 String payloadKey = payloadKey(id);
-                String encoded = codec.toRedisValue(projection);
-                if (effectiveTtlSeconds > 0) {
-                    pipeline.setex(payloadKey, effectiveTtlSeconds, encoded);
+                if (binary) {
+                    byte[] keyBytes = payloadKey.getBytes(StandardCharsets.UTF_8);
+                    byte[] wireBytes = codec.toWireBytes(projection);
+                    if (effectiveTtlSeconds > 0) {
+                        pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
+                    } else {
+                        pipeline.set(keyBytes, wireBytes);
+                    }
+                    pipeline.del(tombstoneKey(id).getBytes(StandardCharsets.UTF_8));
                 } else {
-                    pipeline.set(payloadKey, encoded);
+                    String encoded = codec.toRedisValue(projection);
+                    if (effectiveTtlSeconds > 0) {
+                        pipeline.setex(payloadKey, effectiveTtlSeconds, encoded);
+                    } else {
+                        pipeline.set(payloadKey, encoded);
+                    }
+                    pipeline.del(tombstoneKey(id));
                 }
-                pipeline.del(tombstoneKey(id));
             }
             pipeline.sync();
         }
@@ -269,10 +317,15 @@ final class RedisProjectionRuntime<P, ID> {
         invalidateQueryCache();
     }
 
-    synchronized void attachQueryCacheInvalidator(Runnable invalidator) {
-        if (queryCacheInvalidator != null && queryCacheInvalidator != invalidator)
-            purgeQueryCacheOwnershipAmbiguous = true;
-        this.queryCacheInvalidator = invalidator;
+    void attachQueryCacheInvalidator(Runnable invalidator) {
+        invalidatorLock.lock();
+        try {
+            if (queryCacheInvalidator != null && queryCacheInvalidator != invalidator)
+                purgeQueryCacheOwnershipAmbiguous = true;
+            this.queryCacheInvalidator = invalidator;
+        } finally {
+            invalidatorLock.unlock();
+        }
     }
 
     private void invalidateQueryCache() {

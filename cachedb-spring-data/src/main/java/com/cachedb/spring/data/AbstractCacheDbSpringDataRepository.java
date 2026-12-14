@@ -165,9 +165,11 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         var rows = fetch(selection);
         requireComplete(selection, rows);
         long total;
-        if (pageable.isPaged()
+        if (pageable.isUnpaged() && (limit == null || limit.isUnlimited()) && top == 0) {
+            // requireComplete already verified the full matching result set was fetched.
+            total = rows.size();
+        } else if (pageable.isPaged()
                 && (limit == null || limit.isUnlimited())
-                && top == 0
                 && rows.size() < selection.size()
                 && (pageable.getOffset() == 0 || !rows.isEmpty())) {
             total = pageable.getOffset() + rows.size();
@@ -197,23 +199,39 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         if (stable.size() > 16) throw new IllegalArgumentException("Window supports at most 16 sort fields");
         String tenant = TenantAccess.active(metadata);
         String scope = tenant == null ? (com.reactor.cachedb.core.tenant.CacheTenantContext.isAdministrative() ? "administrative" : "global") : "tenant:" + tenant;
-        String expected = SpringDataQueryFingerprint.contract(query, route, scope, stable, metadata, codec);
-        String after = null;
+        String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
+        Map<String, Object> decodedCursor = null;
         if (!keyset.isInitial()) {
             Object token = keyset.getKeys().get(CURSOR);
             if (!(token instanceof String text) || keyset.getKeys().size() != 1)
                 throw new IllegalArgumentException("Use the keyset position returned by this CacheDB Window");
             var values = WindowCursor.decode(text, expected);
-            if (!values.keySet().equals(new LinkedHashSet<>(stable.stream().map(QuerySort::column).toList())))
+            if (values.size() != stable.size()) {
                 throw new IllegalArgumentException("Cursor sort fields differ");
-            after = WindowCursor.encode(values);
+            }
+            for (int i = 0; i < stable.size(); i++) {
+                if (!values.containsKey(stable.get(i).column())) {
+                    throw new IllegalArgumentException("Cursor sort fields differ");
+                }
+            }
+            decodedCursor = values;
         }
-        var scanSorts = keyset.scrollsBackward() ? stable.stream().map(order ->
-                new QuerySort(order.column(), order.direction() == QuerySortDirection.ASC ? QuerySortDirection.DESC : QuerySortDirection.ASC)).toList() : stable;
+        List<QuerySort> scanSorts;
+        if (keyset.scrollsBackward()) {
+            var reversed = new ArrayList<QuerySort>(stable.size());
+            for (int i = 0; i < stable.size(); i++) {
+                QuerySort order = stable.get(i);
+                reversed.add(new QuerySort(order.column(),
+                        order.direction() == QuerySortDirection.ASC ? QuerySortDirection.DESC : QuerySortDirection.ASC));
+            }
+            scanSorts = reversed;
+        } else {
+            scanSorts = stable;
+        }
         // KeysetPagination adds the cursor's lexicographic filter. Do not duplicate existing ORDER BY.
         var base = QuerySpec.where(query.rootGroup()).withQueryTimeoutSeconds(30);
-        var request = WindowRequest.of(size, after);
-        var raw = read(checked(KeysetPagination.apply(base, request, scanSorts)));
+        var keysetQuery = KeysetPagination.applyDecoded(base, size, scanSorts, decodedCursor);
+        var raw = read(decodedCursor == null ? keysetQuery : checked(keysetQuery));
         boolean more = raw.size() > size;
         var content = new ArrayList<T>(raw.subList(0, Math.min(size, raw.size())));
         if (keyset.scrollsBackward()) Collections.reverse(content);

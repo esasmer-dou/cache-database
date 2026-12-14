@@ -46,7 +46,7 @@ public final class CacheDbJsonCacheValueCodec implements CacheValueCodec<Object>
         else throw new IOException("Default JSON cache codec accepts finite scalar values only; register CacheDbCacheCodec for this cache");
         if (text.length() > maxChars) throw new IOException("JSON cache value exceeds character budget");
         CacheDbCacheKeys.unicode(text);
-        StringWriter result = new StringWriter(Math.min(1024, maxChars));
+        StringWriter result = new StringWriter(Math.min(maxChars, Math.max(32, text.length() + type.length() + 8)));
         try (JsonGenerator json = factory.createGenerator(new LimitedWriter(result, maxChars))) {
             json.writeStartArray();
             json.writeString(type);

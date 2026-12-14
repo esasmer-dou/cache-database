@@ -119,6 +119,17 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
         if (closed || id == null || id.isEmpty() || id.length() > MAX_KEY_BYTES) {
             return null;
         }
+        long asciiHash = hash64Ascii(id);
+        if (asciiHash != EMPTY_HASH) {
+            Stripe stripe = stripeFor(asciiHash);
+            LookupResult result = stripe.lookupAscii(id, asciiHash, minVersion, nowNanos);
+            if (result != null) {
+                hits.increment();
+            } else {
+                misses.increment();
+            }
+            return result;
+        }
         byte[] keyBytes = encodeKey(id);
         return lookupBytes(keyBytes, minVersion, nowNanos);
     }
@@ -174,6 +185,11 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
         if (closed || id == null || id.isEmpty() || id.length() > MAX_KEY_BYTES) {
             return;
         }
+        long asciiHash = hash64Ascii(id);
+        if (asciiHash != EMPTY_HASH) {
+            stripeFor(asciiHash).invalidateAscii(id, asciiHash);
+            return;
+        }
         byte[] keyBytes = encodeKey(id);
         long hash64 = hash64(keyBytes);
         stripeFor(hash64).invalidate(keyBytes, hash64);
@@ -210,6 +226,51 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             out[i] = (byte) id.charAt(i);
         }
         return out;
+    }
+
+    /**
+     * Zero-allocation 64-bit hash for pure ASCII string keys; bit-identical to {@link #hash64(byte[])}.
+     * Returns {@link #EMPTY_HASH} (0) if any character is non-ASCII, signalling UTF-8 fallback.
+     */
+    private static long hash64Ascii(String id) {
+        int len = id.length();
+        long h = 0x9E3779B97F4A7C15L ^ (len * 0xBF58476D1CE4E5B9L);
+        int i = 0;
+        for (; i + 8 <= len; i += 8) {
+            char c0 = id.charAt(i), c1 = id.charAt(i + 1), c2 = id.charAt(i + 2), c3 = id.charAt(i + 3);
+            char c4 = id.charAt(i + 4), c5 = id.charAt(i + 5), c6 = id.charAt(i + 6), c7 = id.charAt(i + 7);
+            if (((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) & ~0x7F) != 0) {
+                return EMPTY_HASH;
+            }
+            long k = (long) c0
+                    | ((long) c1 << 8)
+                    | ((long) c2 << 16)
+                    | ((long) c3 << 24)
+                    | ((long) c4 << 32)
+                    | ((long) c5 << 40)
+                    | ((long) c6 << 48)
+                    | ((long) c7 << 56);
+            k *= 0xBF58476D1CE4E5B9L;
+            k ^= k >>> 27;
+            k *= 0x94D049BB133111EBL;
+            h ^= k;
+            h = Long.rotateLeft(h, 27) * 5 + 0x52DCE729L;
+        }
+        long tail = 0L;
+        for (int shift = 0; i < len; i++, shift += 8) {
+            char c = id.charAt(i);
+            if (c > 0x7F) {
+                return EMPTY_HASH;
+            }
+            tail |= (long) c << shift;
+        }
+        h ^= tail;
+        h ^= h >>> 30;
+        h *= 0xBF58476D1CE4E5B9L;
+        h ^= h >>> 27;
+        h *= 0x94D049BB133111EBL;
+        h ^= h >>> 31;
+        return h == EMPTY_HASH ? 1L : h;
     }
 
     private static long hash64(byte[] key) {
@@ -286,6 +347,152 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             this.maxSingleRecordBytes = slabCap >>> 1;
             this.indexBuf = ByteBuffer.allocateDirect(tableSlots * SLOT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
             this.slabBuf = ByteBuffer.allocateDirect(slabCap).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        LookupResult lookupAscii(String id, long hash64, long minVersion, long nowNanos) {
+            long stamp = lock.tryOptimisticRead();
+            if (stamp != 0L) {
+                ByteBuffer idx = this.indexBuf;
+                ByteBuffer slab = this.slabBuf;
+                if (idx != null && slab != null && !closed) {
+                    LookupResult res = readUnderStampAscii(idx, slab, id, hash64, minVersion, nowNanos, stamp, true);
+                    if (lock.validate(stamp)) {
+                        return res;
+                    }
+                }
+            }
+            long readStamp = lock.readLock();
+            try {
+                if (closed || indexBuf == null || slabBuf == null) {
+                    return null;
+                }
+                return readUnderStampAscii(indexBuf, slabBuf, id, hash64, minVersion, nowNanos, readStamp, false);
+            } finally {
+                lock.unlockRead(readStamp);
+            }
+        }
+
+        private LookupResult readUnderStampAscii(
+                ByteBuffer idx,
+                ByteBuffer slab,
+                String id,
+                long hash64,
+                long minVersion,
+                long nowNanos,
+                long stamp,
+                boolean optimistic) {
+            int keyLen = id.length();
+            int slot = (int) hash64 & tableMask;
+            int probes = 0;
+            while (probes < tableSlots) {
+                int slotOff = slot * SLOT_BYTES;
+                long h = idx.getLong(slotOff + OFF_HASH);
+                if (h == EMPTY_HASH) {
+                    return null;
+                }
+                if (h == hash64) {
+                    long gen = idx.getLong(slotOff + OFF_GEN);
+                    long expiresAt = idx.getLong(slotOff + OFF_EXPIRES);
+                    long softExpiresAt = idx.getLong(slotOff + OFF_SOFT_EXPIRES);
+                    long version = idx.getLong(slotOff + OFF_VERSION);
+                    int physOff = idx.getInt(slotOff + OFF_PHYS);
+                    int payloadLen = idx.getInt(slotOff + OFF_PAYLOAD_LEN);
+                    if (optimistic && !lock.validate(stamp)) {
+                        return null;
+                    }
+                    if (physOff < 0 || payloadLen < 0 || physOff + RECORD_HEADER_BYTES > slabCap) {
+                        return null;
+                    }
+                    int storedKeyLen = slab.getInt(physOff + 8);
+                    int storedPayloadLen = slab.getInt(physOff + 12);
+                    long storedGen = slab.getLong(physOff + 16);
+                    if (optimistic && !lock.validate(stamp)) {
+                        return null;
+                    }
+                    if (storedGen == gen && storedKeyLen == keyLen && storedPayloadLen == payloadLen) {
+                        int keyOff = physOff + RECORD_HEADER_BYTES;
+                        int payloadOff = keyOff + storedKeyLen;
+                        if (payloadOff + payloadLen <= slabCap && keysEqualAscii(slab, keyOff, id)) {
+                            if (nowNanos - expiresAt >= 0L || version < minVersion) {
+                                return null;
+                            }
+                            byte[] out = new byte[payloadLen];
+                            if (payloadLen > 0) {
+                                slab.get(payloadOff, out, 0, payloadLen);
+                            }
+                            return new LookupResult(out, expiresAt, softExpiresAt, version);
+                        }
+                    }
+                }
+                slot = (slot + 1) & tableMask;
+                probes++;
+            }
+            return null;
+        }
+
+        private static boolean keysEqualAscii(ByteBuffer slab, int offset, String expected) {
+            int len = expected.length();
+            int i = 0;
+            for (; i + 8 <= len; i += 8) {
+                long s = slab.getLong(offset + i);
+                long e = (long) expected.charAt(i)
+                        | ((long) expected.charAt(i + 1) << 8)
+                        | ((long) expected.charAt(i + 2) << 16)
+                        | ((long) expected.charAt(i + 3) << 24)
+                        | ((long) expected.charAt(i + 4) << 32)
+                        | ((long) expected.charAt(i + 5) << 40)
+                        | ((long) expected.charAt(i + 6) << 48)
+                        | ((long) expected.charAt(i + 7) << 56);
+                if (s != e) return false;
+            }
+            for (; i < len; i++) {
+                if ((slab.get(offset + i) & 0xFF) != expected.charAt(i)) return false;
+            }
+            return true;
+        }
+
+        void invalidateAscii(String id, long hash64) {
+            long stamp = lock.writeLock();
+            try {
+                if (closed || indexBuf == null || slabBuf == null) {
+                    return;
+                }
+                int slot = findSlotLockedAscii(id, hash64);
+                if (slot >= 0) {
+                    int oldPayloadLen = indexBuf.getInt(slot * SLOT_BYTES + OFF_PAYLOAD_LEN);
+                    deleteSlotBackwardShiftLocked(slot);
+                    liveEntries--;
+                    livePayloadBytes -= oldPayloadLen;
+                }
+            } finally {
+                lock.unlockWrite(stamp);
+            }
+        }
+
+        private int findSlotLockedAscii(String id, long hash64) {
+            int keyLen = id.length();
+            int slot = (int) hash64 & tableMask;
+            int probes = 0;
+            while (probes < tableSlots) {
+                int slotOff = slot * SLOT_BYTES;
+                long h = indexBuf.getLong(slotOff + OFF_HASH);
+                if (h == EMPTY_HASH) {
+                    return -1;
+                }
+                if (h == hash64) {
+                    int physOff = indexBuf.getInt(slotOff + OFF_PHYS);
+                    int storedKeyLen = slabBuf.getInt(physOff + 8);
+                    long storedGen = slabBuf.getLong(physOff + 16);
+                    long gen = indexBuf.getLong(slotOff + OFF_GEN);
+                    if (storedGen == gen && storedKeyLen == keyLen
+                            && keysEqualAscii(slabBuf, physOff + RECORD_HEADER_BYTES, id)) {
+                        return slot;
+                    }
+                }
+                slot = (slot + 1) & tableMask;
+                probes++;
+            }
+            return -1;
         }
 
         LookupResult lookup(byte[] keyBytes, long hash64, long minVersion, long nowNanos) {

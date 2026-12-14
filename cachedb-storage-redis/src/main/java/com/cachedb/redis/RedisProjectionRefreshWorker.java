@@ -41,6 +41,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class RedisProjectionRefreshWorker implements AutoCloseable {
 
+    private static final long SNAPSHOT_CACHE_TTL_NANOS = 1_000_000_000L;
+
     private final RedisClientOperations jedis;
     private final ProjectionRefreshConfig config;
     private final RedisProjectionRefreshQueue queue;
@@ -66,6 +68,9 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
     private final AtomicReference<String> lastErrorRootMessage = new AtomicReference<>("");
     private final AtomicReference<String> lastErrorOrigin = new AtomicReference<>("");
     private final AtomicReference<String> lastPoisonEntryId = new AtomicReference<>("");
+    private volatile ProjectionRefreshSnapshot cachedSnapshot = ProjectionRefreshSnapshot.empty();
+    private volatile long cachedSnapshotAtNanos;
+    private final AtomicBoolean snapshotRefreshInProgress = new AtomicBoolean(false);
 
     public RedisProjectionRefreshWorker(
             JedisPooled jedis,
@@ -127,9 +132,61 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
     }
 
     public ProjectionRefreshSnapshot snapshot() {
-        long streamLength = streamLength(config.streamKey());
-        long deadLetterStreamLength = streamLength(config.deadLetterStreamKey());
+        long streamLength;
+        long deadLetterStreamLength;
+        String mainKey = config.streamKey();
+        String dlqKey = config.deadLetterStreamKey();
+        boolean hasMain = mainKey != null && !mainKey.isBlank();
+        boolean hasDlq = dlqKey != null && !dlqKey.isBlank();
+        if (hasMain && hasDlq) {
+            long[] lengths = pipelinedStreamLengths(mainKey, dlqKey);
+            streamLength = lengths[0];
+            deadLetterStreamLength = lengths[1];
+        } else {
+            streamLength = hasMain ? streamLength(mainKey) : 0L;
+            deadLetterStreamLength = hasDlq ? streamLength(dlqKey) : 0L;
+        }
         long pendingCount = pendingCount();
+        ProjectionRefreshSnapshot current = buildSnapshot(streamLength, deadLetterStreamLength, pendingCount);
+        cachedSnapshot = current;
+        cachedSnapshotAtNanos = System.nanoTime();
+        return current;
+    }
+
+    /**
+     * Non-blocking snapshot for Prometheus / Micrometer scrape threads: avoids issuing synchronous
+     * XLEN / XPENDING Redis RTTs on scrape threads by serving a 1-second TTL snapshot refreshed
+     * asynchronously when the worker is active, or fresh local counters when stopped.
+     */
+    public ProjectionRefreshSnapshot cachedSnapshot() {
+        ProjectionRefreshSnapshot previous = cachedSnapshot;
+        long lastRefreshed = cachedSnapshotAtNanos;
+        long nowNanos = System.nanoTime();
+        if (!running.get()) {
+            return buildSnapshot(
+                    previous.streamLength(),
+                    previous.deadLetterStreamLength(),
+                    previous.pendingCount());
+        }
+        if ((lastRefreshed == 0L || nowNanos - lastRefreshed >= SNAPSHOT_CACHE_TTL_NANOS)
+                && snapshotRefreshInProgress.compareAndSet(false, true)) {
+            Thread.ofVirtual()
+                    .name("cachedb-projection-refresh-scrape")
+                    .start(() -> {
+                        try {
+                            snapshot();
+                        } catch (RuntimeException ignored) {
+                            // Never let background metric refresh disrupt the runtime.
+                        } finally {
+                            snapshotRefreshInProgress.set(false);
+                        }
+                    });
+        }
+        return previous;
+    }
+
+    private ProjectionRefreshSnapshot buildSnapshot(
+            long streamLength, long deadLetterStreamLength, long pendingCount) {
         return new ProjectionRefreshSnapshot(
                 streamLength,
                 deadLetterStreamLength,
@@ -149,6 +206,33 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
                 lastErrorRootMessage.get(),
                 lastErrorOrigin.get(),
                 lastPoisonEntryId.get());
+    }
+
+    private long[] pipelinedStreamLengths(String firstKey, String secondKey) {
+        redis.clients.jedis.AbstractPipeline pipeline = null;
+        try {
+            pipeline = jedis.pipeline();
+        } catch (UnsupportedOperationException ignored) {
+            pipeline = null;
+        } catch (RuntimeException ignored) {
+            pipeline = null;
+        }
+        if (pipeline == null) {
+            return new long[] { streamLength(firstKey), streamLength(secondKey) };
+        }
+        try (redis.clients.jedis.AbstractPipeline open = pipeline) {
+            var first = open.xlen(firstKey);
+            var second = open.xlen(secondKey);
+            open.sync();
+            Long firstVal = first.get();
+            Long secondVal = second.get();
+            return new long[] {
+                    firstVal == null ? 0L : firstVal,
+                    secondVal == null ? 0L : secondVal
+            };
+        } catch (RuntimeException ignored) {
+            return new long[] { streamLength(firstKey), streamLength(secondKey) };
+        }
     }
 
     public List<ProjectionRefreshFailureEntry> failures(int limit) {

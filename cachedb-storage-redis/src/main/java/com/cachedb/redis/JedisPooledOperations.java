@@ -106,6 +106,21 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
         catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
     }
 
+    Optional<List<IndexAggregateBatch>> aggregateIndexBatches(int candidates,
+            java.util.function.IntFunction<IndexReadKeys> windows, String tenant, String field, boolean countOnly) {
+        int tail = candidates % RedisStandaloneIndexSnapshot.MAX_ROWS;
+        if (tail > 0 && tail <= MAX_NATIVE_FACET_WATCH_KEYS / (tenant == null ? 3 : 4)) {
+            return Optional.empty();
+        }
+        try {
+            return RedisStandaloneIndexSnapshot.aggregateIndexEvals(
+                    client.getPool(), candidates, windows, tenant, field, countOnly);
+        } catch (RuntimeException failure) {
+            RedisTopologyChangeSource.failure(this, failure);
+            throw failure;
+        }
+    }
+
     @Override public java.util.Optional<java.util.List<FacetIndexBatch>> facetIndexBatches(int candidates,
             java.util.function.IntFunction<IndexReadKeys> windows, String tenant, String groupField, String valueField) {
         int rows = valueField == null ? RedisStandaloneIndexSnapshot.MAX_ROWS : RedisStandaloneIndexSnapshot.MAX_ROWS / 2;

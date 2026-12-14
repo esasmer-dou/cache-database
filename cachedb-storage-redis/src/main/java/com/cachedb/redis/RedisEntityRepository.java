@@ -315,8 +315,19 @@ public final class RedisEntityRepository<T, ID>
             String key = String.valueOf(id);
             if (key.length() > 4096) return;
             if (owners.size() >= 16_384 || approxBytes.get() >= 4L * 1024 * 1024) {
-                owners.clear();
-                approxBytes.set(0L);
+                if (!owners.containsKey(key)) {
+                    // Partial 25% eviction prevents a cold-cache thundering herd on :tenant GETs.
+                    int toRemove = Math.max(1, owners.size() >>> 2);
+                    var it = owners.entrySet().iterator();
+                    long freedBytes = 0L;
+                    while (toRemove-- > 0 && it.hasNext()) {
+                        var entry = it.next();
+                        freedBytes += (long) (entry.getKey().length() + entry.getValue().length()) * 2L + 64L;
+                        it.remove();
+                    }
+                    approxBytes.addAndGet(-freedBytes);
+                    if (approxBytes.get() < 0L) approxBytes.set(0L);
+                }
             }
             String previous = owners.put(key, owner);
             long delta = 128L + 2L * (key.length() + owner.length());
@@ -565,7 +576,15 @@ public final class RedisEntityRepository<T, ID>
         @Override public java.util.concurrent.CompletableFuture<Optional<T>> findByIdAsync(ID id) {
             return guarded(() -> {
                 if (!nativePoint(id)) return worker(() -> RedisEntityRepository.this.findById(id));
-                return RedisAsyncContinuation.compose(gate, hot(id), lookup -> {
+                var hotFuture = hot(id);
+                // Fast path: already-completed L1 hit/tombstone skips Relay/Step/context-capture composition.
+                if (hotFuture.isDone() && !hotFuture.isCompletedExceptionally()) {
+                    HotLookup<T> lookup = hotFuture.join();
+                    if (!lookup.isNotCached()) {
+                        return java.util.concurrent.CompletableFuture.completedFuture(lookup.optional());
+                    }
+                }
+                return RedisAsyncContinuation.compose(gate, hotFuture, lookup -> {
                     if (!lookup.isNotCached()) return java.util.concurrent.CompletableFuture.completedFuture(lookup.optional());
                     // These two outcomes require no source, fetch-plan, extra Redis read or worker.
                     if (!readThroughConfig.mode().byIdEnabled()) {
@@ -894,7 +913,7 @@ public final class RedisEntityRepository<T, ID>
             nearCache.put(id, payload, null, ttl, stamp, version);
         }
         if (nearCache.offHeapSlab() != null) {
-            byte[] wire = codec.binaryWireCodec() && entity != null
+            byte[] wire = codec.binaryWireCodec() && !codec.encryptedMapping() && entity != null
                     ? codec.toWireBytes(entity)
                     : payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             nearCache.putOffHeap(id, wire, ttl, stamp, version);
@@ -909,7 +928,7 @@ public final class RedisEntityRepository<T, ID>
             nearCache.put(id, payload, null, ttl, epoch, version);
         }
         if (nearCache.offHeapSlab() != null) {
-            byte[] wire = codec.binaryWireCodec() && entity != null
+            byte[] wire = codec.binaryWireCodec() && !codec.encryptedMapping() && entity != null
                     ? codec.toWireBytes(entity)
                     : payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             nearCache.putOffHeap(id, wire, ttl, epoch, version);
@@ -1468,18 +1487,35 @@ public final class RedisEntityRepository<T, ID>
         String tenant = activeTenant();
         if (tenant == null) return;
         if (!functionExecutor.enabled()) throw new IllegalStateException("Tenant writes require atomic Redis Functions");
+        var uncachedIds = new ArrayList<ID>();
+        for (int i = 0; i < entities.size(); i++) {
+            ID id = metadata.idAccessor().apply(entities.get(i));
+            String known = verifiedOwners.get(id);
+            if (known != null) {
+                if (!tenant.equals(known)) {
+                    throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(metadata.entityName());
+                }
+            } else {
+                uncachedIds.add(id);
+            }
+        }
+        if (uncachedIds.isEmpty()) {
+            return;
+        }
         var unknown = new ArrayList<ID>();
-        for (int start = 0; start < entities.size(); start += 128) {
+        for (int start = 0; start < uncachedIds.size(); start += 128) {
             var responses = new ArrayList<redis.clients.jedis.Response<String>>();
-            int end = Math.min(entities.size(), start + 128);
+            int end = Math.min(uncachedIds.size(), start + 128);
             try (var pipeline = jedis.pipeline()) {
                 for (int i = start; i < end; i++) responses.add(pipeline.get(
-                        keyStrategy.versionKey(metadata.redisNamespace(), metadata.idAccessor().apply(entities.get(i))) + ":tenant"));
+                        keyStrategy.versionKey(metadata.redisNamespace(), uncachedIds.get(i)) + ":tenant"));
                 pipeline.sync();
                 for (int i = start; i < end; i++) {
+                    ID id = uncachedIds.get(i);
                     String owner = responses.get(i - start).get();
-                    if (owner == null) unknown.add(metadata.idAccessor().apply(entities.get(i)));
+                    if (owner == null) unknown.add(id);
                     else if (!tenant.equals(owner)) throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(metadata.entityName());
+                    else verifiedOwners.put(id, owner);
                 }
             }
         }
@@ -1493,14 +1529,18 @@ public final class RedisEntityRepository<T, ID>
         }
         for (int start = 0; start < unknown.size(); start += 128) {
             var confirmations = new ArrayList<redis.clients.jedis.Response<String>>();
+            var chunk = unknown.subList(start, Math.min(unknown.size(), start + 128));
             try (var pipeline = jedis.pipeline()) {
-                for (ID id : unknown.subList(start, Math.min(unknown.size(), start + 128))) {
+                for (ID id : chunk) {
                     String key = keyStrategy.versionKey(metadata.redisNamespace(), id) + ":tenant";
                     pipeline.setnx(key, tenant); confirmations.add(pipeline.get(key));
                 }
                 pipeline.sync();
-                for (var response : confirmations) if (!tenant.equals(response.get()))
-                    throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(metadata.entityName());
+                for (int i = 0; i < chunk.size(); i++) {
+                    if (!tenant.equals(confirmations.get(i).get()))
+                        throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(metadata.entityName());
+                    verifiedOwners.put(chunk.get(i), tenant);
+                }
             }
         }
     }
@@ -2215,6 +2255,52 @@ public final class RedisEntityRepository<T, ID>
                 return accumulator.result();
             }
         }
+        if (!countRows && indexValues && countOnlyPolicy && ids.size() > 512
+                && jedis instanceof JedisPooledOperations pooled) {
+            var pipelinedBatches = pooled.aggregateIndexBatches(ids.size(), start -> {
+                var batch = ids.subList(start, Math.min(ids.size(), start + 512));
+                var entities = new ArrayList<String>(batch.size());
+                var tombstones = new ArrayList<String>(batch.size());
+                var indexMetadata = new ArrayList<String>(batch.size());
+                var owners = tenant == null ? null : new ArrayList<String>(batch.size());
+                String ns = metadata.redisNamespace();
+                for (int i = 0; i < batch.size(); i++) {
+                    String id = batch.get(i);
+                    entities.add(keyStrategy.entityKey(ns, id));
+                    tombstones.add(keyStrategy.tombstoneKey(ns, id));
+                    indexMetadata.add(keyStrategy.indexMetaKey(ns, id));
+                    if (owners != null) {
+                        owners.add(keyStrategy.versionKey(ns, id) + ":tenant");
+                    }
+                }
+                return new RedisClientOperations.IndexReadKeys(entities, tombstones, indexMetadata, owners);
+            }, tenant, spec.fieldName(), count);
+            if (pipelinedBatches.isPresent()) {
+                var batches = pipelinedBatches.get();
+                for (int b = 0; b < batches.size(); b++) {
+                    var agg = batches.get(b);
+                    if (count) accumulator.addCount(agg.count());
+                    else for (String value : agg.values()) accumulator.add(indexNumber(value));
+                    if (!count && agg.count() > agg.values().size())
+                        accumulator.addCount(agg.count() - agg.values().size());
+                    if (count && !agg.nullCandidates().isEmpty()) {
+                        int batchStart = b * 512;
+                        var batch = ids.subList(batchStart, Math.min(ids.size(), batchStart + 512));
+                        var ambiguous = new ArrayList<String>(agg.nullCandidates().size());
+                        for (int idx : agg.nullCandidates()) ambiguous.add(batch.get(idx));
+                        for (String payload : aggregateLivePayloads(ambiguous, tenant)) {
+                            if (payload == null) continue;
+                            T row = codec.fromRedisValue(payload);
+                            if (!pageCacheManager.shouldServeCachedEntity(row)
+                                    || !queryEvaluator.matches(row, codec, query.rootGroup())) continue;
+                            verifyTenant(row);
+                            if (codec.entityColumnValue(row, spec.fieldName()) != null) accumulator.addCount(1);
+                        }
+                    }
+                }
+                return accumulator.result();
+            }
+        }
         for (int start = 0; start < ids.size(); start += 512) {
             var batch = ids.subList(start, Math.min(ids.size(), start + 512));
             if (indexValues && countOnlyPolicy) {
@@ -2696,9 +2782,7 @@ public final class RedisEntityRepository<T, ID>
             }
 
             if (!staleIndexIds.isEmpty()) {
-                for (String staleIndexId : staleIndexIds) {
-                    queryIndexManager.removeById(staleIndexId);
-                }
+                queryIndexManager.removeBatch(staleIndexIds);
                 if (readThroughConfig.mode().queryEnabled()) {
                     List<T> loaded = loadQueryFromSource(querySpec);
                     queryIndexManager.observe(querySpec, loaded.size());
@@ -3441,25 +3525,42 @@ public final class RedisEntityRepository<T, ID>
             throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(metadata.entityName());
         boolean tenantOwnerKnown = patchTenant == null || cachedOwner != null;
         invalidateNear(id);
-        if (updates == null || updates.isEmpty() || updates.size() > metadata.columns().size())
+        Map<String, String> columnTypes = metadata.columnTypes();
+        if (updates == null || updates.isEmpty() || updates.size() > columnTypes.size())
             throw new IllegalArgumentException("PATCH requires a bounded nonempty column set");
-        for (String column : updates.keySet())
-            if (!metadata.columns().contains(column) || column.equals(metadata.idColumn())
-                    || column.equals(metadata.versionColumn()) || column.equals(metadata.deletedColumn()))
+        String idCol = metadata.idColumn();
+        String verCol = metadata.versionColumn();
+        String delCol = metadata.deletedColumn();
+        String tenantCol = metadata.tenantFieldName();
+        LinkedHashMap<String, Object> assignments = null;
+        LinkedHashMap<String, com.reactor.cachedb.core.model.PatchDeltaSpec> deltas = null;
+        for (Map.Entry<String, Object> entry : updates.entrySet()) {
+            String column = entry.getKey();
+            if (!columnTypes.containsKey(column) || column.equals(idCol)
+                    || column.equals(verCol) || column.equals(delCol))
                 throw new IllegalArgumentException("Invalid PATCH column");
-        if (metadata.tenantFieldName() != null && updates.containsKey(metadata.tenantFieldName()))
-            throw new IllegalArgumentException("PATCH cannot change tenant ownership");
-        var assignments = new LinkedHashMap<String, Object>();
-        var deltas = new LinkedHashMap<String, com.reactor.cachedb.core.model.PatchDeltaSpec>();
-        updates.forEach((column, value) -> {
+            if (tenantCol != null && column.equals(tenantCol))
+                throw new IllegalArgumentException("PATCH cannot change tenant ownership");
+            Object value = entry.getValue();
             if (value instanceof com.reactor.cachedb.core.model.PatchDeltaSpec delta) {
                 com.reactor.cachedb.core.crypto.EncryptedStorageChecks.rejectProtectedRole(metadata, column);
                 if (!column.equals(delta.columnName())) throw new IllegalArgumentException("Delta column mismatch");
+                if (deltas == null) deltas = LinkedHashMap.newLinkedHashMap(updates.size());
                 deltas.put(column, delta);
-            } else assignments.put(column, value);
-        });
-        Map<String, Object> normalizedAssignments = codec.normalizePatchColumns(assignments);
-        if (!normalizedAssignments.keySet().equals(assignments.keySet())) throw new IllegalArgumentException("Codec changed PATCH column membership");
+            } else {
+                if (assignments == null) assignments = LinkedHashMap.newLinkedHashMap(updates.size());
+                assignments.put(column, value);
+            }
+        }
+        Map<String, Object> normalizedAssignments;
+        if (assignments == null) {
+            normalizedAssignments = Map.of();
+        } else {
+            normalizedAssignments = codec.normalizePatchColumns(assignments);
+            if (!normalizedAssignments.keySet().equals(assignments.keySet()))
+                throw new IllegalArgumentException("Codec changed PATCH column membership");
+        }
+        boolean hasDeltas = deltas != null && !deltas.isEmpty();
         if (!functionExecutor.enabled()) throw new IllegalStateException("PATCH requires atomic Redis Functions");
         var settings = mutationConfig;
         producerGuard.applyBackpressure();
@@ -3483,7 +3584,7 @@ public final class RedisEntityRepository<T, ID>
                 throw new com.reactor.cachedb.core.repository.HotUpdateUnavailableException(
                         com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata) ? null : id);
             }
-            if (!hot && !deltas.isEmpty()) {
+            if (!hot && hasDeltas) {
                 if (nullOnHotUnavailable) return null;
                 throw new com.reactor.cachedb.core.repository.HotUpdateUnavailableException(
                         com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata) ? null : id);
@@ -3524,24 +3625,43 @@ public final class RedisEntityRepository<T, ID>
             String payload = "";
             boolean admitted = false;
             CachePolicy policy = effectiveCachePolicy();
-            var delta = new LinkedHashMap<>(normalizedAssignments);
+            Map<String, Object> delta = normalizedAssignments;
             if (hot) {
                 T previousEntity = codec.fromRedisValue(values.get(0));
                 verifyTenant(previousEntity);
-                fullColumns = new LinkedHashMap<>(codec.toColumns(previousEntity));
-                for (var entry : deltas.entrySet()) delta.put(entry.getKey(), applyNumericDelta(id, entry.getValue(), fullColumns.get(entry.getKey())));
-                delta = new LinkedHashMap<>(codec.normalizePatchColumns(delta));
+                Map<String, Object> prevCols = codec.toColumns(previousEntity);
+                fullColumns = prevCols instanceof LinkedHashMap<String, Object> lhm ? lhm : new LinkedHashMap<>(prevCols);
+                if (hasDeltas) {
+                    var deltaInput = LinkedHashMap.<String, Object>newLinkedHashMap(deltas.size());
+                    for (var entry : deltas.entrySet()) {
+                        deltaInput.put(entry.getKey(), applyNumericDelta(id, entry.getValue(), fullColumns.get(entry.getKey())));
+                    }
+                    Map<String, Object> normalizedDeltas = codec.normalizePatchColumns(deltaInput);
+                    if (normalizedAssignments.isEmpty()) {
+                        delta = normalizedDeltas;
+                    } else {
+                        var combined = LinkedHashMap.<String, Object>newLinkedHashMap(
+                                normalizedAssignments.size() + normalizedDeltas.size());
+                        combined.putAll(normalizedAssignments);
+                        combined.putAll(normalizedDeltas);
+                        delta = combined;
+                    }
+                }
                 fullColumns.putAll(delta);
                 queryIndexManager.validateCompositeValues(fullColumns);
                 merged = codec.fromLogicalColumns(fullColumns);
                 payload = codec.toRedisValue(merged);
                 admitted = shouldCacheEntity(id, fullColumns, CacheAdmissionSource.WRITE, policy, estimatePayloadBytes(payload));
             }
-            Map<String, Object> columns = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata)
-                    ? (hot ? codec.toQueuedColumns(merged, delta)
-                            : codec.toQueuedPatchColumns(String.valueOf(id), patchTenant, delta))
-                    : new LinkedHashMap<>(delta);
-            columns.put(metadata.idColumn(), id);
+            Map<String, Object> columns;
+            if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata)) {
+                columns = hot ? codec.toQueuedColumns(merged, delta)
+                        : codec.toQueuedPatchColumns(String.valueOf(id), patchTenant, delta);
+            } else {
+                columns = LinkedHashMap.newLinkedHashMap(delta.size() + 1);
+                columns.putAll(delta);
+            }
+            columns.put(idCol, id);
             if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata))
                 com.reactor.cachedb.core.crypto.EncryptedStorageChecks.preparedBytes(0, payload, columns);
             if (!tenantOwnerKnown) { claimVerifiedTenantOwner(id); tenantOwnerKnown = true; }

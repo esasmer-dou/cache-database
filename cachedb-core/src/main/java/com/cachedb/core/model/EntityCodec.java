@@ -36,6 +36,13 @@ public interface EntityCodec<T> {
         return fromRedisValue(wire == null ? null : new String(wire, StandardCharsets.UTF_8));
     }
 
+    /** Direct binary wire deserialization from a slice without intermediate byte[] copy. */
+    default T fromWireBytes(byte[] wire, int offset, int length) {
+        if (wire == null) return fromWireBytes(null);
+        if (offset == 0 && length == wire.length) return fromWireBytes(wire);
+        return fromWireBytes(java.util.Arrays.copyOfRange(wire, offset, offset + length));
+    }
+
     /**
      * Combined Redis wire + write-behind queue encoding so encrypted entities perform AES-GCM
      * encryption once per write instead of encrypting separately for Redis and the queue.

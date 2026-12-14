@@ -35,6 +35,29 @@ public final class RedisProtectedPointReads<T, ID> {
 
     private static final int MAX_ROWS = 128;
     private static final long MAX_RESULT_BYTES = 8L * 1024 * 1024;
+    private static final int BATCH_POINT_CHUNK = 64;
+    private static final String POINT_BATCH = """
+        local n=tonumber(ARGV[3])
+        local out={}
+        for j=0,n-1 do
+          local base=3+j*4
+          if j>0 and redis.call('GET',KEYS[base+3])~=ARGV[2] then
+            return redis.error_reply('TENANT_GENERATION_REJECTED')
+          end
+          for k=0,2 do
+            local kind=redis.call('TYPE',KEYS[base+k]).ok
+            if kind~='none' and kind~='string' then return redis.error_reply('PROTECTED_READ_SCHEMA') end
+          end
+          if redis.call('STRLEN',KEYS[base])>1048576 or redis.call('STRLEN',KEYS[base+1])>19
+            or redis.call('STRLEN',KEYS[base+2])>19 then return redis.error_reply('PROTECTED_READ_LIMIT') end
+          out[#out+1]=redis.call('GET',KEYS[base]) or false
+          out[#out+1]=redis.call('GET',KEYS[base+1]) or false
+          out[#out+1]=redis.call('GET',KEYS[base+2]) or false
+          out[#out+1]=tostring(redis.call('PTTL',KEYS[base]))
+        end
+        return out
+        """;
+
     private static final String POINT = """
         for i=3,5 do
           local kind=redis.call('TYPE',KEYS[i]).ok
@@ -96,12 +119,152 @@ public final class RedisProtectedPointReads<T, ID> {
         try (var ticket = fence.begin(key(tenant))) {
             var rows = new ArrayList<T>(ids.size());
             Budget budget = new Budget();
-            for (ID id : ids) {
-                // Preserve findAll's hot-only semantics and duplicate order.
-                HotLookup<T> row = resolve(ticket, tenant, id, minimumVersion.applyAsLong(id), false, budget);
-                if (row.isHit()) rows.add(row.value());
+            if (!fence.supportsBatchPointRead() || ids.size() <= 1) {
+                for (ID id : ids) {
+                    // Preserve findAll's hot-only semantics and duplicate order.
+                    HotLookup<T> row = resolve(ticket, tenant, id, minimumVersion.applyAsLong(id), false, budget);
+                    if (row.isHit()) rows.add(row.value());
+                }
+                return ticket.complete(List.copyOf(rows));
             }
+            resolveBatchedFindAll(ticket, tenant, ids, minimumVersion, budget, rows);
             return ticket.complete(List.copyOf(rows));
+        }
+    }
+
+    private void resolveBatchedFindAll(
+            RedisTenantReadFence.Ticket ticket,
+            String tenant,
+            List<ID> ids,
+            ToLongFunction<ID> minimumVersion,
+            Budget budget,
+            List<T> rows) {
+        int count = ids.size();
+        long[] minVersions = new long[count];
+        String[] identities = new String[count];
+        @SuppressWarnings("unchecked")
+        HotLookup<T>[] resolved = new HotLookup[count];
+        java.util.LinkedHashMap<String, Integer> uniqueMissIndex = new java.util.LinkedHashMap<>();
+        ArrayList<ID> missIds = new ArrayList<>();
+        ArrayList<String> missIdentities = new ArrayList<>();
+        ArrayList<RedisNearCacheCoordinator.Store.Stamp> missStamps = l1 == null ? null : new ArrayList<>();
+        long startedAt = System.nanoTime();
+
+        for (int i = 0; i < count; i++) {
+            ID id = ids.get(i);
+            long minVer = minimumVersion.applyAsLong(id);
+            if (id == null || minVer < 0) throw rejected(ProtectionException.Code.INVALID_REQUEST);
+            String identity = String.valueOf(id);
+            if (identity.length() > 1024) throw rejected(ProtectionException.Code.INVALID_REQUEST);
+            minVersions[i] = minVer;
+            identities[i] = identity;
+            if (l1 != null) {
+                var cached = fence.lookup(ticket, l1, identity, minVer);
+                if (cached != null) {
+                    budget.charge(cached.payload());
+                    T row = ticket.compute(() -> codec.fromRedisValue(cached.payload()));
+                    ticket.compute(() -> { verifyTenant(tenant, row); return null; });
+                    if (!Objects.equals(id, ticket.compute(() -> metadata.idAccessor().apply(row))))
+                        throw rejected(ProtectionException.Code.GENERATION_MISMATCH);
+                    resolved[i] = ticket.compute(() -> policy.test(row)) ? HotLookup.hit(row) : HotLookup.outsidePolicy();
+                    continue;
+                }
+            }
+            if (!uniqueMissIndex.containsKey(identity)) {
+                uniqueMissIndex.put(identity, missIds.size());
+                missIds.add(id);
+                missIdentities.add(identity);
+                if (missStamps != null) missStamps.add(l1.capture(identity));
+            }
+        }
+
+        if (!missIds.isEmpty()) {
+            String ns = metadata.redisNamespace();
+            int missCount = missIds.size();
+            String[] missPayloads = new String[missCount];
+            String[] missTombstones = new String[missCount];
+            String[] missVersions = new String[missCount];
+            long[] missTtls = new long[missCount];
+            for (int base = 0; base < missCount; base += BATCH_POINT_CHUNK) {
+                int end = Math.min(missCount, base + BATCH_POINT_CHUNK);
+                int chunkSize = end - base;
+                ArrayList<String> batchKeys = new ArrayList<>(chunkSize * 4);
+                String firstOwner = keys.versionKey(ns, missIds.get(base)) + ":tenant";
+                for (int j = base; j < end; j++) {
+                    ID mid = missIds.get(j);
+                    batchKeys.add(keys.entityKey(ns, mid));
+                    batchKeys.add(keys.tombstoneKey(ns, mid));
+                    batchKeys.add(keys.versionKey(ns, mid));
+                    batchKeys.add(keys.versionKey(ns, mid) + ":tenant");
+                }
+                var plan = new RedisTenantReadFence.Publication(
+                        ticket.generation(), firstOwner, tenant, POINT_BATCH,
+                        batchKeys, List.of(Integer.toString(chunkSize)));
+                Object reply = ticket.publish(plan);
+                if (!(reply instanceof List<?> values) || values.size() != chunkSize * 4)
+                    throw rejected(ProtectionException.Code.INCOMPLETE_INVENTORY);
+                for (int j = 0; j < chunkSize; j++) {
+                    int off = j * 4;
+                    missPayloads[base + j] = text(values.get(off));
+                    missTombstones[base + j] = text(values.get(off + 1));
+                    missVersions[base + j] = text(values.get(off + 2));
+                    missTtls[base + j] = signed(text(values.get(off + 3)));
+                }
+            }
+            @SuppressWarnings("unchecked")
+            T[] decodedEntities = (T[]) new Object[missCount];
+            boolean[] decodedEvaluated = new boolean[missCount];
+            boolean[] policyAccepted = new boolean[missCount];
+            for (int i = 0; i < count; i++) {
+                if (resolved[i] != null) {
+                    if (resolved[i].isHit()) rows.add(resolved[i].value());
+                    continue;
+                }
+                int m = uniqueMissIndex.get(identities[i]);
+                String payload = missPayloads[m];
+                String tombstone = missTombstones[m];
+                String version = missVersions[m];
+                long minVer = minVersions[i];
+                if ("0".equals(version)) {
+                    if (payload != null || tombstone != null) throw rejected(ProtectionException.Code.MIGRATION_REQUIRED);
+                    if (minVer > 0) throw rejected(ProtectionException.Code.GENERATION_MISMATCH);
+                    continue;
+                }
+                long observed = version == null ? 0 : positive(version);
+                if (observed < minVer) throw rejected(ProtectionException.Code.GENERATION_MISMATCH);
+                if (tombstone != null) continue;
+                if (payload == null) {
+                    if (minVer > 0) throw rejected(ProtectionException.Code.GENERATION_MISMATCH);
+                    continue;
+                }
+                if (observed <= 0) throw rejected(ProtectionException.Code.MIGRATION_REQUIRED);
+                budget.charge(payload);
+                if (!decodedEvaluated[m]) {
+                    T row = ticket.compute(() -> codec.fromRedisValue(payload));
+                    ticket.compute(() -> { verifyTenant(tenant, row); return null; });
+                    ID expectedId = ids.get(i);
+                    if (!Objects.equals(expectedId, ticket.compute(() -> metadata.idAccessor().apply(row))))
+                        throw rejected(ProtectionException.Code.GENERATION_MISMATCH);
+                    boolean allowed = ticket.compute(() -> policy.test(row));
+                    decodedEntities[m] = row;
+                    policyAccepted[m] = allowed;
+                    decodedEvaluated[m] = true;
+                    if (allowed && l1 != null) {
+                        long ttl = missTtls[m];
+                        if (ttl > 0) ttl = Math.max(0, ttl - (System.nanoTime() - startedAt + 999999L) / 1000000L);
+                        fence.cache(ticket, l1, missIdentities.get(m), payload, ttl, observed, missStamps.get(m));
+                    }
+                }
+                if (policyAccepted[m]) {
+                    rows.add(decodedEntities[m]);
+                }
+            }
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            if (resolved[i] != null && resolved[i].isHit()) {
+                rows.add(resolved[i].value());
+            }
         }
     }
 

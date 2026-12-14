@@ -11,11 +11,28 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class MicrometerCacheObservationRecorder implements CacheObservationRecorder {
     private static final RuntimeException SANITIZED_FAILURE =
             new ObservationFailure();
+    private static final int LOCK_STRIPES = 128;
+    private static final int LOCK_MASK = LOCK_STRIPES - 1;
     private static final KeyValue DB_SYSTEM_REDIS = KeyValue.of("db.system", "redis");
+    private static final KeyValue DB_SYSTEM_POSTGRESQL = KeyValue.of("db.system", "postgresql");
+    private static final KeyValue DB_SYSTEM_MSSQL = KeyValue.of("db.system", "mssql");
+    private static final KeyValue DB_SYSTEM_ORACLE = KeyValue.of("db.system", "oracle");
+    private static final KeyValue DB_SYSTEM_OTHER = KeyValue.of("db.system", "other");
     private static final KeyValue ENTITY_UNKNOWN = KeyValue.of("cachedb.entity", "unknown");
     private static final KeyValue[] OPERATION_TAGS = buildOperationTags();
     private static final KeyValue[] TIER_TAGS = buildTierTags();
     private static final KeyValue[] OUTCOME_TAGS = buildOutcomeTags();
+
+    private static KeyValue dbSystemKeyValue(String normalized) {
+        return switch (normalized) {
+            case "redis" -> DB_SYSTEM_REDIS;
+            case "postgresql" -> DB_SYSTEM_POSTGRESQL;
+            case "mssql" -> DB_SYSTEM_MSSQL;
+            case "oracle" -> DB_SYSTEM_ORACLE;
+            case "other" -> DB_SYSTEM_OTHER;
+            default -> KeyValue.of("db.system", normalized);
+        };
+    }
 
     private static KeyValue[] buildOperationTags() {
         CacheOperation[] values = CacheOperation.values();
@@ -47,8 +64,17 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
     private final ObservationRegistry registry;
     private final CacheObservationTagPolicy tags;
     private final LongAdder instrumentationFailures = new LongAdder();
+    private final ReentrantLock[] scopeLocks = buildScopeLocks();
     private final Map<String, KeyValue> entityTagMap;
     private final Map<String, KeyValue> routeTagMap;
+
+    private static ReentrantLock[] buildScopeLocks() {
+        ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            locks[i] = new ReentrantLock();
+        }
+        return locks;
+    }
 
     private KeyValue entityKeyValue(String entity) {
         if (entity == null || entity.length() > 128) return ENTITY_UNKNOWN;
@@ -95,8 +121,43 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
     private static final class ObservationFailure extends RuntimeException {
         ObservationFailure() { super("CacheDB operation failed", null, false, false); }
     }
+    private static final class ScopeBinding implements Binding {
+        private final ObservationRegistry registry;
+        private final LongAdder instrumentationFailures;
+        private final Observation.Scope previous;
+        private final Observation.Scope nativeScope;
+        private final Thread owner;
+        private boolean released;
+
+        ScopeBinding(
+                ObservationRegistry registry,
+                LongAdder instrumentationFailures,
+                Observation.Scope previous,
+                Observation.Scope nativeScope,
+                Thread owner) {
+            this.registry = registry;
+            this.instrumentationFailures = instrumentationFailures;
+            this.previous = previous;
+            this.nativeScope = nativeScope;
+            this.owner = owner;
+        }
+
+        @Override
+        public void close() {
+            if (released) return;
+            if (owner != Thread.currentThread()) throw new IllegalStateException("Observation binding owner mismatch");
+            released = true;
+            try {
+                nativeScope.close();
+            } catch (RuntimeException instrumentationFailure) {
+                instrumentationFailures.increment();
+                registry.setCurrentObservationScope(previous);
+            }
+        }
+    }
+
     private final class MicrometerScope implements Scope {
-        private final ReentrantLock lock = new ReentrantLock();
+        private final ReentrantLock lock;
         private final CacheMicrometerObservationContext context;
         private Observation observation;
         private boolean started, closed;
@@ -107,7 +168,8 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
         private Tier deepestTier;
 
         MicrometerScope(CacheOperation operation) {
-            context = new CacheMicrometerObservationContext(operation);
+            this.lock = scopeLocks[System.identityHashCode(this) & LOCK_MASK];
+            this.context = new CacheMicrometerObservationContext(operation);
         }
         @Override public void entity(String entity) {
             lock.lock(); try { if (!closed && !started) entityTag = entityKeyValue(entity); } finally { lock.unlock(); }
@@ -126,7 +188,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
             try {
                 if (!closed) {
                     String normalized = CacheObservationTagPolicy.databaseSystem(system);
-                    dbSystemTag = "redis".equals(normalized) ? DB_SYSTEM_REDIS : KeyValue.of("db.system", normalized);
+                    dbSystemTag = dbSystemKeyValue(normalized);
                     if (started) context.addLowCardinalityKeyValue(dbSystemTag);
                 }
             } finally { lock.unlock(); }
@@ -222,20 +284,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                 if (closed) return NoOpCacheObservationRecorder.BINDING;
                 ensureStarted();
                 Observation.Scope nativeScope = observation.openScope();
-                Thread owner = Thread.currentThread();
-                return new Binding() {
-                    private boolean released;
-                    @Override public void close() {
-                        if (released) return;
-                        if (owner != Thread.currentThread()) throw new IllegalStateException("Observation binding owner mismatch");
-                        released = true;
-                        try { nativeScope.close(); }
-                        catch (RuntimeException instrumentationFailure) {
-                            instrumentationFailures.increment();
-                            registry.setCurrentObservationScope(previous);
-                        }
-                    }
-                };
+                return new ScopeBinding(registry, instrumentationFailures, previous, nativeScope, Thread.currentThread());
             } catch (RuntimeException instrumentationFailure) {
                 instrumentationFailures.increment();
                 registry.setCurrentObservationScope(previous);

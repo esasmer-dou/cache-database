@@ -8,6 +8,9 @@ public final class NumericValues {
     private NumericValues() {}
 
     public static BigDecimal boundedDecimal(Number value) {
+        if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+            return BigDecimal.valueOf(value.longValue());
+        }
         if (value instanceof BigInteger integer && integer.bitLength() > 3402)
             throw new IllegalArgumentException("Numeric precision exceeds 1024 digits");
         BigDecimal decimal = value instanceof BigDecimal exact ? exact : new BigDecimal(value.toString());

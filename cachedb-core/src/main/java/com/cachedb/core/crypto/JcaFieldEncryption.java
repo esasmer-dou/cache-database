@@ -44,11 +44,21 @@ public final class JcaFieldEncryption {
         final SecureRandom random;
         final byte[] nonce = new byte[NONCE_BYTES];
         final byte[] scratch = new byte[1024];
+        javax.crypto.SecretKey lastMacKey;
+        int scratchDirty;
+        boolean nonceDirty;
 
         CryptoSlot() throws GeneralSecurityException {
             this.cipher = Cipher.getInstance("AES/GCM/NoPadding");
             this.mac = Mac.getInstance("HmacSHA256");
             this.random = new SecureRandom();
+        }
+
+        void initMacIfNeeded(javax.crypto.SecretKey key) throws GeneralSecurityException {
+            if (lastMacKey != key) {
+                mac.init(key);
+                lastMacKey = key;
+            }
         }
     }
 
@@ -73,8 +83,14 @@ public final class JcaFieldEncryption {
 
     private void releaseSlot(CryptoSlot slot) {
         if (slot != null) {
-            Arrays.fill(slot.nonce, (byte) 0);
-            Arrays.fill(slot.scratch, (byte) 0);
+            if (slot.nonceDirty) {
+                Arrays.fill(slot.nonce, (byte) 0);
+                slot.nonceDirty = false;
+            }
+            if (slot.scratchDirty > 0) {
+                Arrays.fill(slot.scratch, 0, slot.scratchDirty, (byte) 0);
+                slot.scratchDirty = 0;
+            }
             slotPool.offer(slot);
         }
     }
@@ -99,20 +115,26 @@ public final class JcaFieldEncryption {
             if (byteLength > maxPlaintextBytes(key.keyId())) throw new CacheEncryptionException(FIELD_LIMIT);
             slot = borrowSlot();
             slot.random.nextBytes(slot.nonce);
+            slot.nonceDirty = true;
             byte[] packed = new byte[NONCE_BYTES + byteLength + TAG_BYTES];
             System.arraycopy(slot.nonce, 0, packed, 0, NONCE_BYTES);
             clear = plaintext.getBytes(StandardCharsets.UTF_8);
             slot.cipher.init(Cipher.ENCRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, slot.nonce));
-            CryptoSupport.updateAad(slot.cipher, namespace, id, column, slot.scratch);
+            slot.scratchDirty = Math.max(slot.scratchDirty,
+                    CryptoSupport.updateAad(slot.cipher, namespace, id, column, slot.scratch));
             int written = slot.cipher.doFinal(clear, 0, clear.length, packed, NONCE_BYTES);
             if (written != byteLength + TAG_BYTES) throw new CacheEncryptionException(CRYPTO_FAILURE);
             String keyId = key.keyId();
             int b64Len = (packed.length * 4 + 2) / 3;
-            int totalLen = PREFIX.length() + keyId.length() + 1 + b64Len;
+            int prefixLen = PREFIX.length() + keyId.length() + 1;
+            int totalLen = prefixLen + b64Len;
             if (totalLen > MAX_FIELD_BYTES) throw new CacheEncryptionException(FIELD_LIMIT);
-            StringBuilder envelope = new StringBuilder(totalLen);
-            envelope.append(PREFIX).append(keyId).append(':').append(BASE64URL.encodeToString(packed));
-            return envelope.toString();
+            byte[] out = new byte[totalLen];
+            out[0] = '~'; out[1] = 'E'; out[2] = '1'; out[3] = ':';
+            for (int i = 0; i < keyId.length(); i++) out[4 + i] = (byte) keyId.charAt(i);
+            out[prefixLen - 1] = ':';
+            CryptoSupport.encodeBase64Url(packed, out, prefixLen);
+            return new String(out, StandardCharsets.US_ASCII);
         } catch (GeneralSecurityException | java.security.ProviderException failure) {
             slot = null;
             throw new CacheEncryptionException(CRYPTO_FAILURE);
@@ -145,7 +167,8 @@ public final class JcaFieldEncryption {
             KeyMaterial key = byId(keyRing, keyId);
             slot = borrowSlot();
             slot.cipher.init(Cipher.DECRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, packed, 0, NONCE_BYTES));
-            CryptoSupport.updateAad(slot.cipher, namespace, id, column, slot.scratch);
+            slot.scratchDirty = Math.max(slot.scratchDirty,
+                    CryptoSupport.updateAad(slot.cipher, namespace, id, column, slot.scratch));
             clear = slot.cipher.doFinal(packed, NONCE_BYTES, packed.length - NONCE_BYTES);
             return decodeStrictUtf8(clear);
         } catch (AEADBadTagException failure) {
@@ -189,11 +212,16 @@ public final class JcaFieldEncryption {
         try {
             KeyMaterial key = current(keyRing);
             slot = borrowSlot();
-            slot.mac.init(key.blindIndexKey());
-            CryptoSupport.updateBlindDomain(slot.mac, keyRing, namespace, column, slot.scratch);
-            CryptoSupport.updateMacUtf8(slot.mac, plaintext, slot.scratch);
+            slot.initMacIfNeeded(key.blindIndexKey());
+            slot.scratchDirty = Math.max(slot.scratchDirty,
+                    CryptoSupport.updateBlindDomain(slot.mac, keyRing, namespace, column, slot.scratch));
+            slot.scratchDirty = Math.max(slot.scratchDirty,
+                    CryptoSupport.updateMacUtf8(slot.mac, plaintext, slot.scratch));
             byte[] digest = slot.mac.doFinal();
-            return "~B1:" + BASE64URL.encodeToString(digest);
+            byte[] out = new byte[4 + ((digest.length * 4 + 2) / 3)];
+            out[0] = '~'; out[1] = 'B'; out[2] = '1'; out[3] = ':';
+            CryptoSupport.encodeBase64Url(digest, out, 4);
+            return new String(out, StandardCharsets.US_ASCII);
         } catch (GeneralSecurityException | java.security.ProviderException failure) {
             slot = null;
             throw new CacheEncryptionException(CRYPTO_FAILURE);
@@ -221,7 +249,8 @@ public final class JcaFieldEncryption {
             if (material == null || material.blindIndexKey() == null)
                 throw new CacheEncryptionException(INTENT_KEY_UNAVAILABLE);
             slot = borrowSlot();
-            slot.mac.init(material.blindIndexKey());
+            slot.initMacIfNeeded(material.blindIndexKey());
+            slot.scratchDirty = slot.scratch.length;
             int bytes = intentPart(slot.mac, "cachedb:protected-intent:v1", 0, slot.scratch);
             bytes = intentPart(slot.mac, ring, bytes, slot.scratch);
             bytes = intentPart(slot.mac, namespace, bytes, slot.scratch);
@@ -229,7 +258,11 @@ public final class JcaFieldEncryption {
             intentLength(slot.mac, parts.size(), slot.scratch);
             bytes += 4;
             for (String part : parts) bytes = intentPart(slot.mac, part, bytes, slot.scratch);
-            return "~I1:" + BASE64URL.encodeToString(slot.mac.doFinal());
+            byte[] digest = slot.mac.doFinal();
+            byte[] out = new byte[4 + ((digest.length * 4 + 2) / 3)];
+            out[0] = '~'; out[1] = 'I'; out[2] = '1'; out[3] = ':';
+            CryptoSupport.encodeBase64Url(digest, out, 4);
+            return new String(out, StandardCharsets.US_ASCII);
         } catch (CacheEncryptionException safe) { throw safe; }
         catch (GeneralSecurityException | java.security.ProviderException unsafe) {
             slot = null;

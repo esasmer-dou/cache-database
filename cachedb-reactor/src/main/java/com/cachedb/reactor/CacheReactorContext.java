@@ -16,10 +16,15 @@ public final class CacheReactorContext {
     static <V> CompletableFuture<V> call(ContextView context, Supplier<CompletableFuture<V>> operation) {
         String tenant = string(context, TENANT);
         String token = string(context, CAUSAL_TOKEN);
-        // withToken merges; start from an empty causal scope, not a possibly foreign ambient one.
-        try (var emptyTenant = CacheTenantContext.empty();
-                var emptyCausal = CacheCausalContext.empty();
-                var appliedTenant = tenant == null ? null : CacheTenantContext.withTenant(tenant);
+        boolean ambientTenantActive = CacheTenantContext.currentTenant().isPresent() || CacheTenantContext.isAdministrative();
+        boolean ambientCausalActive = CacheCausalContext.hasRequirements();
+        if (tenant == null && token == null && !ambientTenantActive && !ambientCausalActive) {
+            return Objects.requireNonNull(operation.get(), "async repository returned null future");
+        }
+        // withTenant already replaces ambient tenant and clears administrative authority.
+        try (var tenantScope = tenant != null ? CacheTenantContext.withTenant(tenant)
+                : (ambientTenantActive ? CacheTenantContext.empty() : null);
+                var emptyCausal = ambientCausalActive ? CacheCausalContext.empty() : null;
                 var appliedCausal = token == null ? null : CacheCausalContext.withToken(token)) {
             return Objects.requireNonNull(operation.get(), "async repository returned null future");
         }

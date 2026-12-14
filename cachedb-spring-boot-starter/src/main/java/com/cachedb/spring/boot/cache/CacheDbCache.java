@@ -48,6 +48,12 @@ public final class CacheDbCache implements Cache {
     @Override public ValueWrapper get(Object key) {
         var scope = scope();
         String encoded = CacheDbCacheKeys.encode(key);
+        // Pure in-memory L1 hit bypasses the Redis concurrency semaphore and lambda allocation.
+        Lookup nearHit = local(scope, encoded);
+        if (nearHit != null) {
+            try { return wrapper(nearHit.payload, nearHit.nearEntry); }
+            catch (RuntimeException failure) { failures.increment(); throw failure; }
+        }
         return operation(() -> {
             Lookup lookup = read(scope, encoded);
             return wrapper(lookup.payload, lookup.nearEntry);
@@ -66,13 +72,20 @@ public final class CacheDbCache implements Cache {
         Objects.requireNonNull(valueLoader, "valueLoader");
         var scope = scope();
         String encoded = CacheDbCacheKeys.encode(key);
-        Callable<T> contextual = CacheCausalContext.wrap(CacheTenantContext.wrapCallable(valueLoader));
-        Lookup hit = operation(() -> local(scope, encoded));
-        if (hit != null) return operation(() -> decoded(hit.payload, hit.nearEntry));
+        // Check L1 before wrapping valueLoader in tenant/causal lambdas or acquiring the Redis semaphore.
+        Lookup hit = local(scope, encoded);
+        if (hit != null) {
+            try { return decoded(hit.payload, hit.nearEntry); }
+            catch (RuntimeException failure) { failures.increment(); throw failure; }
+        }
         // Register before Redis so a delayed miss can consume an already-finished concurrent load.
         try (var call = manager.enterLoad(scope.stem() + ":" + encoded)) {
             Lookup initial = operation(() -> read(scope, encoded));
-            if (initial.payload != null) return operation(() -> decoded(initial.payload));
+            if (initial.payload != null) {
+                try { return decoded(initial.payload, initial.nearEntry); }
+                catch (RuntimeException failure) { failures.increment(); throw failure; }
+            }
+            Callable<T> contextual = CacheCausalContext.wrap(CacheTenantContext.wrapCallable(valueLoader));
             String payload = call.load(initial.state.nearKey(scope, encoded), () -> operation(() -> {
                 // Only the local cache is rechecked; no second Redis miss is issued.
                 Lookup local = local(scope, encoded);
@@ -95,7 +108,8 @@ public final class CacheDbCache implements Cache {
                     return wire;
                 } finally { invalidateLocal(scope, encoded); }
             }));
-            return operation(() -> decoded(payload));
+            try { return decoded(payload); }
+            catch (RuntimeException failure) { failures.increment(); throw failure; }
         }
     }
 

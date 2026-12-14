@@ -430,7 +430,12 @@ public final class RedisReencryptionRunner<T, ID> {
                     T entity = c.ticket.compute(() -> codec.fromRedisValue(text(read.get(1))));
                     if (!tenant.equals(metadata.extractTenantId(entity))
                             || !id.equals(String.valueOf(metadata.idAccessor().apply(entity)))) throw fail(Code.UNBOUND_MAPPING);
-                    replacement = c.ticket.compute(() -> codec.toRedisValue(entity));
+                    String beforePayload = before;
+                    replacement = c.ticket.compute(() ->
+                            beforePayload.startsWith("~B2:") && codec.binaryWireCodec()
+                                    && !(codec instanceof com.reactor.cachedb.core.codec.PayloadEntityCodec<?>)
+                                    ? codec.toBinaryRedisValue(entity)
+                                    : codec.toRedisValue(entity));
                     long oldBytes = Utf8Length.of(before), newBytes = Utf8Length.of(replacement);
                     if (newBytes > MAX_PAYLOAD || replacement.isEmpty()) throw fail(Code.INPUT_LIMIT);
                     T roundTrip = codec.fromRedisValue(replacement);

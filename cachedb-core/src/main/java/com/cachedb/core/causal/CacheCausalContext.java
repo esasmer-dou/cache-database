@@ -133,7 +133,8 @@ public final class CacheCausalContext {
         if (captured.isEmpty()) {
             return () -> {
                 if (CURRENT.get() == null) {
-                    task.run();
+                    try { task.run(); }
+                    finally { if (CURRENT.get() != null) CURRENT.remove(); }
                     return;
                 }
                 Scope scope = bindEmpty();

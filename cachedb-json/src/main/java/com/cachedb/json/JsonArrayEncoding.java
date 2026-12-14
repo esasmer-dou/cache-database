@@ -15,30 +15,34 @@ final class JsonArrayEncoding {
     static <V> String encodeSingle(StreamingJsonCodec<V> codec, JsonCodecLimits limits, V value)
             throws IOException {
         Objects.requireNonNull(value, "value");
-        BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(limits.maxDocumentChars());
         if (codec instanceof GeneratedJsonWriter<?> direct) {
+            // JsonTokenWriter already validates every Unicode surrogate before writing.
+            BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(limits.maxDocumentChars(), true);
             @SuppressWarnings("unchecked")
             GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
             try (var writer = new JsonTokenWriter(bounded, limits)) {
                 generated.writeValue(writer, value, limits);
             }
-        } else {
-            JsonWriter writer = new DepthLimitedWriter(bounded, limits.maxDepth());
-            writer.setStrictness(Strictness.STRICT);
-            writer.setSerializeNulls(true);
-            codec.writeValue(writer, value, limits);
-            writer.flush();
+            return bounded.finishString();
         }
+        BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(limits.maxDocumentChars(), false);
+        JsonWriter writer = new DepthLimitedWriter(bounded, limits.maxDepth());
+        writer.setStrictness(Strictness.STRICT);
+        writer.setSerializeNulls(true);
+        codec.writeValue(writer, value, limits);
+        writer.flush();
         return bounded.finishString();
     }
 
     private static final class BoundedStringBuilderWriter extends Writer {
         private final StringBuilder sb = new StringBuilder(128);
         private final int maxChars;
+        private final boolean prevalidatedSurrogates;
         private char highSurrogate;
 
-        BoundedStringBuilderWriter(int maxChars) {
+        BoundedStringBuilderWriter(int maxChars, boolean prevalidatedSurrogates) {
             this.maxChars = maxChars;
+            this.prevalidatedSurrogates = prevalidatedSurrogates;
         }
 
         private void account(int length) throws IOException {
@@ -52,6 +56,10 @@ final class JsonArrayEncoding {
             Objects.checkFromIndexSize(offset, length, text.length());
             account(length);
             int end = offset + length;
+            if (prevalidatedSurrogates) {
+                sb.append(text, offset, end);
+                return;
+            }
             if (highSurrogate == 0) {
                 boolean clean = true;
                 for (int i = offset; i < end; i++) {
@@ -74,6 +82,10 @@ final class JsonArrayEncoding {
         public void write(char[] data, int offset, int length) throws IOException {
             Objects.checkFromIndexSize(offset, length, data.length);
             account(length);
+            if (prevalidatedSurrogates) {
+                sb.append(data, offset, length);
+                return;
+            }
             int end = offset + length;
             if (highSurrogate == 0) {
                 boolean clean = true;
@@ -96,6 +108,10 @@ final class JsonArrayEncoding {
         @Override
         public void write(int ch) throws IOException {
             account(1);
+            if (prevalidatedSurrogates) {
+                sb.append((char) ch);
+                return;
+            }
             appendSanitized((char) ch);
         }
 

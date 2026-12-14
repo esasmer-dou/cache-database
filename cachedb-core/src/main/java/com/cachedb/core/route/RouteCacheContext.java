@@ -17,6 +17,16 @@ public final class RouteCacheContext {
     public static void runWithContract(RouteCacheContract contract, Runnable runnable) {
         Objects.requireNonNull(runnable, "runnable");
         RouteCacheContract previous = CURRENT_CONTRACT.get();
+        if (contract == previous) {
+            try {
+                runnable.run();
+            } finally {
+                if (CURRENT_CONTRACT.get() != previous) {
+                    restore(previous);
+                }
+            }
+            return;
+        }
         if (contract == null) {
             CURRENT_CONTRACT.remove();
         } else {
@@ -32,6 +42,15 @@ public final class RouteCacheContext {
     public static <T> T supplyWithContract(RouteCacheContract contract, Supplier<T> supplier) {
         Objects.requireNonNull(supplier, "supplier");
         RouteCacheContract previous = CURRENT_CONTRACT.get();
+        if (contract == previous) {
+            try {
+                return supplier.get();
+            } finally {
+                if (CURRENT_CONTRACT.get() != previous) {
+                    restore(previous);
+                }
+            }
+        }
         if (contract == null) {
             CURRENT_CONTRACT.remove();
         } else {

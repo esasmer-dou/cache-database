@@ -34,16 +34,32 @@ public final class KeysetPagination {
         QuerySpec normalized = base == null ? DEFAULT_BASE : base;
         WindowRequest window = request == null ? WindowRequest.first(Math.min(100, normalized.limit())) : request;
         requireStableSorts(stableSorts);
-        QuerySpec result = normalized.orderBy(stableSorts).limitTo(window.queryLimit());
         if (window.after() == null) {
-            return result;
+            return normalized.orderBy(stableSorts).limitTo(window.queryLimit());
         }
         Map<String, Object> cursor = routeName == null
                 ? WindowCursor.decode(window.after())
                 : WindowCursor.decode(window.after(), cursorContract(routeName, scope, stableSorts));
+        return applyDecoded(normalized, window.limit(), stableSorts, cursor);
+    }
+
+    /** Applies already-decoded keyset cursor values without re-encoding and re-decoding the token. */
+    public static QuerySpec applyDecoded(
+            QuerySpec base,
+            int limit,
+            List<QuerySort> stableSorts,
+            Map<String, Object> decodedCursor
+    ) {
+        QuerySpec normalized = base == null ? DEFAULT_BASE : base;
+        WindowRequest window = WindowRequest.of(limit, null);
+        requireStableSorts(stableSorts);
+        QuerySpec result = normalized.orderBy(stableSorts).limitTo(window.queryLimit());
+        if (decodedCursor == null) {
+            return result;
+        }
         ArrayList<Object> orderedValues = new ArrayList<>(stableSorts.size());
         for (QuerySort sort : stableSorts) {
-            orderedValues.add(requiredCursorValue(cursor, sort.column()));
+            orderedValues.add(requiredCursorValue(decodedCursor, sort.column()));
         }
         ArrayList<QueryNode> alternatives = new ArrayList<>(stableSorts.size());
         for (int current = 0; current < stableSorts.size(); current++) {

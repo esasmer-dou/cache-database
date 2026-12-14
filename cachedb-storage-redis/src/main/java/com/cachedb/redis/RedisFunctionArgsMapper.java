@@ -24,12 +24,14 @@ public final class RedisFunctionArgsMapper {
         }
     }
 
+    private static final NearInvalidation EMPTY_NEAR_INVALIDATION = new NearInvalidation("", "");
+
     /** Uses the same live supplier configured for ordinary producers; evaluated once per operation. */
     public NearInvalidation nearInvalidation(String namespace, Object id, CachePolicy policy) {
         java.util.Objects.requireNonNull(policy);
         boolean publish = policy.nearCachePolicy().enabled() && nearInvalidationPublisher.getAsBoolean();
         return publish ? new NearInvalidation(nearInvalidationChannel, RedisNearCacheCoordinator.message(namespace, id))
-                : new NearInvalidation("", "");
+                : EMPTY_NEAR_INVALIDATION;
     }
 
     private boolean appendNearInvalidation(List<String> args, WriteOperation<?, ?> operation, CachePolicy policy) {
@@ -40,6 +42,8 @@ public final class RedisFunctionArgsMapper {
     }
 
     private String nearInvalidationChannel = "cachedb:near-invalidation";
+    private volatile byte[] nearInvalidationChannelBytes =
+            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("cachedb:near-invalidation");
     private volatile boolean compactBinaryStream;
     private volatile boolean compactOrdinalMode;
 
@@ -64,7 +68,9 @@ public final class RedisFunctionArgsMapper {
     }
 
     public RedisFunctionArgsMapper withNearInvalidationChannel(String channel) {
-        nearInvalidationChannel = java.util.Objects.requireNonNull(channel); return this;
+        nearInvalidationChannel = java.util.Objects.requireNonNull(channel);
+        nearInvalidationChannelBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(channel);
+        return this;
     }
     private final com.reactor.cachedb.core.trace.TraceContextPropagator trace;
     public RedisFunctionArgsMapper() { this(com.reactor.cachedb.core.trace.TraceContexts.threadLocal()); }
@@ -276,7 +282,7 @@ public final class RedisFunctionArgsMapper {
             String encodedTrace = traceMeta.isEmpty()
                     ? ""
                     : com.reactor.cachedb.core.trace.TraceMetadataCodec.encode(traceMeta);
-            String packed = RedisCompactStreamCodec.encodeForFcall(operation, encodedTrace, compactOrdinalMode);
+            byte[] packedBytes = RedisCompactStreamCodec.encodeBytesForFcall(operation, encodedTrace, compactOrdinalMode);
             List<byte[]> args = new ArrayList<>(30);
             args.add(rawPayload == null ? RedisBinaryKeyPrefixes.EMPTY_BYTES : rawPayload);
             args.add(cacheEntity ? RedisBinaryKeyPrefixes.ONE_BYTES : RedisBinaryKeyPrefixes.ZERO_BYTES);
@@ -300,7 +306,7 @@ public final class RedisFunctionArgsMapper {
             args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
             args.add(RedisBinaryKeyPrefixes.ONE_BYTES);
             args.add(COMPACT_FIELD_BYTES);
-            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(packed));
+            args.add(packedBytes);
             args.add(RedisBinaryKeyPrefixes.encodeLongAscii(expectedVersion));
             args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
             args.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
@@ -309,7 +315,7 @@ public final class RedisFunctionArgsMapper {
             NearInvalidation inv = nearInvalidation(operation.metadata().redisNamespace(), operation.id(), cachePolicy);
             boolean publish = !inv.channel().isEmpty();
             if (publish) {
-                args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.channel()));
+                args.add(nearInvalidationChannelBytes);
                 args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.message()));
             }
             String tenant = RedisTenantWriteGuard.tenant(operation);
@@ -397,7 +403,7 @@ public final class RedisFunctionArgsMapper {
         NearInvalidation inv = nearInvalidation(operation.metadata().redisNamespace(), operation.id(), cachePolicy);
         boolean publish = !inv.channel().isEmpty();
         if (publish) {
-            args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.channel()));
+            args.add(nearInvalidationChannelBytes);
             args.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(inv.message()));
         }
         String tenant = RedisTenantWriteGuard.tenant(operation);

@@ -21,15 +21,28 @@ import java.util.function.Function;
  */
 public final class ProjectionSchema<P> implements ProjectionCodec<P> {
 
+    public interface DirectBinaryCodec<P> {
+        byte[] toWireBytes(P projection);
+        P fromWireBytes(byte[] wire, int offset, int length);
+        String toBinaryRedisValue(P projection);
+        P fromBinaryRedisValue(String encoded);
+        Object columnValue(P projection, String columnName);
+    }
+
     private final List<Column<P, ?>> columns;
     private final List<String> columnNames;
     private final Function<ProjectionRow, P> decoder;
     private final Map<String, Integer> positions;
+    private final DirectBinaryCodec<P> directCodec;
 
-    private ProjectionSchema(List<Column<P, ?>> columns, Function<ProjectionRow, P> decoder) {
+    private ProjectionSchema(
+            List<Column<P, ?>> columns,
+            Function<ProjectionRow, P> decoder,
+            DirectBinaryCodec<P> directCodec) {
         this.columns = List.copyOf(columns);
         this.columnNames = columns.stream().map(Column::name).toList();
         this.decoder = decoder;
+        this.directCodec = directCodec;
         Map<String, Integer> indexes = LinkedHashMap.newLinkedHashMap(columns.size());
         for (int i = 0; i < columns.size(); i++) indexes.put(columns.get(i).name(), i);
         this.positions = Map.copyOf(indexes);
@@ -47,6 +60,9 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
     @Override
     public byte[] toWireBytes(P projection) {
         Objects.requireNonNull(projection, "projection");
+        if (directCodec != null) {
+            return directCodec.toWireBytes(projection);
+        }
         int count = columns.size();
         BinaryPayloadCodec.Writer writer = BinaryPayloadCodec.writer(count, count * 16);
         for (int i = 0; i < count; i++) {
@@ -60,13 +76,22 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
 
     @Override
     public P fromWireBytes(byte[] wire) {
-        if (wire == null || wire.length < 3
-                || wire[0] != BinaryPayloadCodec.MAGIC_0
-                || wire[1] != BinaryPayloadCodec.VERSION_2) {
-            return fromRedisValue(wire == null ? null : new String(wire, java.nio.charset.StandardCharsets.UTF_8));
+        return fromWireBytes(wire, 0, wire == null ? 0 : wire.length);
+    }
+
+    @Override
+    public P fromWireBytes(byte[] wire, int offset, int length) {
+        if (directCodec != null && BinaryPayloadCodec.isTypedBinaryFrame(wire, offset, length)) {
+            return directCodec.fromWireBytes(wire, offset, length);
+        }
+        if (wire == null || offset < 0 || length < 3 || offset + length > wire.length
+                || wire[offset] != BinaryPayloadCodec.MAGIC_0
+                || wire[offset + 1] != BinaryPayloadCodec.VERSION_2) {
+            return fromRedisValue(wire == null ? null
+                    : new String(wire, offset, length, java.nio.charset.StandardCharsets.UTF_8));
         }
         int count = columns.size();
-        BinaryPayloadCodec.Reader reader = BinaryPayloadCodec.reader(wire, count);
+        BinaryPayloadCodec.Reader reader = BinaryPayloadCodec.reader(wire, offset, length, count);
         String[] values = new String[count];
         boolean[] present = new boolean[count];
         java.util.Arrays.fill(present, true);
@@ -82,6 +107,9 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
     @Override
     public String toBinaryRedisValue(P projection) {
         Objects.requireNonNull(projection, "projection");
+        if (directCodec != null) {
+            return directCodec.toBinaryRedisValue(projection);
+        }
         int count = columns.size();
         BinaryPayloadCodec.StringWriter writer = BinaryPayloadCodec.stringWriter(count, count * 16);
         for (int i = 0; i < count; i++) {
@@ -95,6 +123,9 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
 
     @Override
     public P fromBinaryRedisValue(String encoded) {
+        if (directCodec != null && BinaryPayloadCodec.isTypedBinaryString(encoded)) {
+            return directCodec.fromBinaryRedisValue(encoded);
+        }
         int count = columns.size();
         BinaryPayloadCodec.StringReader reader = BinaryPayloadCodec.stringReader(encoded, count);
         String[] values = new String[count];
@@ -121,7 +152,7 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
 
     @Override
     public P fromRedisValue(String encoded) {
-        if (BinaryPayloadCodec.isBinaryString(encoded)) {
+        if (BinaryPayloadCodec.isTypedBinaryString(encoded) || BinaryPayloadCodec.isBinaryString(encoded)) {
             return fromBinaryRedisValue(encoded);
         }
         String[] values = new String[columns.size()];
@@ -152,6 +183,9 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
     public Object columnValue(P projection, String columnName) {
         Objects.requireNonNull(projection, "projection");
         if (columnName == null) return null;
+        if (directCodec != null) {
+            return directCodec.columnValue(projection, columnName);
+        }
         Integer pos = positions.get(columnName);
         return pos == null ? null : columns.get(pos).rawValue(projection);
     }
@@ -196,6 +230,7 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
     public static final class Builder<P> {
         private final ArrayList<Column<P, ?>> columns = new ArrayList<>();
         private Function<ProjectionRow, P> decoder;
+        private DirectBinaryCodec<P> directCodec;
 
         public <V> Builder<P> column(
                 String name,
@@ -269,6 +304,11 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
             return this;
         }
 
+        public Builder<P> directBinaryCodec(DirectBinaryCodec<P> directCodec) {
+            this.directCodec = Objects.requireNonNull(directCodec, "directCodec");
+            return this;
+        }
+
         public ProjectionSchema<P> build() {
             if (columns.isEmpty()) {
                 throw new IllegalStateException("Projection schema requires at least one column");
@@ -276,7 +316,7 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
             if (decoder == null) {
                 throw new IllegalStateException("Projection schema requires decodeWith(...)");
             }
-            return new ProjectionSchema<>(columns, decoder);
+            return new ProjectionSchema<>(columns, decoder, directCodec);
         }
     }
 }

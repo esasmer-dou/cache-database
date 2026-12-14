@@ -2,10 +2,20 @@ package com.reactor.cachedb.core.query;
 
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public final class QueryEvaluator {
+    private static final int IN_CACHE_SLOTS = 16;
+    private static final int IN_CACHE_MASK = IN_CACHE_SLOTS - 1;
+    private static final int IN_SET_THRESHOLD = 8;
+
+    private record InLookup(List<?> source, HashSet<Object> set) {}
+
+    private final AtomicReferenceArray<InLookup> inCache = new AtomicReferenceArray<>(IN_CACHE_SLOTS);
 
     public <T> boolean matches(T entity, com.reactor.cachedb.core.model.EntityCodec<T> codec, QueryNode node) {
         if (!codec.directColumnAccess()) return matches(codec.toColumns(entity), node);
@@ -59,16 +69,46 @@ public final class QueryEvaluator {
             case GTE -> compare(left, filter.value()) >= 0;
             case LT -> compare(left, filter.value()) < 0;
             case LTE -> compare(left, filter.value()) <= 0;
-            case IN -> filter.values().contains(left);
-            case CONTAINS ->
-                    left instanceof String stringValue
-                            && filter.value() != null
-                            && stringValue.contains(String.valueOf(filter.value()));
-            case STARTS_WITH ->
-                    left instanceof String stringValue
-                            && filter.value() != null
-                            && stringValue.startsWith(String.valueOf(filter.value()));
+            case IN -> matchesIn(left, filter.values());
+            case CONTAINS -> {
+                if (!(left instanceof String stringValue)) yield false;
+                Object target = filter.value();
+                if (target == null) yield false;
+                yield stringValue.contains(target instanceof String s ? s : String.valueOf(target));
+            }
+            case STARTS_WITH -> {
+                if (!(left instanceof String stringValue)) yield false;
+                Object target = filter.value();
+                if (target == null) yield false;
+                yield stringValue.startsWith(target instanceof String s ? s : String.valueOf(target));
+            }
         };
+    }
+
+    private boolean matchesIn(Object left, List<Object> values) {
+        if (values == null || values.isEmpty()) {
+            return false;
+        }
+        int size = values.size();
+        if (size <= IN_SET_THRESHOLD) {
+            for (int i = 0; i < size; i++) {
+                if (Objects.equals(values.get(i), left)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        int slot = System.identityHashCode(values) & IN_CACHE_MASK;
+        InLookup cached = inCache.get(slot);
+        if (cached != null && cached.source == values) {
+            return cached.set.contains(left);
+        }
+        HashSet<Object> set = HashSet.newHashSet(size);
+        for (int i = 0; i < size; i++) {
+            set.add(values.get(i));
+        }
+        inCache.set(slot, new InLookup(values, set));
+        return set.contains(left);
     }
 
     public Comparator<Map<String, Object>> comparator(QuerySort sort) {

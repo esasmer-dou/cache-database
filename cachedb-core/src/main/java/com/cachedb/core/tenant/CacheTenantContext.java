@@ -58,6 +58,10 @@ public final class CacheTenantContext {
         Captured captured = capture();
         Objects.requireNonNull(task);
         return () -> {
+            if (captured == EMPTY && CURRENT.get() == null) {
+                try { return task.get(); }
+                finally { if (CURRENT.get() != null) CURRENT.remove(); }
+            }
             Scope scope = bind(captured);
             try { return task.get(); }
             finally { restore(scope); }
@@ -67,12 +71,21 @@ public final class CacheTenantContext {
         Captured captured = capture();
         Objects.requireNonNull(task);
         return () -> {
+            if (captured == EMPTY && CURRENT.get() == null) {
+                try { return task.call(); }
+                finally { if (CURRENT.get() != null) CURRENT.remove(); }
+            }
             Scope scope = bind(captured);
             try { return task.call(); }
             finally { restore(scope); }
         };
     }
     private static void runCaptured(Captured captured, Runnable task) {
+        if (captured == EMPTY && CURRENT.get() == null) {
+            try { task.run(); }
+            finally { if (CURRENT.get() != null) CURRENT.remove(); }
+            return;
+        }
         Scope scope = bind(captured);
         try { task.run(); }
         finally { restore(scope); }

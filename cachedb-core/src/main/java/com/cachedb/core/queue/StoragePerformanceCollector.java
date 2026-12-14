@@ -9,7 +9,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.LongAccumulator;
 import java.util.concurrent.atomic.LongAdder;
 
 public class StoragePerformanceCollector {
@@ -226,6 +225,10 @@ public class StoragePerformanceCollector {
         if (tag == null || tag.isEmpty()) {
             return "";
         }
+        int len = tag.length();
+        if (tag.charAt(0) > ' ' && tag.charAt(len - 1) > ' ') {
+            return tag;
+        }
         return tag.trim();
     }
 
@@ -235,7 +238,7 @@ public class StoragePerformanceCollector {
 
         private final LongAdder operationCount = new LongAdder();
         private final LongAdder totalMicros = new LongAdder();
-        private final LongAccumulator maxMicros = new LongAccumulator(Math::max, 0L);
+        private final AtomicLong maxMicros = new AtomicLong();
         private final AtomicLong lastMicros = new AtomicLong();
         private final AtomicLong lastObservedAtEpochMillis = new AtomicLong();
         private final AtomicLong sampleIndex = new AtomicLong();
@@ -250,11 +253,16 @@ public class StoragePerformanceCollector {
             long normalized = Math.max(0L, elapsedMicros);
             operationCount.increment();
             totalMicros.add(normalized);
-            if (normalized > maxMicros.get()) {
-                maxMicros.accumulate(normalized);
+            long currentMax = maxMicros.getOpaque();
+            if (normalized > currentMax) {
+                updateMax(normalized, currentMax);
             }
-            lastMicros.setOpaque(normalized);
-            lastObservedAtEpochMillis.setOpaque(nowMillis);
+            if (lastMicros.getOpaque() != normalized) {
+                lastMicros.setOpaque(normalized);
+            }
+            if (lastObservedAtEpochMillis.getOpaque() != nowMillis) {
+                lastObservedAtEpochMillis.setOpaque(nowMillis);
+            }
             int slot;
             if (!ringFull) {
                 long idx = sampleIndex.getAndIncrement();
@@ -266,6 +274,17 @@ public class StoragePerformanceCollector {
                 slot = java.util.concurrent.ThreadLocalRandom.current().nextInt(SAMPLE_LIMIT);
             }
             LONG_ARRAY.setRelease(samples, slot, normalized);
+        }
+
+        private void updateMax(long candidate, long observed) {
+            long current = observed;
+            while (candidate > current) {
+                long witness = maxMicros.compareAndExchangeRelease(current, candidate);
+                if (witness == current) {
+                    return;
+                }
+                current = witness;
+            }
         }
 
         LatencyMetricSnapshot snapshot() {
@@ -302,10 +321,11 @@ public class StoragePerformanceCollector {
         void clear() {
             operationCount.reset();
             totalMicros.reset();
-            maxMicros.reset();
+            maxMicros.set(0L);
             lastMicros.set(0L);
             lastObservedAtEpochMillis.set(0L);
             sampleIndex.set(0L);
+            ringFull = false;
             for (int i = 0; i < SAMPLE_LIMIT; i++) {
                 LONG_ARRAY.setRelease(samples, i, UNSET);
             }
@@ -333,12 +353,18 @@ public class StoragePerformanceCollector {
             } else {
                 rejectedCount.increment();
             }
-            lastObservedAtEpochMillis.setOpaque(System.currentTimeMillis());
+            long nowMillis = System.currentTimeMillis();
+            if (lastObservedAtEpochMillis.getOpaque() != nowMillis) {
+                lastObservedAtEpochMillis.setOpaque(nowMillis);
+            }
         }
 
         void recordEviction(long count) {
             evictedCount.add(Math.max(0L, count));
-            lastObservedAtEpochMillis.setOpaque(System.currentTimeMillis());
+            long nowMillis = System.currentTimeMillis();
+            if (lastObservedAtEpochMillis.getOpaque() != nowMillis) {
+                lastObservedAtEpochMillis.setOpaque(nowMillis);
+            }
         }
 
         CacheAdmissionMetricSnapshot snapshot() {

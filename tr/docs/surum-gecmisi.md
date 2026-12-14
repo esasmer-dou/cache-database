@@ -4,13 +4,14 @@
 
 Yayımlanan tüm CacheDB paketlerine kimlik doğrulaması gerektirmeyen genel Maven deposundan (`https://esasmer-dou.github.io/cache-database/maven2`) ve [GitHub Sürümleri](https://github.com/esasmer-dou/cache-database/releases) sayfasındaki dağıtım arşivlerinden ulaşabilirsiniz.
 
-- **Java 21+ uygulamaları:** **`0.19.x`** sürüm hattını kullanın (güncel sürüm: **[0.19.6](releases/v0.19.6.md)**). Ayrıntılar için [0.19 Geçiş Rehberi](upgrading-to-0.19.md) sayfasına bakın.
+- **Java 21+ uygulamaları:** **`0.19.x`** sürüm hattını kullanın (güncel sürüm: **[0.19.7](releases/v0.19.7.md)**). Ayrıntılar için [0.19 Geçiş Rehberi](upgrading-to-0.19.md) sayfasına bakın.
 - **Java 17 uygulamaları:** `0.18.x` bakım hattındaki **[0.18.1](releases/v0.18.1.md)** sürümünü kullanın.
 
 ## Sürümler
 
 | Sürüm | Tarih | Java | Öne Çıkanlar |
 | --- | --- | --- | --- |
+| **[0.19.7](releases/v0.19.7.md)** | 2026-12-14 | 21+ | Sıfır kopyalı tipli projection codec'leri (-%86,9 heap, 6,7× hızlanma), havuzlu ham ikili sıkıştırma (-%80,7 heap) ve alan şifreleme (3,1×), önek/kelime indeks farkı (-%83,3 komut), ASCII sıfır-tahsisli off-heap L1, 4 liderli çok-kiracılı yazma birleştirme (2,02×), 5–25 ms L1 takibi, Cluster kalıcılık/worker pipeline (50→1 ve 128→1 RTT), tek-RTT Oracle kilidi, tek-plan SQL Server `OPENJSON`, önbellekli PG `COPY` geçici tabloları ve kilitsiz telemetri/Spring Cache |
 | **[0.19.6](releases/v0.19.6.md)** | 2026-12-13 | 21+ | Kompakt `_b` write-behind FCALL (-%76 hash alanı, -%38–53 boyut), çok parçalı SQL batch birleştirme, tek-RTT Cluster toplu tamamlama (128 → 1 RTT), yazmasız asenkron sorgu planlayıcı, skor sınırlı ZSET taraması (-%99,3 öğe), 512 satırlık PG UNNEST/akışlı COPY, tek-RTT toplu `findAllAsync`, toplu aktif küme temizliği (385 → 3 RTT) ve bloklamasız korumalar |
 | **[0.19.5](releases/v0.19.5.md)** | 2026-12-12 | 21+ | Uçtan uca ham `byte[]` ikili Redis aktarımı (-%48 tahsis, +%34–55 RPS), sıfır-GC off-heap halka-slab L1 katmanı (-%99,5 Heap, 2 GiB / 4M kayıt), tek-RTT atomik Lua kiracı kotası (-%83 RTT), adaptif yazma mikro-toplulaştırıcı (-%95,5 TCP RTT), kompakt ikili write-behind stream (-%55,6 boyut), haritasız kabul, O(N) batch çözücü ve sanal thread tampon havuzları |
 | **[0.19.4](releases/v0.19.4.md)** | 2026-11-28 | 21+ | Kilitsiz Copy-On-Write registry, doğrudan JDBC `fromResultSet` okuması, 3× daha yoğun decoded-only L1 yakın önbellek, sıfır-CAS `BinaryPayloadCodec`, sorgu kapsamlı indeks planlama (-%81 RTT), toplu çok-kiracılı guard ve SQL yazıcıları, pipeline write-behind onayları, ikili `SnapshotSpool` ve `ProjectionSchema` null-alan düzeltmesi |

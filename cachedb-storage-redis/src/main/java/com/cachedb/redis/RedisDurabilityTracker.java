@@ -36,14 +36,31 @@ public final class RedisDurabilityTracker {
 
     private static final String ADVANCE_BATCH_SCRIPT =
             """
-            for i = 1, #KEYS do
-                local current = tonumber(redis.call('GET', KEYS[i]) or '0')
-                local candidate = tonumber(ARGV[i])
-                if candidate > current then
-                    redis.call('SET', KEYS[i], tostring(candidate))
+            local total = #KEYS
+            local chunk = 256
+            local pos = 1
+            while pos <= total do
+                local stop = pos + chunk - 1
+                if stop > total then stop = total end
+                local cur = redis.call('MGET', unpack(KEYS, pos, stop))
+                local updates = {}
+                local u = 0
+                for i = pos, stop do
+                    local current = tonumber(cur[i - pos + 1] or '0')
+                    local candidate = tonumber(ARGV[i])
+                    if candidate > current then
+                        u = u + 1
+                        updates[u] = KEYS[i]
+                        u = u + 1
+                        updates[u] = tostring(candidate)
+                    end
                 end
+                if u > 0 then
+                    redis.call('MSET', unpack(updates))
+                end
+                pos = stop + 1
             end
-            return #KEYS
+            return total
             """;
 
     private final RedisClientOperations jedis;
@@ -93,26 +110,52 @@ public final class RedisDurabilityTracker {
             args.add(String.valueOf(version));
         }
         if (jedis.clustered()) {
-            // Each marker is monotonic independently; a pipeline is safe across Cluster slots.
-            boolean useEvalsha = RedisScriptCache.supportsEvalsha(jedis.commands());
-            String sha1 = useEvalsha ? RedisScriptCache.sha1Hex(ADVANCE_SCRIPT) : null;
-            ArrayList<redis.clients.jedis.Response<Object>> responses = new ArrayList<>(keys.size());
-            try (var pipeline = jedis.pipeline()) {
-                for (int i = 0; i < keys.size(); i++) {
-                    responses.add(
-                            useEvalsha
-                                    ? pipeline.evalsha(sha1, List.of(keys.get(i)), List.of(args.get(i)))
-                                    : pipeline.eval(ADVANCE_SCRIPT, List.of(keys.get(i)), List.of(args.get(i))));
-                }
-                pipeline.sync();
+            // Group by Cluster CRC16 slot so same-slot ({namespace}) keys execute in 1 batched MGET/MSET EVALSHA.
+            java.util.LinkedHashMap<Integer, ArrayList<Integer>> bySlot = new java.util.LinkedHashMap<>(4);
+            for (int i = 0; i < keys.size(); i++) {
+                int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys.get(i));
+                bySlot.computeIfAbsent(slot, ignored -> new ArrayList<>()).add(i);
             }
-            if (useEvalsha) {
-                for (int i = 0; i < responses.size(); i++) {
-                    try {
-                        responses.get(i).get();
-                    } catch (redis.clients.jedis.exceptions.JedisNoScriptException
-                            | redis.clients.jedis.exceptions.JedisAccessControlException fallback) {
-                        jedis.eval(ADVANCE_SCRIPT, List.of(keys.get(i)), List.of(args.get(i)));
+            if (bySlot.size() == 1) {
+                jedis.eval(ADVANCE_BATCH_SCRIPT, keys, args);
+            } else {
+                boolean useEvalsha = RedisScriptCache.supportsEvalsha(jedis.commands());
+                String batchSha1 = useEvalsha ? RedisScriptCache.sha1Hex(ADVANCE_BATCH_SCRIPT) : null;
+                String singleSha1 = useEvalsha ? RedisScriptCache.sha1Hex(ADVANCE_SCRIPT) : null;
+                ArrayList<List<String>> slotKeyLists = new ArrayList<>(bySlot.size());
+                ArrayList<List<String>> slotArgLists = new ArrayList<>(bySlot.size());
+                ArrayList<redis.clients.jedis.Response<Object>> responses = new ArrayList<>(bySlot.size());
+                try (var pipeline = jedis.pipeline()) {
+                    for (ArrayList<Integer> indices : bySlot.values()) {
+                        int n = indices.size();
+                        ArrayList<String> sk = new ArrayList<>(n);
+                        ArrayList<String> sa = new ArrayList<>(n);
+                        for (int j = 0; j < n; j++) {
+                            int idx = indices.get(j);
+                            sk.add(keys.get(idx));
+                            sa.add(args.get(idx));
+                        }
+                        slotKeyLists.add(sk);
+                        slotArgLists.add(sa);
+                        String script = n == 1 ? ADVANCE_SCRIPT : ADVANCE_BATCH_SCRIPT;
+                        String sha1 = n == 1 ? singleSha1 : batchSha1;
+                        responses.add(
+                                useEvalsha
+                                        ? pipeline.evalsha(sha1, sk, sa)
+                                        : pipeline.eval(script, sk, sa));
+                    }
+                    pipeline.sync();
+                }
+                if (useEvalsha) {
+                    for (int i = 0; i < responses.size(); i++) {
+                        try {
+                            responses.get(i).get();
+                        } catch (redis.clients.jedis.exceptions.JedisNoScriptException
+                                | redis.clients.jedis.exceptions.JedisAccessControlException fallback) {
+                            List<String> sk = slotKeyLists.get(i);
+                            String script = sk.size() == 1 ? ADVANCE_SCRIPT : ADVANCE_BATCH_SCRIPT;
+                            jedis.eval(script, sk, slotArgLists.get(i));
+                        }
                     }
                 }
             }

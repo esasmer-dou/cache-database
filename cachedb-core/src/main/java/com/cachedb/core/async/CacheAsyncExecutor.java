@@ -2,18 +2,17 @@ package com.reactor.cachedb.core.async;
 
 import com.reactor.cachedb.core.trace.TraceContextPropagator;
 import com.reactor.cachedb.core.trace.TraceContexts;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
@@ -31,6 +30,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     public static final int DEFAULT_MAX_CONCURRENT = 1024;
     public static final int MAX_CONCURRENT = 65_536;
     public static final Duration DEFAULT_SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
+    private static final CompletableFuture<Void> COMPLETED_VOID = CompletableFuture.completedFuture(null);
     private final int maxConcurrent;
     private final Executor executor;
     private final ExecutorService owned;
@@ -42,7 +42,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     private final Semaphore dispatchSlots;
     private final ReentrantLock lifecycle = new ReentrantLock();
     private final Condition idle = lifecycle.newCondition();
-    private final Set<CompletableFuture<?>> tasks = ConcurrentHashMap.newKeySet();
     private final AtomicInteger activeTasks = new AtomicInteger();
     private final AtomicInteger idleWaiters = new AtomicInteger();
     private final AtomicInteger externalOutstanding = new AtomicInteger();
@@ -100,7 +99,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         Task<V> task;
         try {
             task = new Task<>(operation);
-            tasks.add(task);
             accepted.increment();
         } catch (RuntimeException | Error failure) {
             permits.release();
@@ -136,14 +134,14 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     public CompletableFuture<Void> deliveryCompletion(CompletableFuture<?> operation) {
         if (operation instanceof CacheAsyncExecutor.Task<?> task) {
             if (task.owner != this) throw new IllegalArgumentException("Foreign async worker");
-            return task.lifetime;
+            return task.deliveryLifetime();
         }
         if (operation instanceof CacheAsyncExecutor.ExternalTask<?, ?> task) {
             if (task.owner != this) throw new IllegalArgumentException("Foreign external operation");
-            return task.deliveryLifetime;
+            return task.deliveryLifetime();
         }
         if (!operation.isDone()) throw new IllegalArgumentException("Unowned incomplete operation");
-        return CompletableFuture.completedFuture(null);
+        return COMPLETED_VOID;
     }
 
     /** A nonblocking per-request transport future plus its honest physical-I/O lifetime. */
@@ -179,7 +177,6 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         ExternalTask<R, V> task;
         try {
             task = new ExternalTask<>(mapper, true);
-            tasks.add(task);
             externalOutstanding.incrementAndGet();
             externalAccepted.increment();
         } catch (RuntimeException | Error failure) {
@@ -189,7 +186,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         }
         try {
             task.contextual = CacheAsyncContext.wrap(trace, task::map);
-            if (closed || task.cancelRequested.get()) {
+            if (closed || task.isCancelRequested()) {
                 task.notStarted(closed ? new CacheAsyncRejectedException(CacheAsyncRejectedException.Reason.CLOSED)
                         : new java.util.concurrent.CancellationException("Async read cancelled before enqueue"));
                 return task;
@@ -198,7 +195,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             task.source = operation.result();
             operation.physical().whenComplete((ignored, problem) -> task.physicalFinished(problem));
             operation.result().whenComplete(task::received);
-            if (task.cancelRequested.get()) operation.result().cancel(false);
+            if (task.isCancelRequested()) operation.result().cancel(false);
         } catch (Throwable failure) {
             task.notStarted(failure);
         }
@@ -263,11 +260,9 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         }
     }
 
-    private void finished(CompletableFuture<?> task) {
-        if (tasks.remove(task)) {
-            permits.release();
-            decrementActive();
-        }
+    private void releaseAdmittedPermit() {
+        permits.release();
+        decrementActive();
     }
 
     /** Snapshot values are diagnostic, not an admission reservation. No tenant/id labels. */
@@ -286,7 +281,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         lifecycle.lockInterruptibly();
         idleWaiters.incrementAndGet();
         try {
-            while (activeTasks.get() > 0 || !tasks.isEmpty()) {
+            while (activeTasks.get() > 0) {
                 if (remaining <= 0) return false;
                 remaining = idle.awaitNanos(remaining);
             }
@@ -329,16 +324,30 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     }
 
     private final class ExternalTask<R, V> extends CompletableFuture<V> {
+        private static final int FLAG_CANCEL_REQUESTED = 1;
+        private static final int FLAG_FINISHED = 2;
+        private static final int FLAG_PUBLISHED = 4;
+        private static final int FLAG_CANCELLATION_RECORDED = 8;
+        private static final VarHandle DELIVERY_LIFETIME_VH;
+        private static final VarHandle FLAGS_VH;
+        static {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                DELIVERY_LIFETIME_VH = lookup.findVarHandle(
+                        ExternalTask.class, "deliveryLifetime", CompletableFuture.class);
+                FLAGS_VH = lookup.findVarHandle(ExternalTask.class, "flags", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
         private final CacheAsyncExecutor owner = CacheAsyncExecutor.this;
-        private final CompletableFuture<Void> deliveryLifetime = new CompletableFuture<>();
+        private volatile CompletableFuture<Void> deliveryLifetime;
         private final AtomicInteger publishers = new AtomicInteger();
         private volatile boolean publicationExited;
         private final boolean admitted;
-        private final CompletableFuture<Void> physicalLifetime = new CompletableFuture<>();
-        private final AtomicBoolean cancelRequested = new AtomicBoolean();
-        private final AtomicBoolean finished = new AtomicBoolean();
-        private final AtomicBoolean published = new AtomicBoolean();
-        private final AtomicBoolean cancellationRecorded = new AtomicBoolean();
+        private final CompletableFuture<Void> physicalLifetime;
+        private volatile int flags;
         private volatile boolean physicalDone;
         private volatile boolean callbackDone;
         private volatile Throwable physicalFailure;
@@ -352,6 +361,36 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         ExternalTask(java.util.function.Function<R, V> mapper, boolean admitted) {
             this.mapper = mapper;
             this.admitted = admitted;
+            this.physicalLifetime = admitted ? null : new CompletableFuture<>();
+        }
+
+        boolean isCancelRequested() {
+            return (flags & FLAG_CANCEL_REQUESTED) != 0;
+        }
+
+        private boolean claimFlag(int bit) {
+            return (((int) FLAGS_VH.getAndBitwiseOr(this, bit)) & bit) == 0;
+        }
+
+        CompletableFuture<Void> deliveryLifetime() {
+            CompletableFuture<Void> existing = deliveryLifetime;
+            if (existing != null) return existing;
+            if (publicationExited && publishers.get() == 0) return COMPLETED_VOID;
+            CompletableFuture<Void> created = new CompletableFuture<>();
+            if (!DELIVERY_LIFETIME_VH.compareAndSet(this, null, created)) {
+                created = deliveryLifetime;
+            }
+            if (publicationExited && publishers.get() == 0) {
+                created.complete(null);
+            }
+            return created;
+        }
+
+        private void completeDeliveryLifetimeIfReady() {
+            if (publishers.decrementAndGet() == 0 && publicationExited) {
+                CompletableFuture<Void> existing = deliveryLifetime;
+                if (existing != null) existing.complete(null);
+            }
         }
 
         void received(R response, Throwable problem) {
@@ -371,7 +410,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         }
 
         void map() {
-            if (failure != null || cancelRequested.get() || isDone()) return;
+            if (failure != null || isCancelRequested() || isDone()) return;
             try { value = mapper.apply(raw); }
             catch (Throwable problem) { failure = problem; }
         }
@@ -395,31 +434,29 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         private void publishIfFinished() {
             publishers.incrementAndGet();
             try { publishResultIfFinished(); }
-            finally {
-                if (publishers.decrementAndGet() == 0 && publicationExited) deliveryLifetime.complete(null);
-            }
+            finally { completeDeliveryLifetimeIfReady(); }
         }
 
         private void publishResultIfFinished() {
             if (!callbackDone) return;
             Throwable problem = failure != null ? failure : physicalFailure;
             if (!physicalDone) {
-                if (problem != null && !cancelRequested.get() && published.compareAndSet(false, true)) {
+                if (problem != null && !isCancelRequested() && claimFlag(FLAG_PUBLISHED)) {
                     if (admitted) externalFailed.increment();
                     super.completeExceptionally(problem);
                 }
                 return;
             }
-            if (!finished.compareAndSet(false, true)) return;
+            if (!claimFlag(FLAG_FINISHED)) return;
             V result = value;
             value = null;
             source = null;
             if (admitted) {
                 externalOutstanding.decrementAndGet();
-                CacheAsyncExecutor.this.finished(this);
+                releaseAdmittedPermit();
             }
-            physicalLifetime.complete(null);
-            if (cancelRequested.get() || !published.compareAndSet(false, true)) {
+            if (physicalLifetime != null) physicalLifetime.complete(null);
+            if (isCancelRequested() || !claimFlag(FLAG_PUBLISHED)) {
                 publicationExited = true;
                 return;
             }
@@ -434,17 +471,17 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             if (isDone()) return isCancelled();
             publishers.incrementAndGet();
             try {
-                cancelRequested.set(true);
+                FLAGS_VH.getAndBitwiseOr(this, FLAG_CANCEL_REQUESTED);
                 CompletableFuture<R> active = source;
                 try { if (active != null) active.cancel(false); }
                 finally {
                     boolean changed = super.cancel(false);
-                    if (admitted && changed && cancellationRecorded.compareAndSet(false, true)) externalCancelled.increment();
+                    if (admitted && changed && claimFlag(FLAG_CANCELLATION_RECORDED)) {
+                        externalCancelled.increment();
+                    }
                 }
                 return isCancelled();
-            } finally {
-                if (publishers.decrementAndGet() == 0 && publicationExited) deliveryLifetime.complete(null);
-            }
+            } finally { completeDeliveryLifetimeIfReady(); }
         }
     }
 
@@ -456,14 +493,29 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     }
 
     private final class Task<V> extends CompletableFuture<V> implements Runnable {
+        private static final int FLAG_DISPATCH_RELEASED = 1;
+        private static final int FLAG_CANCELLATION_RECORDED = 2;
+        private static final int FLAG_PERMIT_RELEASED = 4;
+        private static final VarHandle LIFETIME_VH;
+        private static final VarHandle FLAGS_VH;
+        static {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                LIFETIME_VH = lookup.findVarHandle(
+                        Task.class, "lifetime", CompletableFuture.class);
+                FLAGS_VH = lookup.findVarHandle(Task.class, "flags", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
         private final CacheAsyncExecutor owner = CacheAsyncExecutor.this;
-        private final CompletableFuture<Void> lifetime = new CompletableFuture<>();
+        private volatile CompletableFuture<Void> lifetime;
         private final AtomicInteger publishers = new AtomicInteger();
         private volatile boolean executionExited;
         private static final int QUEUED = 0, RUNNING = 1, DONE = 2;
         private final AtomicInteger state = new AtomicInteger(QUEUED);
-        private final AtomicBoolean dispatchReleased = new AtomicBoolean();
-        private final AtomicBoolean cancellationRecorded = new AtomicBoolean();
+        private volatile int flags;
         private volatile Callable<V> operation;
         private volatile Runnable contextual;
         private volatile Thread submittingThread = Thread.currentThread();
@@ -472,9 +524,33 @@ public final class CacheAsyncExecutor implements AutoCloseable {
 
         Task(Callable<V> operation) { this.operation = operation; }
 
+        private boolean claimFlag(int bit) {
+            return (((int) FLAGS_VH.getAndBitwiseOr(this, bit)) & bit) == 0;
+        }
+
+        CompletableFuture<Void> deliveryLifetime() {
+            CompletableFuture<Void> existing = lifetime;
+            if (existing != null) return existing;
+            if (executionExited && publishers.get() == 0) return COMPLETED_VOID;
+            CompletableFuture<Void> created = new CompletableFuture<>();
+            if (!LIFETIME_VH.compareAndSet(this, null, created)) {
+                created = lifetime;
+            }
+            if (executionExited && publishers.get() == 0) {
+                created.complete(null);
+            }
+            return created;
+        }
+
         void invoke() {
             try { value = operation.call(); }
             catch (Throwable problem) { failure = problem; }
+        }
+
+        private void releasePermitOnce() {
+            if (claimFlag(FLAG_PERMIT_RELEASED)) {
+                releaseAdmittedPermit();
+            }
         }
 
         @Override public void run() {
@@ -497,7 +573,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                 operation = null;
                 contextual = null;
                 state.set(DONE);
-                finished(this);
+                releasePermitOnce();
                 releaseDispatch();
             }
             try { publishWorkerResult(); }
@@ -531,11 +607,13 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                 if (state.compareAndSet(QUEUED, DONE)) {
                     operation = null;
                     contextual = null;
-                    finished(this);
+                    releasePermitOnce();
                     detached = true;
                 }
                 boolean changed = super.cancel(false);
-                if (changed && cancellationRecorded.compareAndSet(false, true)) cancelled.increment();
+                if (changed && claimFlag(FLAG_CANCELLATION_RECORDED)) {
+                    cancelled.increment();
+                }
                 return changed;
             } finally {
                 if (detached) executionExited = true;
@@ -552,7 +630,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                     operation = null;
                     contextual = null;
                     rejected.increment();
-                    finished(this);
+                    releasePermitOnce();
                     releaseDispatch();
                     detached = true;
                     super.completeExceptionally(problem);
@@ -565,11 +643,16 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         }
 
         private void publishLifetime() {
-            if (executionExited && publishers.get() == 0) lifetime.complete(null);
+            if (executionExited && publishers.get() == 0) {
+                CompletableFuture<Void> existing = lifetime;
+                if (existing != null) existing.complete(null);
+            }
         }
 
         private void releaseDispatch() {
-            if (dispatchReleased.compareAndSet(false, true)) dispatchSlots.release();
+            if (claimFlag(FLAG_DISPATCH_RELEASED)) {
+                dispatchSlots.release();
+            }
         }
     }
 }

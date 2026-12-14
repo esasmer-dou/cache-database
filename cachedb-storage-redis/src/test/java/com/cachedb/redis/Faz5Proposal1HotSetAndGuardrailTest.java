@@ -202,6 +202,7 @@ class Faz5Proposal1HotSetAndGuardrailTest {
         @Override public Response<Map<String, String>> hgetAll(String key) { return stub(Map.of()); }
         @Override public Response<Long> xlen(String key) { return stub(0L); }
         @Override public Response<Long> del(String key) { return stub(1L); }
+        @Override public Response<Long> incr(String key) { return stub(1L); }
         @Override public Response<Long> srem(String key, String... member) { return stub(1L); }
         @Override public Response<Long> zrem(String key, String... members) { return stub(1L); }
         @Override public void sync() {

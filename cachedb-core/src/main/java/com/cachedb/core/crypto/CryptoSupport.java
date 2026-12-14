@@ -15,6 +15,8 @@ final class CryptoSupport {
     static final int MAX_COLUMN_BYTES = 128;
     private static final byte[] PIPE = new byte[] {'|'};
     private static final byte[] BLIND_PREFIX = "CacheDB:blind-index:v1|".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] BASE64URL_ALPHABET =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".getBytes(StandardCharsets.US_ASCII);
 
     private CryptoSupport() {}
 
@@ -70,6 +72,10 @@ final class CryptoSupport {
     }
 
     static void component(String value, int maxBytes) {
+        componentLength(value, maxBytes);
+    }
+
+    static int componentLength(String value, int maxBytes) {
         if (value == null || value.isEmpty() || value.length() > maxBytes) {
             throw new CacheEncryptionException(INVALID_CONTEXT);
         }
@@ -90,6 +96,7 @@ final class CryptoSupport {
             }
             if (bytes > maxBytes) throw new CacheEncryptionException(INVALID_CONTEXT);
         }
+        return bytes;
     }
 
     static void context(String namespace, String id, String column) {
@@ -102,15 +109,36 @@ final class CryptoSupport {
         return (namespace + '|' + id + '|' + column).getBytes(StandardCharsets.UTF_8);
     }
 
-    static void updateAad(Cipher cipher, String namespace, String id, String column, byte[] scratch) {
+    static int updateAad(Cipher cipher, String namespace, String id, String column, byte[] scratch) {
+        int maxUsed = 0;
         int pos = writeUtf8(namespace, scratch, 0, cipher);
-        pos = appendByte((byte) '|', scratch, pos, cipher);
-        pos = writeUtf8(id, scratch, pos, cipher);
-        pos = appendByte((byte) '|', scratch, pos, cipher);
-        pos = writeUtf8(column, scratch, pos, cipher);
+        if (pos > maxUsed) maxUsed = pos;
+        if (pos == scratch.length) {
+            cipher.updateAAD(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        int afterId = writeUtf8(id, scratch, pos, cipher);
+        if (afterId < pos) maxUsed = scratch.length;
+        else if (afterId > maxUsed) maxUsed = afterId;
+        pos = afterId;
+        if (pos == scratch.length) {
+            cipher.updateAAD(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        int afterCol = writeUtf8(column, scratch, pos, cipher);
+        if (afterCol < pos) maxUsed = scratch.length;
+        else if (afterCol > maxUsed) maxUsed = afterCol;
+        pos = afterCol;
         if (pos > 0) {
             cipher.updateAAD(scratch, 0, pos);
         }
+        return maxUsed;
     }
 
     private static int appendByte(byte b, byte[] scratch, int pos, Cipher cipher) {
@@ -153,21 +181,24 @@ final class CryptoSupport {
                 .getBytes(StandardCharsets.UTF_8);
     }
 
-    static void updateBlindDomain(Mac mac, String keyRing, String namespace, String column, byte[] scratch) {
+    static int updateBlindDomain(Mac mac, String keyRing, String namespace, String column, byte[] scratch) {
         mac.update(BLIND_PREFIX);
-        updateMacUtf8(mac, keyRing, scratch);
+        int dirty = updateMacUtf8(mac, keyRing, scratch);
         mac.update(PIPE);
-        updateMacUtf8(mac, namespace, scratch);
+        dirty = Math.max(dirty, updateMacUtf8(mac, namespace, scratch));
         mac.update(PIPE);
-        updateMacUtf8(mac, column, scratch);
+        dirty = Math.max(dirty, updateMacUtf8(mac, column, scratch));
         mac.update(PIPE);
+        return dirty;
     }
 
-    static void updateMacUtf8(Mac mac, String value, byte[] scratch) {
+    static int updateMacUtf8(Mac mac, String value, byte[] scratch) {
         int used = 0;
+        int maxUsed = 0;
         for (int i = 0; i < value.length(); i++) {
             if (used > scratch.length - 4) {
                 mac.update(scratch, 0, used);
+                maxUsed = Math.max(maxUsed, used);
                 used = 0;
             }
             char c = value.charAt(i);
@@ -187,29 +218,83 @@ final class CryptoSupport {
                 scratch[used++] = (byte) (0x80 | c & 0x3f);
             }
         }
-        if (used > 0) mac.update(scratch, 0, used);
+        if (used > 0) {
+            mac.update(scratch, 0, used);
+            if (used > maxUsed) maxUsed = used;
+        }
+        return maxUsed;
+    }
+
+    static void encodeBase64Url(byte[] src, byte[] dst, int dstOffset) {
+        int len = src.length;
+        int full = (len / 3) * 3;
+        int s = 0;
+        int d = dstOffset;
+        while (s < full) {
+            int bits = ((src[s++] & 0xFF) << 16) | ((src[s++] & 0xFF) << 8) | (src[s++] & 0xFF);
+            dst[d++] = BASE64URL_ALPHABET[(bits >>> 18) & 0x3F];
+            dst[d++] = BASE64URL_ALPHABET[(bits >>> 12) & 0x3F];
+            dst[d++] = BASE64URL_ALPHABET[(bits >>> 6) & 0x3F];
+            dst[d++] = BASE64URL_ALPHABET[bits & 0x3F];
+        }
+        int rem = len - full;
+        if (rem == 1) {
+            int b0 = src[s] & 0xFF;
+            dst[d++] = BASE64URL_ALPHABET[b0 >>> 2];
+            dst[d] = BASE64URL_ALPHABET[(b0 << 4) & 0x3F];
+        } else if (rem == 2) {
+            int b0 = src[s] & 0xFF;
+            int b1 = src[s + 1] & 0xFF;
+            dst[d++] = BASE64URL_ALPHABET[b0 >>> 2];
+            dst[d++] = BASE64URL_ALPHABET[((b0 << 4) | (b1 >>> 4)) & 0x3F];
+            dst[d] = BASE64URL_ALPHABET[(b1 << 2) & 0x3F];
+        }
+    }
+
+    private static int base64UrlSextet(char c) {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '-') return 62;
+        if (c == '_') return 63;
+        throw new CacheEncryptionException(INVALID_ENVELOPE);
     }
 
     static byte[] decodeCanonicalBase64Url(String value, int start, Base64.Decoder decoder) {
         int length = value.length() - start;
         // 12-byte nonce + 16-byte tag alone require 38 unpadded Base64url characters.
         if (length < 38 || length % 4 == 1) throw new CacheEncryptionException(INVALID_ENVELOPE);
-        byte[] ascii = new byte[length];
-        int last = 0;
-        for (int i = start; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c >= 'A' && c <= 'Z') last = c - 'A';
-            else if (c >= 'a' && c <= 'z') last = c - 'a' + 26;
-            else if (c >= '0' && c <= '9') last = c - '0' + 52;
-            else if (c == '-') last = 62;
-            else if (c == '_') last = 63;
-            else throw new CacheEncryptionException(INVALID_ENVELOPE);
-            ascii[i - start] = (byte) c;
+        int outLen = (length * 3) >>> 2;
+        byte[] out = new byte[outLen];
+        int quads = length & ~3;
+        int s = start;
+        int d = 0;
+        int endFull = start + quads;
+        while (s < endFull) {
+            int c0 = base64UrlSextet(value.charAt(s++));
+            int c1 = base64UrlSextet(value.charAt(s++));
+            int c2 = base64UrlSextet(value.charAt(s++));
+            int c3 = base64UrlSextet(value.charAt(s++));
+            int bits = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+            out[d++] = (byte) (bits >>> 16);
+            out[d++] = (byte) (bits >>> 8);
+            out[d++] = (byte) bits;
         }
-        if ((length % 4 == 2 && (last & 15) != 0) || (length % 4 == 3 && (last & 3) != 0)) {
-            throw new CacheEncryptionException(INVALID_ENVELOPE);
+        int rem = length - quads;
+        if (rem == 2) {
+            int c0 = base64UrlSextet(value.charAt(s++));
+            int c1 = base64UrlSextet(value.charAt(s));
+            if ((c1 & 15) != 0) throw new CacheEncryptionException(INVALID_ENVELOPE);
+            out[d] = (byte) ((c0 << 2) | (c1 >>> 4));
+        } else if (rem == 3) {
+            int c0 = base64UrlSextet(value.charAt(s++));
+            int c1 = base64UrlSextet(value.charAt(s++));
+            int c2 = base64UrlSextet(value.charAt(s));
+            if ((c2 & 3) != 0) throw new CacheEncryptionException(INVALID_ENVELOPE);
+            out[d++] = (byte) ((c0 << 2) | (c1 >>> 4));
+            out[d] = (byte) ((c1 << 4) | (c2 >>> 2));
         }
-        return decoder.decode(ascii);
+        return out;
     }
 
     static void canonicalBase64Url(String value, int start) {

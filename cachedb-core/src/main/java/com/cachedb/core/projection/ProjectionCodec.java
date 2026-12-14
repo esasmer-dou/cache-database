@@ -26,4 +26,16 @@ public interface ProjectionCodec<P> {
     default P fromWireBytes(byte[] wire) {
         return fromRedisValue(wire == null ? null : new String(wire, StandardCharsets.UTF_8));
     }
+
+    default P fromWireBytes(byte[] wire, int offset, int length) {
+        if (wire == null) {
+            return fromWireBytes((byte[]) null);
+        }
+        if (offset == 0 && length == wire.length) {
+            return fromWireBytes(wire);
+        }
+        byte[] slice = new byte[length];
+        System.arraycopy(wire, offset, slice, 0, length);
+        return fromWireBytes(slice);
+    }
 }

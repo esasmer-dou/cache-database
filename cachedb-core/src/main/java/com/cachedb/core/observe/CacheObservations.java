@@ -27,7 +27,13 @@ public final class CacheObservations {
     }
     public static <V> V call(CacheObservationRecorder recorder, CacheOperation operation, String entity,
             Object operationOwner, Supplier<V> action) {
+        if (recorder == null || !recorder.enabled()) {
+            return action.get();
+        }
         var scope = start(recorder, operation, entity);
+        if (scope == NoOpCacheObservationRecorder.SCOPE) {
+            return action.get();
+        }
         try (var binding = CacheObservationContext.attach(scope, operationOwner)) {
             V value = action.get();
             success(scope, operation, value);
@@ -43,7 +49,13 @@ public final class CacheObservations {
     }
     public static <V> CompletableFuture<V> callAsync(CacheObservationRecorder recorder, CacheOperation operation,
             String entity, Object operationOwner, Supplier<CompletableFuture<V>> action) {
+        if (recorder == null || !recorder.enabled()) {
+            return Objects.requireNonNull(action.get(), "async result");
+        }
         var scope = start(recorder, operation, entity);
+        if (scope == NoOpCacheObservationRecorder.SCOPE) {
+            return Objects.requireNonNull(action.get(), "async result");
+        }
         CompletableFuture<V> future;
         try (var binding = CacheObservationContext.attach(scope, operationOwner)) {
             future = Objects.requireNonNull(action.get(), "async result");
@@ -51,7 +63,7 @@ public final class CacheObservations {
             error(scope, failure); close(scope); throw failure;
         }
         future.whenComplete((value, failure) -> {
-            try (var binding = CacheObservationContext.attach(scope, operationOwner)) {
+            try {
                 if (failure == null) success(scope, operation, value);
                 else error(scope, unwrap(failure));
             } finally { close(scope); }

@@ -6,6 +6,7 @@ import com.reactor.cachedb.redis.RedisClientOperations;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 import java.util.concurrent.locks.ReentrantLock;
@@ -14,6 +15,8 @@ import java.util.concurrent.locks.ReentrantLock;
 final class CacheDbCacheFlights {
     private static final int MAX_GROUPS = 256, MAX_LEASES = 1024;
     private static final int MAX_RESERVED_KEYS = 65536, MAX_RESERVED_WAITERS = 1048576;
+    private static final int CALL_STRIPES = 64;
+    private static final int CALL_STRIPE_MASK = CALL_STRIPES - 1;
     private static final Semaphore HANDOFF_BYTES = new Semaphore(64 * 1024 * 1024);
     private static final ReentrantLock LOCK = new ReentrantLock();
     private static final Map<Key, Group> GROUPS = new HashMap<>();
@@ -45,15 +48,20 @@ final class CacheDbCacheFlights {
         int users;
         Handoff completed;
     }
+    private static final class Stripe {
+        final ReentrantLock lock = new ReentrantLock();
+        final Map<String, Cohort> calls = new HashMap<>();
+    }
     static final class Call implements AutoCloseable {
         final Group group;
+        final Stripe stripe;
         final String key;
         final Cohort cohort;
         final long sequence;
         final boolean follower;
         boolean closed;
-        Call(Group group, String key, Cohort cohort, long sequence, boolean follower) {
-            this.group = group; this.key = key; this.cohort = cohort;
+        Call(Group group, Stripe stripe, String key, Cohort cohort, long sequence, boolean follower) {
+            this.group = group; this.stripe = stripe; this.key = key; this.cohort = cohort;
             this.sequence = sequence; this.follower = follower;
         }
         String load(String expected, Supplier<String> source) {
@@ -64,14 +72,14 @@ final class CacheDbCacheFlights {
                 if (late != null) return late;
                 String payload = source.get();
                 checkPayload(payload);
-                group.callsLock.lock();
+                stripe.lock.lock();
                 try {
                     Handoff old = cohort.completed;
                     if (old != null) HANDOFF_BYTES.release(old.bytes);
                     int bytes = 256 + 2 * (payload.length() + expected.length());
                     boolean retained = HANDOFF_BYTES.tryAcquire(bytes);
                     cohort.completed = new Handoff(expected, retained ? payload : null, cohort.sequence, retained ? bytes : 0);
-                } finally { group.callsLock.unlock(); }
+                } finally { stripe.lock.unlock(); }
                 return payload;
             });
         }
@@ -80,7 +88,7 @@ final class CacheDbCacheFlights {
                 throw new IllegalArgumentException("Spring Cache single-flight result exceeds its character limit");
         }
         private String completed(String expected) {
-            group.callsLock.lock();
+            stripe.lock.lock();
             try {
                 if (closed) throw new IllegalStateException("Spring Cache load registration is closed");
                 Handoff value = cohort.completed;
@@ -88,21 +96,22 @@ final class CacheDbCacheFlights {
                 if (value.payload == null)
                     throw new IllegalStateException("Spring Cache completed-load byte budget exceeded; retry the cache lookup");
                 return value.payload;
-            } finally { group.callsLock.unlock(); }
+            } finally { stripe.lock.unlock(); }
         }
         @Override public void close() {
-            group.callsLock.lock();
+            stripe.lock.lock();
             try {
                 if (closed) return;
                 closed = true;
-                if (follower) group.registeredFollowers--;
+                if (follower) group.registeredFollowers.decrementAndGet();
                 if (--cohort.users == 0) {
-                    group.calls.remove(key);
+                    stripe.calls.remove(key);
+                    group.activeKeyCount.decrementAndGet();
                     Handoff value = cohort.completed;
                     if (value != null) HANDOFF_BYTES.release(value.bytes);
                     cohort.completed = null;
                 }
-            } finally { group.callsLock.unlock(); }
+            } finally { stripe.lock.unlock(); }
         }
     }
     private static final class Group {
@@ -110,10 +119,19 @@ final class CacheDbCacheFlights {
         final Map<String, CacheDbCacheConfiguration> caches;
         final Map<String, Object> codecIdentities;
         final SingleFlightLoader<String, String> loader;
-        final ReentrantLock callsLock = new ReentrantLock();
-        final Map<String, Cohort> calls = new HashMap<>();
-        int registeredFollowers;
+        final Stripe[] stripes = buildStripes();
+        final AtomicInteger activeKeyCount = new AtomicInteger();
+        final AtomicInteger registeredFollowers = new AtomicInteger();
         int references;
+        private static Stripe[] buildStripes() {
+            Stripe[] arr = new Stripe[CALL_STRIPES];
+            for (int i = 0; i < CALL_STRIPES; i++) arr[i] = new Stripe();
+            return arr;
+        }
+        Stripe stripeFor(String key) {
+            int h = key.hashCode();
+            return stripes[(h ^ (h >>> 16)) & CALL_STRIPE_MASK];
+        }
         Group(SingleFlightConfig config, Map<String, CacheDbCacheConfiguration> caches, Map<String, Object> codecIdentities) {
             this.config = config;
             this.caches = Map.copyOf(caches);
@@ -121,9 +139,8 @@ final class CacheDbCacheFlights {
             loader = new SingleFlightLoader<>(config);
         }
         boolean idle() {
-            callsLock.lock();
-            try { return references == 0 && calls.isEmpty() && loader.inFlightCount() == 0 && loader.waiterCount() == 0; }
-            finally { callsLock.unlock(); }
+            return references == 0 && activeKeyCount.get() == 0
+                    && loader.inFlightCount() == 0 && loader.waiterCount() == 0;
         }
     }
     static final class Lease implements AutoCloseable {
@@ -132,27 +149,36 @@ final class CacheDbCacheFlights {
         Lease(Group group) { this.group = group; }
         SingleFlightLoader<String, String> loader() { return group.loader; }
         Call enter(String key) {
-            group.callsLock.lock();
+            Stripe stripe = group.stripeFor(key);
+            stripe.lock.lock();
             try {
                 if (closed.get()) throw new IllegalStateException("Spring Cache manager lease is closed");
-                Cohort cohort = group.calls.get(key);
+                Cohort cohort = stripe.calls.get(key);
                 boolean follower = cohort != null;
                 if (follower) {
-                    if (group.registeredFollowers >= group.config.maxWaiters())
+                    if (!tryIncrementBounded(group.registeredFollowers, group.config.maxWaiters()))
                         throw new IllegalStateException("Spring Cache registered waiter capacity exceeded");
-                    if (cohort.sequence == Long.MAX_VALUE)
+                    if (cohort.sequence == Long.MAX_VALUE) {
+                        group.registeredFollowers.decrementAndGet();
                         throw new IllegalStateException("Spring Cache load registration sequence exhausted");
+                    }
                 } else {
-                    if (group.calls.size() >= group.config.maxInFlightKeys())
+                    if (!tryIncrementBounded(group.activeKeyCount, group.config.maxInFlightKeys()))
                         throw new IllegalStateException("Spring Cache registered key capacity exceeded");
                     cohort = new Cohort();
-                    group.calls.put(key, cohort);
+                    stripe.calls.put(key, cohort);
                 }
-                Call call = new Call(group, key, cohort, cohort.sequence + 1, follower);
+                Call call = new Call(group, stripe, key, cohort, cohort.sequence + 1, follower);
                 cohort.sequence++; cohort.users++;
-                if (follower) group.registeredFollowers++;
                 return call;
-            } finally { group.callsLock.unlock(); }
+            } finally { stripe.lock.unlock(); }
+        }
+        private static boolean tryIncrementBounded(AtomicInteger counter, int max) {
+            while (true) {
+                int current = counter.get();
+                if (current >= max) return false;
+                if (counter.compareAndSet(current, current + 1)) return true;
+            }
         }
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;

@@ -105,6 +105,29 @@ public final class RedisProducerGuard {
         return sampleSafely();
     }
 
+    /**
+     * Non-blocking snapshot for Prometheus / Micrometer scrape threads: returns the latest
+     * observed guardrail state immediately with zero foreground Redis I/O, kicking off a
+     * coalesced background virtual-thread refresh when the sample interval has elapsed.
+     */
+    public RedisGuardrailSnapshot cachedSnapshot() {
+        RedisGuardrailSnapshot current = lastSnapshot.get();
+        if (!config.enabled()) {
+            return current;
+        }
+        long now = System.currentTimeMillis();
+        if (nextSampleAllowedAtEpochMillis.get() > now) {
+            return current;
+        }
+        if (samplingInProgress.compareAndSet(false, true)) {
+            long minSampleIntervalMillis = Math.max(1L, config.sampleIntervalMillis());
+            Thread.ofVirtual()
+                    .name("cachedb-producer-guard-scrape")
+                    .start(() -> executeSampleAttempt(now, minSampleIntervalMillis));
+        }
+        return current;
+    }
+
     public RedisRuntimeProfileSnapshot runtimeProfileSnapshot() {
         sampleSafely();
         return runtimeProfileSnapshot.get();

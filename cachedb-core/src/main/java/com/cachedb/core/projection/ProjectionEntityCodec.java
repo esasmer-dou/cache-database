@@ -38,6 +38,11 @@ public final class ProjectionEntityCodec<P, ID> implements EntityCodec<P> {
     }
 
     @Override
+    public P fromWireBytes(byte[] wire, int offset, int length) {
+        return projection.codec().fromWireBytes(wire, offset, length);
+    }
+
+    @Override
     public String toRedisValue(P entity) {
         return projection.codec().binaryWireCodec()
                 ? projection.codec().toBinaryRedisValue(entity)

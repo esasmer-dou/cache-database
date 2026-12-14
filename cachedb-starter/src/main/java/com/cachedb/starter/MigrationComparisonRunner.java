@@ -361,13 +361,14 @@ final class MigrationComparisonRunner {
     ) throws SQLException {
         long[] latencies = new long[measuredIterations];
         long totalRows = 0L;
+        PreparedSql preparedSql = prepareSql(baselineSqlTemplate);
         for (int iteration = 0; iteration < warmupIterations; iteration++) {
-            executeBaselinePage(connection, baselineSqlTemplate, samples.get(iteration % samples.size()), pageSize, idColumn);
+            executeBaselinePage(connection, preparedSql, samples.get(iteration % samples.size()), pageSize, idColumn);
         }
         for (int iteration = 0; iteration < measuredIterations; iteration++) {
             SampleRoute sample = samples.get(iteration % samples.size());
             long startedAt = System.nanoTime();
-            RoutePage page = executeBaselinePage(connection, baselineSqlTemplate, sample, pageSize, idColumn);
+            RoutePage page = executeBaselinePage(connection, preparedSql, sample, pageSize, idColumn);
             latencies[iteration] = System.nanoTime() - startedAt;
             totalRows += page.rowCount();
         }
@@ -403,7 +404,16 @@ final class MigrationComparisonRunner {
             int pageSize,
             String idColumn
     ) throws SQLException {
-        PreparedSql preparedSql = prepareSql(sqlTemplate);
+        return executeBaselinePage(connection, prepareSql(sqlTemplate), sample, pageSize, idColumn);
+    }
+
+    private RoutePage executeBaselinePage(
+            Connection connection,
+            PreparedSql preparedSql,
+            SampleRoute sample,
+            int pageSize,
+            String idColumn
+    ) throws SQLException {
         ArrayList<String> ids = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(preparedSql.sql())) {
             int parameterIndex = 1;
@@ -415,8 +425,12 @@ final class MigrationComparisonRunner {
                 }
             }
             try (ResultSet resultSet = statement.executeQuery()) {
+                int idColumnIndex = -1;
                 while (resultSet.next()) {
-                    Object id = columnValue(resultSet, idColumn);
+                    if (idColumnIndex < 0) {
+                        idColumnIndex = resolveColumnIndex(resultSet.getMetaData(), idColumn);
+                    }
+                    Object id = resultSet.getObject(idColumnIndex);
                     ids.add(String.valueOf(id));
                 }
             }
@@ -437,16 +451,16 @@ final class MigrationComparisonRunner {
         return new PreparedSql(buffer.toString(), List.copyOf(parameters));
     }
 
-    private Object columnValue(ResultSet resultSet, String requestedColumn) throws SQLException {
-        ResultSetMetaData metadata = resultSet.getMetaData();
-        for (int index = 1; index <= metadata.getColumnCount(); index++) {
+    private int resolveColumnIndex(ResultSetMetaData metadata, String requestedColumn) throws SQLException {
+        int columnCount = metadata.getColumnCount();
+        for (int index = 1; index <= columnCount; index++) {
             String label = metadata.getColumnLabel(index);
             if (label != null && label.equalsIgnoreCase(requestedColumn)) {
-                return resultSet.getObject(index);
+                return index;
             }
             String columnName = metadata.getColumnName(index);
             if (columnName != null && columnName.equalsIgnoreCase(requestedColumn)) {
-                return resultSet.getObject(index);
+                return index;
             }
         }
         throw new IllegalStateException("Baseline SQL did not return the expected id column: " + requestedColumn);

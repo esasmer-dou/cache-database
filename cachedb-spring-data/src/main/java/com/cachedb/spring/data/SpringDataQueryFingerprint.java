@@ -9,6 +9,7 @@ import java.util.Base64;
 /** Structural, typed operand hashing. No entity reflection, serialization proxy or generic toString. */
 final class SpringDataQueryFingerprint {
     private static final long MAX_BYTES = 16L * 1024 * 1024;
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final MessageDigest SHA_256_PROTOTYPE = initSha256();
     private final MessageDigest digest;
     private final byte[] scratch = new byte[256];
@@ -30,6 +31,10 @@ final class SpringDataQueryFingerprint {
 
     static String of(QuerySpec query) {
         SpringDataQueries.bounded(query);
+        return ofChecked(query);
+    }
+
+    static String ofChecked(QuerySpec query) {
         var fingerprint = new SpringDataQueryFingerprint();
         var pending = new ArrayDeque<QueryNode>();
         pending.add(query.rootGroup());
@@ -53,10 +58,15 @@ final class SpringDataQueryFingerprint {
                 for (Object value : filter.values()) fingerprint.field(SpringDataQueries.scalar(value));
             } else throw new IllegalArgumentException("Unsupported query node");
         }
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(fingerprint.digest.digest());
+        return URL_ENCODER.encodeToString(fingerprint.digest.digest());
     }
 
     static String contract(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts) {
+        SpringDataQueries.bounded(query);
+        return contractChecked(query, route, scope, sorts);
+    }
+
+    static String contractChecked(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts) {
         var fingerprint = new SpringDataQueryFingerprint();
         fingerprint.field("window-contract-v1");
         fingerprint.field(route);
@@ -66,25 +76,40 @@ final class SpringDataQueryFingerprint {
             fingerprint.field(sort.column());
             fingerprint.field(sort.direction().name());
         }
-        fingerprint.field(of(query));
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(fingerprint.digest.digest());
+        fingerprint.field(ofChecked(query));
+        return URL_ENCODER.encodeToString(fingerprint.digest.digest());
     }
 
     /** The protected branch must never invoke of(query), which hashes raw logical operands. */
     static String contract(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts,
             com.reactor.cachedb.core.model.EntityMetadata<?, ?> metadata,
             com.reactor.cachedb.core.model.EntityCodec<?> codec) {
+        return contract(query, route, scope, sorts, metadata, codec, false);
+    }
+
+    static String contractChecked(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts,
+            com.reactor.cachedb.core.model.EntityMetadata<?, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<?> codec) {
+        return contract(query, route, scope, sorts, metadata, codec, true);
+    }
+
+    private static String contract(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts,
+            com.reactor.cachedb.core.model.EntityMetadata<?, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<?> codec,
+            boolean alreadyBounded) {
         java.util.Objects.requireNonNull(metadata, "metadata");
         java.util.Objects.requireNonNull(codec, "codec");
         if (!com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata)) {
             if (codec.encryptedMapping()) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.unbound();
-            return contract(query, route, scope, sorts);
+            return alreadyBounded ? contractChecked(query, route, scope, sorts) : contract(query, route, scope, sorts);
         }
         try {
             com.reactor.cachedb.core.crypto.EncryptedStorageChecks.requireBound(metadata, codec);
             com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateMetadata(metadata);
             com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateQuery(metadata, query);
-            SpringDataQueries.bounded(query);
+            if (!alreadyBounded) {
+                SpringDataQueries.bounded(query);
+            }
             if (sorts == null || sorts.size() > 16) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
             var parts = new ProtectedParts();
             parts.add("spring-data-protected-window-v1");
