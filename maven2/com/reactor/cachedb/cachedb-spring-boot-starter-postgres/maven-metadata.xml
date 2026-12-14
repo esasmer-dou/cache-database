@@ -3,8 +3,8 @@
   <groupId>com.reactor.cachedb</groupId>
   <artifactId>cachedb-spring-boot-starter-postgres</artifactId>
   <versioning>
-    <latest>0.19.6</latest>
-    <release>0.19.6</release>
+    <latest>0.19.7</latest>
+    <release>0.19.7</release>
     <versions>
       <version>0.10.0</version>
       <version>0.10.1</version>
@@ -25,7 +25,8 @@
       <version>0.19.4</version>
       <version>0.19.5</version>
       <version>0.19.6</version>
+      <version>0.19.7</version>
     </versions>
-    <lastUpdated>20261213094112</lastUpdated>
+    <lastUpdated>20261214103758</lastUpdated>
   </versioning>
 </metadata>
