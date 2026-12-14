@@ -418,12 +418,52 @@ public final class RedisPageCacheManager<T, ID> {
 
     private void removeEntityUnfenced(ID id, boolean deleteEntityKey) {
         recentTouches.forget(id);
-        if (deleteEntityKey) {
-            jedis.commands().del(keyStrategy.entityKey(metadata.redisNamespace(), id));
+        String namespace = metadata.redisNamespace();
+        String idValue = String.valueOf(id);
+        var readPipeline = openPipelineQuietly(jedis);
+        if (readPipeline == null) {
+            if (deleteEntityKey) {
+                jedis.commands().del(keyStrategy.entityKey(namespace, id));
+            }
+            hotSetManager.remove(namespace, id);
+            removeTenantMembership(id);
+            queryIndexManager.removeById(id);
+            return;
         }
-        hotSetManager.remove(metadata.redisNamespace(), id);
-        removeTenantMembership(id);
-        queryIndexManager.removeById(id);
+        String ownerKey = keyStrategy.tenantHotOwnerKey(namespace, id);
+        redis.clients.jedis.Response<String> ownerResp;
+        redis.clients.jedis.Response<Map<String, String>> metaResp;
+        try (readPipeline) {
+            ownerResp = readPipeline.get(ownerKey);
+            metaResp = readPipeline.hgetAll(keyStrategy.indexMetaKey(namespace, idValue));
+            readPipeline.sync();
+        }
+        String rawOwner = ownerResp.get();
+        Map<String, String> metaValues = metaResp.get();
+        boolean hasActiveTenantOwner = false;
+        boolean deleteStaleOwnerKey = false;
+        if (rawOwner != null) {
+            TenantOwnerRecord ownerRecord = TenantOwnerRecord.decode(rawOwner);
+            if (ownerRecord.tenantSetKey() != null) {
+                hasActiveTenantOwner = true;
+            } else {
+                deleteStaleOwnerKey = true;
+            }
+        }
+        try (var writePipeline = jedis.pipeline()) {
+            if (deleteEntityKey) {
+                writePipeline.del(keyStrategy.entityKey(namespace, idValue));
+            }
+            writePipeline.zrem(keyStrategy.hotSetKey(namespace), idValue);
+            if (deleteStaleOwnerKey) {
+                writePipeline.del(ownerKey);
+            }
+            queryIndexManager.appendBatchDeleteCommands(writePipeline, List.of(idValue), List.of(metaValues));
+            writePipeline.sync();
+        }
+        if (hasActiveTenantOwner) {
+            removeTenantMembership(id);
+        }
     }
 
     /**
@@ -558,7 +598,9 @@ public final class RedisPageCacheManager<T, ID> {
         List<String> combinedValues = jedis.mget(combinedKeys);
         List<T> entities = new ArrayList<>(count);
         List<ID> accessed = new ArrayList<>(count);
+        List<String> staleIndexIds = null;
         boolean complete = true;
+        boolean evictRejected = effectiveCachePolicy().hotPolicy().evictWhenRejected();
         for (int index = 0; index < count; index++) {
             String encoded = combinedValues.get(index);
             if (encoded != null && combinedValues.get(count + index) == null) {
@@ -567,14 +609,18 @@ public final class RedisPageCacheManager<T, ID> {
                 if (shouldServeCachedEntity(entity)) {
                     entities.add(entity);
                     accessed.add(id);
-                } else if (effectiveCachePolicy().hotPolicy().evictWhenRejected()) {
+                } else if (evictRejected) {
                     removeEntity(id);
                     complete = false;
                 }
             } else {
-                queryIndexManager.removeById(ids.get(index));
+                if (staleIndexIds == null) staleIndexIds = new ArrayList<>();
+                staleIndexIds.add(ids.get(index));
                 complete = false;
             }
+        }
+        if (staleIndexIds != null) {
+            queryIndexManager.removeBatch(staleIndexIds);
         }
         if (!accessed.isEmpty()) {
             recordEntityAccessBatch(accessed);
@@ -602,34 +648,86 @@ public final class RedisPageCacheManager<T, ID> {
                 entities.size(), effectiveCachePolicy, readShapeGuardrailConfig)) {
             return;
         }
-        for (T entity : entities) {
+        if (entities.isEmpty()) {
+            jedis.commands().del(keyStrategy.pageKey(metadata.redisNamespace(), pageWindow.pageNumber()));
+            return;
+        }
+        int size = entities.size();
+        ArrayList<ID> idObjs = new ArrayList<>(size);
+        String[] idStrings = new String[size];
+        ArrayList<String> encodedList = new ArrayList<>(size);
+        LinkedHashMap<ID, T> entityMap = LinkedHashMap.newLinkedHashMap(size);
+        LinkedHashMap<ID, Map<String, Object>> columnsMap = LinkedHashMap.newLinkedHashMap(size);
+        LinkedHashMap<ID, Long> payloadBytesMap = LinkedHashMap.newLinkedHashMap(size);
+        for (int i = 0; i < size; i++) {
+            T entity = entities.get(i);
             ID id = metadata.idAccessor().apply(entity);
             Map<String, Object> columns = codec.toColumns(entity);
+            queryIndexManager.validateCompositeValues(columns);
             String encoded = codec.toRedisValue(entity);
+            long payloadBytes = estimatePayloadBytes(encoded);
             if (!shouldCacheEntity(columns, CacheAdmissionSource.READ, effectiveCachePolicy)
-                    || !allowTenantQuota(id, columns, estimatePayloadBytes(encoded))) {
+                    || !allowTenantQuota(id, columns, payloadBytes)) {
                 if (effectiveCachePolicy.hotPolicy().evictWhenRejected()) {
                     removeEntity(id);
                 }
                 return;
             }
+            idObjs.add(id);
+            idStrings[i] = String.valueOf(id);
+            encodedList.add(encoded);
+            entityMap.put(id, entity);
+            columnsMap.put(id, columns);
+            payloadBytesMap.put(id, payloadBytes);
         }
-        String pageKey = keyStrategy.pageKey(metadata.redisNamespace(), pageWindow.pageNumber());
-        jedis.commands().del(pageKey);
-        if (entities.isEmpty()) {
-            return;
-        }
-
-        List<String> ids = new ArrayList<>(entities.size());
-        for (T entity : entities) {
-            ID id = metadata.idAccessor().apply(entity);
-            ids.add(String.valueOf(id));
-            cacheEntity(entity, codec.toRedisValue(entity), CacheAdmissionSource.READ);
-        }
-
-        jedis.commands().rpush(pageKey, ids.toArray(String[]::new));
-        if (effectiveCachePolicy.pageTtlSeconds() > 0) {
-            jedis.commands().expire(pageKey, effectiveCachePolicy.pageTtlSeconds());
+        String namespace = metadata.redisNamespace();
+        String pageKey = keyStrategy.pageKey(namespace, pageWindow.pageNumber());
+        Runnable writePage = () -> {
+            var writePipeline = openPipelineQuietly(jedis);
+            if (writePipeline != null) {
+                try (writePipeline) {
+                    long entityTtl = effectiveCachePolicy.entityTtlSeconds();
+                    for (int i = 0; i < size; i++) {
+                        String entityKey = keyStrategy.entityKey(namespace, idObjs.get(i));
+                        if (entityTtl > 0) {
+                            writePipeline.setex(entityKey, entityTtl, encodedList.get(i));
+                        } else {
+                            writePipeline.set(entityKey, encodedList.get(i));
+                        }
+                    }
+                    writePipeline.del(pageKey);
+                    writePipeline.rpush(pageKey, idStrings);
+                    if (effectiveCachePolicy.pageTtlSeconds() > 0) {
+                        writePipeline.expire(pageKey, effectiveCachePolicy.pageTtlSeconds());
+                    }
+                    writePipeline.sync();
+                }
+            } else {
+                long entityTtl = effectiveCachePolicy.entityTtlSeconds();
+                for (int i = 0; i < size; i++) {
+                    String entityKey = keyStrategy.entityKey(namespace, idObjs.get(i));
+                    if (entityTtl > 0) {
+                        jedis.commands().setex(entityKey, entityTtl, encodedList.get(i));
+                    } else {
+                        jedis.commands().set(entityKey, encodedList.get(i));
+                    }
+                }
+                jedis.commands().del(pageKey);
+                jedis.commands().rpush(pageKey, idStrings);
+                if (effectiveCachePolicy.pageTtlSeconds() > 0) {
+                    jedis.commands().expire(pageKey, effectiveCachePolicy.pageTtlSeconds());
+                }
+            }
+            queryIndexManager.reindexBatchWithColumns(entityMap, columnsMap);
+            recordEntityAccessBatch(columnsMap, payloadBytesMap);
+        };
+        if (queryIndexManager.hasCompositeSortIndexes()) {
+            queryIndexManager.withCompositeMutation(() -> {
+                writePage.run();
+                return null;
+            });
+        } else {
+            writePage.run();
         }
     }
 

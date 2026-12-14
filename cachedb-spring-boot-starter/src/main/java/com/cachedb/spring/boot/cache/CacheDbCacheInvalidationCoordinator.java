@@ -144,10 +144,11 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         }
         Ticket beforeFetch(String hash, String encoded) {
             Session observed = session;
-            if (!observed.ready) return new Ticket(this, observed, null, encoded, 0);
+            if (policy.enabled() && !observed.ready) return new Ticket(this, observed, null, encoded, 0);
             lock.lock();
             try {
-                if (session != observed || !observed.ready) return new Ticket(this, observed, null, encoded, 0);
+                if (policy.enabled() && (session != observed || !observed.ready))
+                    return new Ticket(this, observed, null, encoded, 0);
                 long now = System.nanoTime();
                 ScopeStamp scope = current(hash, now);
                 if (scope == null) scope = newScope(hash, now);
@@ -155,8 +156,10 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             } finally { lock.unlock(); }
         }
         private boolean current(Ticket ticket) {
-            return ticket.scope != null && ticket.session == session && session.ready
-                    && ticket.scope.live && scopes.get(ticket.scope.hash) == ticket.scope;
+            if (ticket.scope == null || !ticket.scope.live || scopes.get(ticket.scope.hash) != ticket.scope) {
+                return false;
+            }
+            return !policy.enabled() || (ticket.session == session && session.ready);
         }
         void observe(Ticket ticket, CacheDbCacheStore.Generation generation) {
             lock.lock();
@@ -297,7 +300,9 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         } finally { lifecycle.unlock(); }
     }
     Ticket beforeFetch(Partition partition, String hash, String encoded) {
-        start();
+        if (partition.policy.enabled()) {
+            start();
+        }
         return partition.beforeFetch(hash, encoded);
     }
     String channel() { return channel; }

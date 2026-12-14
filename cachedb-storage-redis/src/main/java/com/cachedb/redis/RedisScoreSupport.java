@@ -26,8 +26,16 @@ final class RedisScoreSupport {
         };
     }
 
+    static boolean isStringColumn(Map<String, String> columnTypes, String column) {
+        if (columnTypes == null || column == null) {
+            return true;
+        }
+        String declaredType = columnTypes.get(column);
+        return declaredType == null || "java.lang.String".equals(declaredType);
+    }
+
     static Double toScore(Map<String, String> columnTypes, String column, Object value) {
-        if (value == null) {
+        if (value == null || !mayHaveScoreIndex(columnTypes, column)) {
             return null;
         }
 

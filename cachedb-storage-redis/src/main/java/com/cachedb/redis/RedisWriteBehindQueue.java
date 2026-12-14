@@ -119,12 +119,51 @@ public final class RedisWriteBehindQueue implements WriteBehindQueue {
                 keyStrategy.compactionPendingKey(
                         operation.metadata().redisNamespace(), operation.id());
         String statsKey = keyStrategy.compactionStatsKey(operation.metadata().redisNamespace());
+        String versionStr = String.valueOf(operation.version());
+        redis.clients.jedis.AbstractPipeline pipe = null;
+        try {
+            pipe = jedis.pipeline();
+        } catch (UnsupportedOperationException ignored) {
+            pipe = null;
+        }
+        if (pipe != null) {
+            redis.clients.jedis.Response<Boolean> existsResp;
+            redis.clients.jedis.Response<Long> setnxResp;
+            try (redis.clients.jedis.AbstractPipeline active = pipe) {
+                existsResp = active.exists(payloadKey);
+                active.hset(payloadKey, body);
+                setnxResp = active.setnx(pendingKey, versionStr);
+                active.sync();
+            }
+            boolean payloadExisted = Boolean.TRUE.equals(existsResp.get());
+            boolean newlyPending = Long.valueOf(1L).equals(setnxResp.get());
+            try (redis.clients.jedis.AbstractPipeline follow = jedis.pipeline()) {
+                if (!payloadExisted) {
+                    follow.hincrBy(statsKey, "payloadCount", 1L);
+                }
+                if (newlyPending) {
+                    follow.hincrBy(statsKey, "pendingCount", 1L);
+                    follow.xadd(
+                            targetCompactionStreamKey,
+                            XAddParams.xAddParams(),
+                            Map.of(
+                                    "namespace", operation.metadata().redisNamespace(),
+                                    "id", String.valueOf(operation.id()),
+                                    "version", versionStr,
+                                    "entity", operation.metadata().entityName()));
+                } else {
+                    follow.set(pendingKey, versionStr);
+                }
+                follow.sync();
+            }
+            return;
+        }
         boolean payloadExists = jedis.commands().exists(payloadKey);
         jedis.commands().hset(payloadKey, body);
         if (!payloadExists) {
             jedis.commands().hincrBy(statsKey, "payloadCount", 1L);
         }
-        if (jedis.commands().setnx(pendingKey, String.valueOf(operation.version())) == 1L) {
+        if (jedis.commands().setnx(pendingKey, versionStr) == 1L) {
             jedis.commands().hincrBy(statsKey, "pendingCount", 1L);
             jedis.commands()
                     .xadd(
@@ -133,10 +172,10 @@ public final class RedisWriteBehindQueue implements WriteBehindQueue {
                             Map.of(
                                     "namespace", operation.metadata().redisNamespace(),
                                     "id", String.valueOf(operation.id()),
-                                    "version", String.valueOf(operation.version()),
+                                    "version", versionStr,
                                     "entity", operation.metadata().entityName()));
         } else {
-            jedis.commands().set(pendingKey, String.valueOf(operation.version()));
+            jedis.commands().set(pendingKey, versionStr);
         }
     }
 

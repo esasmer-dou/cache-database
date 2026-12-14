@@ -35,6 +35,36 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
     private final StoragePerformanceCollector performanceCollector;
     private final MssqlWriteBehindOptions options;
     private final int transactionBatchSize;
+    private final java.util.concurrent.ConcurrentHashMap<SqlShapeKey, MssqlShapePlan> shapePlanCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+    private final java.util.concurrent.locks.ReentrantLock realSqlServerLock = new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.WeakHashMap<Connection, Boolean> realSqlServerCache = new java.util.WeakHashMap<>();
+
+    private record SqlShapeKey(
+            OperationType type,
+            String tableName,
+            String idColumn,
+            String versionColumn,
+            List<String> columnNames) {
+        private static SqlShapeKey of(QueuedWriteOperation op) {
+            List<String> cols = op.type() == OperationType.DELETE
+                    ? List.of()
+                    : List.copyOf(op.columns().keySet());
+            return new SqlShapeKey(op.type(), op.tableName(), op.idColumn(), op.versionColumn(), cols);
+        }
+    }
+
+    private record MssqlShapePlan(
+            String deleteSql,
+            String updateSql,
+            String insertSql,
+            String currentVersionsOpenJsonSql,
+            List<String> updateColNames,
+            JdbcWriteBehindSupport.ColumnKind[] updateKinds,
+            List<String> insertColNames,
+            JdbcWriteBehindSupport.ColumnKind[] insertKinds,
+            JdbcWriteBehindSupport.ColumnKind idKind,
+            boolean openJsonIdEligible) {}
 
     public MssqlWriteBehindFlusher(DataSource dataSource, EntityRegistry entityRegistry) {
         this(
@@ -208,15 +238,19 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             StatementCache statements, List<QueuedWriteOperation> operations, int startIndex)
             throws SQLException {
         QueuedWriteOperation template = operations.get(startIndex);
-        String sql = dialect.deleteSql(template);
-        PreparedStatement statement = statements.get(sql);
-        String idType = JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn());
-        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType);
+        MssqlShapePlan plan = cachedShapePlan(template);
+        PreparedStatement statement = statements.get(plan.deleteSql());
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
+        String table = template.tableName();
+        String idCol = template.idColumn();
+        String verCol = template.versionColumn();
         int index = startIndex;
         while (index < operations.size()) {
             QueuedWriteOperation operation = operations.get(index);
             if (operation.type() != OperationType.DELETE
-                    || !dialect.deleteSql(operation).equals(sql)) {
+                    || !table.equals(operation.tableName())
+                    || !idCol.equals(operation.idColumn())
+                    || !java.util.Objects.equals(verCol, operation.versionColumn())) {
                 break;
             }
             statement.clearParameters();
@@ -251,9 +285,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             StatementCache statements, List<QueuedWriteOperation> operations, int startIndex)
             throws SQLException {
         QueuedWriteOperation template = operations.get(startIndex);
-        List<Map.Entry<String, String>> templateEntries = entries(template);
-        String updateSql = dialect.updateSql(template, templateEntries);
-        String insertSql = dialect.insertSql(template, templateEntries);
+        MssqlShapePlan plan = cachedShapePlan(template);
         // currentVersionsSql binds only 2 parameters per unresolved row (ordinal, id).
         int maxProbeRows =
                 Math.max(1, (MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT - 10) / 2);
@@ -277,18 +309,11 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             index++;
         }
 
-        ArrayList<String> updateColNames = new ArrayList<>(templateEntries.size());
-        for (Map.Entry<String, String> entry : templateEntries) {
-            if (!entry.getKey().equals(template.idColumn())) {
-                updateColNames.add(entry.getKey());
-            }
-        }
-        JdbcWriteBehindSupport.ColumnKind[] updateKinds =
-                JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, updateColNames);
-        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(
-                JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn()));
+        List<String> updateColNames = plan.updateColNames();
+        JdbcWriteBehindSupport.ColumnKind[] updateKinds = plan.updateKinds();
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
 
-        PreparedStatement updateStatement = statements.get(updateSql);
+        PreparedStatement updateStatement = statements.get(plan.updateSql());
         for (QueuedWriteOperation operation : batch) {
             updateStatement.clearParameters();
             int parameterIndex = 1;
@@ -332,7 +357,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         }
 
         if (!unresolved.isEmpty()) {
-            Map<Integer, Long> currentVersions = currentVersions(statements, unresolved);
+            Map<Integer, Long> currentVersions = currentVersions(statements, plan, unresolved);
             ArrayList<QueuedWriteOperation> missing = new ArrayList<>();
             for (int unresolvedIndex = 0; unresolvedIndex < unresolved.size(); unresolvedIndex++) {
                 QueuedWriteOperation operation = unresolved.get(unresolvedIndex);
@@ -355,7 +380,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                                 + currentVersion,
                         "CDB02");
             }
-            insertBatch(statements, insertSql, missing);
+            insertBatch(statements, plan, missing);
         }
         return index;
     }
@@ -386,21 +411,76 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         statement.setLong(parameterIndex, operation.version());
     }
 
+    private MssqlShapePlan cachedShapePlan(QueuedWriteOperation template) {
+        SqlShapeKey key = SqlShapeKey.of(template);
+        MssqlShapePlan cached = shapePlanCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        String idType = JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn());
+        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType);
+        boolean openJsonIdEligible = switch (idKind) {
+            case STRING, INT, LONG, SHORT, BYTE -> true;
+            default -> false;
+        };
+        MssqlShapePlan computed;
+        if (template.type() == OperationType.DELETE) {
+            computed = new MssqlShapePlan(
+                    dialect.deleteSql(template), null, null, null,
+                    List.of(), null, List.of(), null, idKind, openJsonIdEligible);
+        } else {
+            List<Map.Entry<String, String>> templateEntries = entries(template);
+            String updateSql = dialect.updateSql(template, templateEntries);
+            String insertSql = dialect.insertSql(template, templateEntries);
+            String openJsonSql = openJsonIdEligible
+                    ? dialect.currentVersionsOpenJsonSql(template, dialect.sqlCastType(idType))
+                    : null;
+            ArrayList<String> updateColNames = new ArrayList<>(templateEntries.size());
+            ArrayList<String> insertColNames = new ArrayList<>(templateEntries.size());
+            for (Map.Entry<String, String> entry : templateEntries) {
+                insertColNames.add(entry.getKey());
+                if (!entry.getKey().equals(template.idColumn())) {
+                    updateColNames.add(entry.getKey());
+                }
+            }
+            computed = new MssqlShapePlan(
+                    null,
+                    updateSql,
+                    insertSql,
+                    openJsonSql,
+                    List.copyOf(updateColNames),
+                    JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, updateColNames),
+                    List.copyOf(insertColNames),
+                    JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, insertColNames),
+                    idKind,
+                    openJsonIdEligible);
+        }
+        if (shapePlanCache.size() < 256) {
+            shapePlanCache.putIfAbsent(key, computed);
+        }
+        return computed;
+    }
+
     private Map<Integer, Long> currentVersions(
-            StatementCache statements, List<QueuedWriteOperation> operations) throws SQLException {
+            StatementCache statements, MssqlShapePlan plan, List<QueuedWriteOperation> operations) throws SQLException {
+        if (operations.size() > 1
+                && plan.openJsonIdEligible()
+                && plan.currentVersionsOpenJsonSql() != null
+                && isRealSqlServer(statements.connection())) {
+            return currentVersionsOpenJson(statements, plan, operations);
+        }
         QueuedWriteOperation template = operations.get(0);
         PreparedStatement statement =
                 statements.get(dialect.currentVersionsSql(template, operations.size()));
         statement.clearParameters();
         int parameterIndex = 1;
-        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(
-                JdbcWriteBehindSupport.columnType(entityRegistry, template, template.idColumn()));
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
         for (int index = 0; index < operations.size(); index++) {
             QueuedWriteOperation operation = operations.get(index);
             statement.setInt(parameterIndex++, index);
             JdbcWriteBehindSupport.bindTypedValue(statement, parameterIndex++, operation.id(), idKind);
         }
-        LinkedHashMap<Integer, Long> versions = new LinkedHashMap<>();
+        LinkedHashMap<Integer, Long> versions = LinkedHashMap.newLinkedHashMap(operations.size());
         try (ResultSet resultSet = statement.executeQuery()) {
             while (resultSet.next()) {
                 int operationOrdinal = resultSet.getInt(1);
@@ -411,17 +491,67 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         return versions;
     }
 
+    private Map<Integer, Long> currentVersionsOpenJson(
+            StatementCache statements, MssqlShapePlan plan, List<QueuedWriteOperation> operations) throws SQLException {
+        boolean numericId = plan.idKind() != JdbcWriteBehindSupport.ColumnKind.STRING;
+        StringBuilder json = new StringBuilder(operations.size() * 32 + 2);
+        json.append('[');
+        for (int i = 0; i < operations.size(); i++) {
+            if (i > 0) json.append(',');
+            json.append("{\"o\":").append(i).append(",\"id\":");
+            String id = operations.get(i).id();
+            if (numericId) {
+                json.append(id);
+            } else {
+                appendJsonString(json, id);
+            }
+            json.append('}');
+        }
+        json.append(']');
+        PreparedStatement statement = statements.get(plan.currentVersionsOpenJsonSql());
+        statement.clearParameters();
+        statement.setString(1, json.toString());
+        LinkedHashMap<Integer, Long> versions = LinkedHashMap.newLinkedHashMap(operations.size());
+        try (ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+                int operationOrdinal = resultSet.getInt(1);
+                long version = resultSet.getLong(2);
+                versions.put(operationOrdinal, resultSet.wasNull() ? null : version);
+            }
+        }
+        return versions;
+    }
+
+    private static void appendJsonString(StringBuilder out, String value) {
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+            }
+        }
+        out.append('"');
+    }
+
     private void insertBatch(
-            StatementCache statements, String insertSql, List<QueuedWriteOperation> operations)
+            StatementCache statements, MssqlShapePlan plan, List<QueuedWriteOperation> operations)
             throws SQLException {
         if (operations.isEmpty()) {
             return;
         }
-        QueuedWriteOperation template = operations.get(0);
-        ArrayList<String> colNames = new ArrayList<>(template.columns().keySet());
-        JdbcWriteBehindSupport.ColumnKind[] kinds =
-                JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
-        PreparedStatement statement = statements.get(insertSql);
+        List<String> colNames = plan.insertColNames();
+        JdbcWriteBehindSupport.ColumnKind[] kinds = plan.insertKinds();
+        PreparedStatement statement = statements.get(plan.insertSql());
         for (QueuedWriteOperation operation : operations) {
             statement.clearParameters();
             Map<String, String> cols = operation.columns();
@@ -494,20 +624,32 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
     }
 
     private boolean isRealSqlServer(Connection connection) {
+        realSqlServerLock.lock();
+        try {
+            Boolean cached = realSqlServerCache.get(connection);
+            if (cached != null) return cached;
+        } finally {
+            realSqlServerLock.unlock();
+        }
+        boolean result = false;
         try {
             var md = connection.getMetaData();
             String product = md == null ? null : md.getDatabaseProductName();
-            if (product == null || !product.toLowerCase(java.util.Locale.ROOT).contains("sql server")) {
-                return false;
+            if (product != null && product.toLowerCase(java.util.Locale.ROOT).contains("sql server")) {
+                Connection physical = md.getConnection();
+                result = (physical != null && physical.getClass().getName().contains("sqlserver"))
+                        || connection.getClass().getName().contains("sqlserver");
             }
-            Connection physical = md.getConnection();
-            if (physical != null && physical.getClass().getName().contains("sqlserver")) {
-                return true;
-            }
-            return connection.getClass().getName().contains("sqlserver");
         } catch (SQLException ignored) {
-            return false;
+            result = false;
         }
+        realSqlServerLock.lock();
+        try {
+            realSqlServerCache.put(connection, result);
+        } finally {
+            realSqlServerLock.unlock();
+        }
+        return result;
     }
 
     private int swapLockTimeout(Connection connection, int lockTimeoutMillis) throws SQLException {

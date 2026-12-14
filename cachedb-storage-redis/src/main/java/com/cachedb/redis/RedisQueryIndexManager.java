@@ -60,6 +60,8 @@ public final class RedisQueryIndexManager<T, ID> {
         Long fullSetCardinality;
         String plannerEpoch;
         Map<String, T> preloadedEntities;
+        QuerySpec resolvedCandidatesQuery;
+        List<String> resolvedCandidates;
     }
 
     @SuppressWarnings("unchecked")
@@ -329,7 +331,7 @@ public final class RedisQueryIndexManager<T, ID> {
             CompositeBatch batch = compositeBatch(plan, position, count, COMPOSITE_MAX_BYTES - bytes[0]);
             if (batch.blocked()) return compositeFallback();
             examined += batch.positions().size();
-            for (CompositePosition id : batch.positions()) bytes[0] += id.id().getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 32L;
+            for (CompositePosition id : batch.positions()) bytes[0] += com.reactor.cachedb.core.codec.Utf8Length.of(id.id()) + 32L;
             if (bytes[0] >= COMPOSITE_MAX_BYTES) return compositeFallback();
             for (int base = 0; base < batch.positions().size(); base += 128) {
                 compositeDeadline(query, started);
@@ -344,7 +346,7 @@ public final class RedisQueryIndexManager<T, ID> {
                 if (bytes[0] >= COMPOSITE_MAX_BYTES) return compositeFallback();
                 List<String> values = jedis.boundedMget(readKeys, COMPOSITE_MAX_BYTES - bytes[0]);
                 int stride = tenant == null ? 2 : 3;
-                for (String value : values) if (value != null) bytes[0] += value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                for (String value : values) if (value != null) bytes[0] += com.reactor.cachedb.core.codec.Utf8Length.of(value);
                 if (bytes[0] > COMPOSITE_MAX_BYTES) return compositeFallback();
                 for (int i = base; i < end; i++) {
                     CompositePosition observed = batch.positions().get(i);
@@ -360,15 +362,30 @@ public final class RedisQueryIndexManager<T, ID> {
                     if (!observed.id().equals(String.valueOf(metadata.idAccessor().apply(entity))))
                         return compositeFallback();
                     if (tenant != null && !tenant.equals(metadata.extractTenantId(entity))) continue;
-                    Map<String, Object> columns = codec.toColumns(entity);
-                    if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
-                            metadata.columnTypes().get(plan.sortColumn()), columns.get(plan.sortColumn())))
-                        return compositeFallback();
-                    Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), columns.get(plan.sortColumn()));
-                    if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
-                        return compositeFallback();
+                    Object sortVal;
+                    boolean matched;
+                    if (codec.directColumnAccess()) {
+                        sortVal = codec.entityColumnValue(entity, plan.sortColumn());
+                        if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
+                                metadata.columnTypes().get(plan.sortColumn()), sortVal))
+                            return compositeFallback();
+                        Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
+                        if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
+                            return compositeFallback();
+                        matched = queryEvaluator.matches(entity, codec, query.rootGroup());
+                    } else {
+                        Map<String, Object> columns = codec.toColumns(entity);
+                        sortVal = columns.get(plan.sortColumn());
+                        if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
+                                metadata.columnTypes().get(plan.sortColumn()), sortVal))
+                            return compositeFallback();
+                        Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
+                        if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
+                            return compositeFallback();
+                        matched = queryEvaluator.matches(columns, query.rootGroup());
+                    }
                     // Widened score bounds avoid dropping values rounded to the same double.
-                    if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(entity)) continue;
+                    if (!matched || !admission.test(entity)) continue;
                     accepted.add(new CompositeRow<>(entity, observed));
                     if (accepted.size() > target) return compositeWindow(accepted, query, true, round, examined);
                 }
@@ -420,7 +437,7 @@ public final class RedisQueryIndexManager<T, ID> {
             }
             if (bytes >= COMPOSITE_MAX_BYTES) throw new IllegalStateException("Composite fallback byte budget exceeded");
             List<String> values = jedis.boundedMget(readKeys, COMPOSITE_MAX_BYTES - bytes);
-            for (String value : values) if (value != null) bytes += value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            for (String value : values) if (value != null) bytes += com.reactor.cachedb.core.codec.Utf8Length.of(value);
             if (bytes > COMPOSITE_MAX_BYTES) throw new IllegalStateException("Composite fallback byte budget exceeded");
             int stride = tenant == null ? 2 : 3;
             for (int i = base; i < end; i++) {
@@ -431,9 +448,16 @@ public final class RedisQueryIndexManager<T, ID> {
                 if (!ids.get(i).equals(String.valueOf(metadata.idAccessor().apply(entity))))
                     throw new IllegalStateException("Composite fallback payload identity mismatch");
                 if (tenant != null && !tenant.equals(metadata.extractTenantId(entity))) continue;
-                Map<String, Object> columns = codec.toColumns(entity);
-                if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(entity)) continue;
-                Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), columns.get(plan.sortColumn()));
+                Object sortVal;
+                if (codec.directColumnAccess()) {
+                    if (!queryEvaluator.matches(entity, codec, query.rootGroup()) || !admission.test(entity)) continue;
+                    sortVal = codec.entityColumnValue(entity, plan.sortColumn());
+                } else {
+                    Map<String, Object> columns = codec.toColumns(entity);
+                    if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(entity)) continue;
+                    sortVal = columns.get(plan.sortColumn());
+                }
+                Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
                 if (score == null || !Double.isFinite(score))
                     throw new IllegalStateException("Null/non-finite composite cursor scores are unsupported; use a non-cursor query");
                 CompositePosition position = new CompositePosition(score, ids.get(i));
@@ -644,7 +668,7 @@ public final class RedisQueryIndexManager<T, ID> {
         long bytes = 0, started = System.nanoTime();
         for (String id : ids) {
             RedisCompositeIndexes.validateMember(id);
-            bytes += id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            bytes += com.reactor.cachedb.core.codec.Utf8Length.of(id);
         }
         for (int base = 0; base < ids.size(); base += 128) {
             compositeDeadline(query, started);
@@ -657,7 +681,7 @@ public final class RedisQueryIndexManager<T, ID> {
             }
             if (bytes >= COMPOSITE_MAX_BYTES) throw new IllegalStateException("Composite fallback byte budget exceeded");
             var values = jedis.boundedMget(keys, COMPOSITE_MAX_BYTES - bytes);
-            for (String value : values) if (value != null) bytes += value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            for (String value : values) if (value != null) bytes += com.reactor.cachedb.core.codec.Utf8Length.of(value);
             int stride = tenant == null ? 2 : 3;
             for (int i = base; i < end; i++) {
                 int offset = (i - base) * stride;
@@ -697,14 +721,20 @@ public final class RedisQueryIndexManager<T, ID> {
             if (!identities.add(id)) throw new IllegalStateException("Duplicate source identity cannot certify lexical pagination");
             compositeDeadline(query, started);
             if (countPayloads) {
-                bytes += id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 32L;
+                bytes += com.reactor.cachedb.core.codec.Utf8Length.of(id) + 32L;
                 String payload = codec.toRedisValue(row);
-                bytes += payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                bytes += com.reactor.cachedb.core.codec.Utf8Length.of(payload);
             }
             if (bytes > COMPOSITE_MAX_BYTES) throw new IllegalStateException("Composite materialized byte budget exceeded");
-            var columns = codec.toColumns(row);
-            if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(row)) continue;
-            Object value = columns.get(plan.sortColumn());
+            Object value;
+            if (codec.directColumnAccess()) {
+                if (!queryEvaluator.matches(row, codec, query.rootGroup()) || !admission.test(row)) continue;
+                value = codec.entityColumnValue(row, plan.sortColumn());
+            } else {
+                var columns = codec.toColumns(row);
+                if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(row)) continue;
+                value = columns.get(plan.sortColumn());
+            }
             if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
                     metadata.columnTypes().get(plan.sortColumn()), value))
                 throw new IllegalStateException("Null or mismatched runtime score type is not a lexical cursor value");
@@ -730,7 +760,9 @@ public final class RedisQueryIndexManager<T, ID> {
         CompositePlan plan = compositePlan(query, false, indexName);
         var rows = new ArrayList<CompositeLongRow<T>>(fast.get().rows().size());
         for (var row : fast.get().rows()) {
-            Object value = codec.toColumns(row.entity()).get(plan.sortColumn());
+            Object value = codec.directColumnAccess()
+                    ? codec.entityColumnValue(row.entity(), plan.sortColumn())
+                    : codec.toColumns(row.entity()).get(plan.sortColumn());
             if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.long53Value(value)
                     || Double.compare((double) (Long) value, row.position().score()) != 0)
                 return java.util.Optional.empty();
@@ -769,12 +801,19 @@ public final class RedisQueryIndexManager<T, ID> {
             RedisCompositeIndexes.validateMember(id);
             if (!identities.add(id)) throw new IllegalStateException("Duplicate source identity cannot certify lexical pagination");
             compositeDeadline(query, started);
-            if (countPayloads) bytes += id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 32L
-                    + codec.toRedisValue(row).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (countPayloads) bytes += com.reactor.cachedb.core.codec.Utf8Length.of(id) + 32L
+                    + com.reactor.cachedb.core.codec.Utf8Length.of(codec.toRedisValue(row));
             if (bytes > COMPOSITE_MAX_BYTES) throw new IllegalStateException("Composite materialized byte budget exceeded");
-            var columns = codec.toColumns(row);
-            if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(row)) continue;
-            if (!(columns.get(plan.sortColumn()) instanceof Long value))
+            Object sortValue;
+            if (codec.directColumnAccess()) {
+                if (!queryEvaluator.matches(row, codec, query.rootGroup()) || !admission.test(row)) continue;
+                sortValue = codec.entityColumnValue(row, plan.sortColumn());
+            } else {
+                var columns = codec.toColumns(row);
+                if (!queryEvaluator.matches(columns, query.rootGroup()) || !admission.test(row)) continue;
+                sortValue = columns.get(plan.sortColumn());
+            }
+            if (!(sortValue instanceof Long value))
                 throw new IllegalStateException("Redis Long lexical cursor requires a non-null exact Long payload value");
             var position = new CompositeLongPosition(value, id);
             if (after == null || compareCompositeLongPositions(position, after, plan.descending()) > 0)
@@ -955,15 +994,23 @@ public final class RedisQueryIndexManager<T, ID> {
     private final RedisCompositeMigrationFence compositeFence;
     private final boolean compositeSortedEnabled;
     private final Set<String> indexedColumns;
+    private final Map<String, List<String>> cachedPartitionedSorts;
     private static final int MAX_PLANNER_CACHE_ENTRIES = 2048;
     private static final int MAX_HISTOGRAM_CACHE_ENTRIES = 256;
     private static final long LEARNED_STATS_PERSIST_DEBOUNCE_MILLIS = 5_000L;
     private static final long LEARNED_STATS_PERSIST_SAMPLE_STRIDE = 16L;
+    private static final LearnedStats ABSENT_LEARNED_STATS = new LearnedStats(0L, 0L);
     private final Map<String, CachedEstimate> cardinalityCache = new ConcurrentHashMap<>();
     private final Map<String, CachedHistogram> histogramCache = new ConcurrentHashMap<>();
     private final Map<String, CachedLearnedStats> learnedStatsCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LearnedStats> pendingLearnedPersists = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicBoolean learnedPersistInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+    private final ConcurrentHashMap<String, PendingEstimatePersist> pendingEstimatePersists = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicBoolean estimatePersistInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+    private final ConcurrentHashMap<String, List<QueryHistogramBucket>> pendingHistogramPersists = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicBoolean histogramPersistInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+
+    private record PendingEstimatePersist(QueryFilter filter, QueryCardinalityEstimate estimate) {}
 
     int learnedStatsCacheSize() {
         return learnedStatsCache.size();
@@ -1044,6 +1091,16 @@ public final class RedisQueryIndexManager<T, ID> {
                         keyStrategy.compositeIndexSignatureKey(metadata.redisNamespace()) + ":long53:" + entry.getKey())).toList();
         this.compositeFence = new RedisCompositeMigrationFence(jedis, keyStrategy, metadata.redisNamespace(),
                 long53Domains.stream().map(Long53Domain::key).toList());
+        LinkedHashMap<String, List<String>> precomputedPartitions = new LinkedHashMap<>();
+        if (supportsPartitionedExactSortIndexes()) {
+            for (String partition : partitionedExactSortColumns()) {
+                List<String> sortCols = partitionedSortColumns(partition);
+                if (!sortCols.isEmpty()) {
+                    precomputedPartitions.put(partition, List.copyOf(sortCols));
+                }
+            }
+        }
+        this.cachedPartitionedSorts = Collections.unmodifiableMap(precomputedPartitions);
         if (!metadata.compositeExactIndexes().isEmpty()) checkCompositeSignature();
         if (metadata.columns().contains(PROJECTION_TENANT_MARKER)) throw new IllegalArgumentException("Reserved projection tenant metadata column");
     }
@@ -1167,26 +1224,43 @@ public final class RedisQueryIndexManager<T, ID> {
             long rebuiltEntityCount = 0L;
             String cursor = "0";
             int iterations = 0;
+            String entityPrefix = keyStrategy.entityPattern(namespace);
+            int prefixLen = entityPrefix.length() - 1;
             do {
                 if (++iterations > 100_000) throw new IllegalStateException("Index rebuild scan exceeds 100000 iterations; indexes remain degraded");
                 redis.clients.jedis.resps.ScanResult<String> scan =
                         jedis.scan(
                                 cursor,
                                 new redis.clients.jedis.params.ScanParams()
-                                        .match(keyStrategy.entityPattern(namespace))
+                                        .match(entityPrefix)
                                         .count(Math.min(1000, Math.max(64, config.plannerStatisticsSampleSize() * 4))));
-                for (String entityKey : scan.getResult()) {
-                String id = entityKey.substring(keyStrategy.entityPattern(namespace).length() - 1);
-                    if (jedis.commands().exists(keyStrategy.tombstoneKey(namespace, id))) {
-                        continue;
+                List<String> scannedKeys = scan.getResult();
+                for (int base = 0; base < scannedKeys.size(); base += 128) {
+                    int end = Math.min(scannedKeys.size(), base + 128);
+                    int chunkCount = end - base;
+                    String[] mgetKeys = new String[chunkCount * 2];
+                    for (int i = 0; i < chunkCount; i++) {
+                        String entityKey = scannedKeys.get(base + i);
+                        String id = entityKey.substring(prefixLen);
+                        mgetKeys[i] = entityKey;
+                        mgetKeys[chunkCount + i] = keyStrategy.tombstoneKey(namespace, id);
                     }
-                    String payload = jedis.commands().get(entityKey);
-                    if (payload == null || payload.isBlank()) {
-                        continue;
+                    List<String> fetched = jedis.mget(mgetKeys);
+                    ArrayList<T> batch = new ArrayList<>(chunkCount);
+                    for (int i = 0; i < chunkCount; i++) {
+                        if (fetched.get(chunkCount + i) != null) {
+                            continue;
+                        }
+                        String payload = fetched.get(i);
+                        if (payload == null || payload.isBlank()) {
+                            continue;
+                        }
+                        batch.add(codec.fromRedisValue(payload));
                     }
-                    T entity = codec.fromRedisValue(payload);
-                    reindexEntity(entity, false);
-                    rebuiltEntityCount++;
+                    if (!batch.isEmpty()) {
+                        reindexEntities(batch, false);
+                        rebuiltEntityCount += batch.size();
+                    }
                 }
                 cursor = scan.getCursor();
             } while (!"0".equals(cursor));
@@ -1266,10 +1340,7 @@ public final class RedisQueryIndexManager<T, ID> {
         cardinalityCache.clear();
         histogramCache.clear();
         learnedStatsCache.clear();
-        Map<String,List<String>> partitions = new LinkedHashMap<>();
-        if (supportsPartitionedExactSortIndexes()) {
-            for (String partition : partitionedExactSortColumns()) partitions.put(partition,partitionedSortColumns(partition));
-        }
+        Map<String, List<String>> partitions = cachedPartitionedSorts;
         try (AbstractPipeline write = jedis.pipeline()) {
             for (int i = 0; i < ids.size(); i++) {
                 var plan = plans.get(i);
@@ -1293,7 +1364,7 @@ public final class RedisQueryIndexManager<T, ID> {
             return;
         }
 
-        invalidatePlannerStatistics();
+        invalidateLocalPlannerStatistics();
         ArrayList<String> idValues = new ArrayList<>(candidates.size());
         ArrayList<Map<String, Object>> entityColumns = new ArrayList<>(candidates.size());
         ArrayList<Response<Map<String, String>>> priorMetaResponses =
@@ -1335,15 +1406,15 @@ public final class RedisQueryIndexManager<T, ID> {
                     writePipeline.hset(keyStrategy.indexMetaKey(namespace, idValue), metaValues);
                 }
             }
+            if (config.plannerStatisticsPersisted()) {
+                writePipeline.incr(keyStrategy.indexPlannerEpochKey(namespace));
+            }
             writePipeline.sync();
         }
     }
 
     RedisPurgeIndexLayout purgeLayout() {
-        var partitions = new LinkedHashMap<String, List<String>>();
-        for (String column : partitionedExactSortColumns())
-            partitions.put(column, partitionedSortColumns(column));
-        return new RedisPurgeIndexLayout(metadata, keyStrategy, config, partitions, compositeFence.identityKeys());
+        return new RedisPurgeIndexLayout(metadata, keyStrategy, config, cachedPartitionedSorts, compositeFence.identityKeys());
     }
 
     void purgeInvalidateLocalStatistics() {
@@ -1358,12 +1429,65 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private void removeByIdUnfenced(Object id) {
-        invalidatePlannerStatistics();
+        invalidateLocalPlannerStatistics();
         String idValue = String.valueOf(id);
         Map<String, String> metaValues = jedis.commands().hgetAll(keyStrategy.indexMetaKey(metadata.redisNamespace(), idValue));
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             appendDeleteCommands(pipeline, idValue, metaValues);
+            if (config.plannerStatisticsPersisted()) {
+                pipeline.incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
+            }
             pipeline.sync();
+        }
+    }
+
+    void removeBatch(Collection<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        if (ids.size() == 1) {
+            removeById(ids.iterator().next());
+            return;
+        }
+        if (!hasCompositeSortIndexes()) {
+            removeBatchUnfenced(ids);
+            return;
+        }
+        withCompositeMutation(() -> {
+            removeBatchUnfenced(ids);
+            return null;
+        });
+    }
+
+    private void removeBatchUnfenced(Collection<String> ids) {
+        List<String> idList = ids instanceof List<String> list ? list : new ArrayList<>(ids);
+        String namespace = metadata.redisNamespace();
+        AbstractPipeline readPipe = null;
+        try {
+            readPipe = jedis.pipeline();
+        } catch (RuntimeException ignored) {
+            readPipe = null;
+        }
+        if (readPipe == null) {
+            for (String id : idList) {
+                removeByIdUnfenced(id);
+            }
+            return;
+        }
+        ArrayList<Response<Map<String, String>>> responses = new ArrayList<>(idList.size());
+        try (AbstractPipeline activeRead = readPipe) {
+            for (int i = 0; i < idList.size(); i++) {
+                responses.add(activeRead.hgetAll(keyStrategy.indexMetaKey(namespace, idList.get(i))));
+            }
+            activeRead.sync();
+        }
+        ArrayList<Map<String, String>> metas = new ArrayList<>(idList.size());
+        for (int i = 0; i < responses.size(); i++) {
+            metas.add(responses.get(i).get());
+        }
+        try (AbstractPipeline writePipe = jedis.pipeline()) {
+            appendBatchDeleteCommands(writePipe, idList, metas);
+            writePipe.sync();
         }
     }
 
@@ -1374,9 +1498,12 @@ public final class RedisQueryIndexManager<T, ID> {
         if (idValues.isEmpty()) {
             return;
         }
-        invalidatePlannerStatistics();
+        invalidateLocalPlannerStatistics();
         for (int i = 0; i < idValues.size(); i++) {
             appendDeleteCommands(writePipeline, idValues.get(i), metaValuesList.get(i));
+        }
+        if (config.plannerStatisticsPersisted()) {
+            writePipeline.incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
         }
     }
 
@@ -1387,37 +1514,49 @@ public final class RedisQueryIndexManager<T, ID> {
             RedisCompositeIndexes.validateSortMeta(metaValues);
         }
         if (metaValues != null && !metaValues.isEmpty()) {
+            Map<String, String> columnTypes = metadata.columnTypes();
             for (Map.Entry<String, String> entry : metaValues.entrySet()) {
-                if (entry.getKey().equals(PROJECTION_TENANT_MARKER)) {
+                String col = entry.getKey();
+                if (col.equals(PROJECTION_TENANT_MARKER)) {
                     pipeline.srem(keyStrategy.indexExactKey(metadata.redisNamespace(),PROJECTION_TENANT_MARKER,encodeKeyPart(entry.getValue())),idValue); continue;
                 }
-                if (entry.getKey().startsWith(RedisCompositeIndexes.MARKER)) {
+                if (col.startsWith(RedisCompositeIndexes.MARKER)) {
                     pipeline.srem(entry.getValue(), idValue); continue;
                 }
-                if (entry.getKey().startsWith(RedisCompositeIndexes.SORT_MARKER)) {
+                if (col.startsWith(RedisCompositeIndexes.SORT_MARKER)) {
                     pipeline.zrem(RedisCompositeIndexes.sortEntry(entry.getValue()).key(), idValue); continue;
                 }
                 if (config.exactIndexEnabled()) {
                     pipeline.srem(
                             keyStrategy.indexExactKey(
                                     metadata.redisNamespace(),
-                                    entry.getKey(),
+                                    col,
                                     encodeKeyPart(entry.getValue())),
                             idValue);
                 }
-                removeStringValueIndex(
-                        pipeline, idValue, entry.getKey(), decodeValue(entry.getValue()));
-                pipeline.zrem(
-                        keyStrategy.indexSortKey(metadata.redisNamespace(), entry.getKey()),
-                        idValue);
+                if ((config.prefixIndexEnabled() || config.textIndexEnabled())
+                        && RedisScoreSupport.isStringColumn(columnTypes, col)) {
+                    removeStringValueIndex(
+                            pipeline, idValue, col, decodeValue(entry.getValue()));
+                }
+                if (config.rangeIndexEnabled() && RedisScoreSupport.mayHaveScoreIndex(columnTypes, col)) {
+                    pipeline.zrem(
+                            keyStrategy.indexSortKey(metadata.redisNamespace(), col),
+                            idValue);
+                }
             }
             removePartitionedSortIndexes(pipeline, idValue, metaValues);
             pipeline.del(metaKey);
         } else {
             if (!metadata.compositeSortColumns().isEmpty()) markIndexFeaturesDegraded();
-            for (String column : metadata.columns()) {
-                pipeline.zrem(
-                        keyStrategy.indexSortKey(metadata.redisNamespace(), column), idValue);
+            if (config.rangeIndexEnabled()) {
+                Map<String, String> columnTypes = metadata.columnTypes();
+                for (String column : metadata.columns()) {
+                    if (RedisScoreSupport.mayHaveScoreIndex(columnTypes, column)) {
+                        pipeline.zrem(
+                                keyStrategy.indexSortKey(metadata.redisNamespace(), column), idValue);
+                    }
+                }
             }
         }
         pipeline.srem(keyStrategy.indexAllKey(metadata.redisNamespace()), idValue);
@@ -1459,13 +1598,10 @@ public final class RedisQueryIndexManager<T, ID> {
                 throw new IllegalStateException("Projection requires established base tenant ownership");
             next.put(PROJECTION_TENANT_MARKER, owner);
         }
-        var partitions = new LinkedHashMap<String,List<String>>();
-        if (supportsPartitionedExactSortIndexes())
-            for (String partition : partitionedExactSortColumns()) partitions.put(partition, partitionedSortColumns(partition));
         var plan = RedisIndexMutationPlanner.plan(prior, next, true);
         try (var buffer = new RedisProjectionCommandBuffer()) {
             RedisIndexMutationPlanner.apply(buffer,keyStrategy,metadata,config,
-                    String.valueOf(metadata.idAccessor().apply(entity)),values,plan,partitions);
+                    String.valueOf(metadata.idAccessor().apply(entity)),values,plan,cachedPartitionedSorts);
             return buffer.commands();
         }
     }
@@ -2196,10 +2332,48 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private LinkedHashMap<String, double[]> loadCandidateScores(
             List<String> orderedIds, List<QuerySort> sorts) {
-        ArrayList<List<Response<Double>>> responses = new ArrayList<>(sorts.size());
+        int idCount = orderedIds.size();
+        int sortCount = sorts.size();
+        LinkedHashMap<String, double[]> scoresById = LinkedHashMap.newLinkedHashMap(idCount);
+        for (int i = 0; i < idCount; i++) {
+            scoresById.put(orderedIds.get(i), new double[sortCount]);
+        }
+        String[] idArray = orderedIds.toArray(String[]::new);
+        boolean usedZmscore = false;
+        try {
+            ArrayList<Response<List<Double>>> batchResponses = new ArrayList<>(sortCount);
+            try (AbstractPipeline pipeline = jedis.pipeline()) {
+                for (int sortIndex = 0; sortIndex < sortCount; sortIndex++) {
+                    String sortKey = keyStrategy.indexSortKey(metadata.redisNamespace(), sorts.get(sortIndex).column());
+                    batchResponses.add(pipeline.zmscore(sortKey, idArray));
+                }
+                pipeline.sync();
+            }
+            usedZmscore = true;
+            for (int sortIndex = 0; sortIndex < sortCount; sortIndex++) {
+                QuerySort sort = sorts.get(sortIndex);
+                List<Double> scores = batchResponses.get(sortIndex).get();
+                if (scores == null || scores.size() != idCount) {
+                    usedZmscore = false;
+                    break;
+                }
+                double missing = missingSortScore(sort);
+                for (int idIndex = 0; idIndex < idCount; idIndex++) {
+                    Double score = scores.get(idIndex);
+                    scoresById.get(orderedIds.get(idIndex))[sortIndex] = score == null ? missing : score;
+                }
+            }
+        } catch (RuntimeException unsupported) {
+            usedZmscore = false;
+        }
+        if (usedZmscore) {
+            return scoresById;
+        }
+
+        ArrayList<List<Response<Double>>> responses = new ArrayList<>(sortCount);
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (QuerySort sort : sorts) {
-                ArrayList<Response<Double>> scoreResponses = new ArrayList<>(orderedIds.size());
+                ArrayList<Response<Double>> scoreResponses = new ArrayList<>(idCount);
                 String sortKey = keyStrategy.indexSortKey(metadata.redisNamespace(), sort.column());
                 for (String id : orderedIds) {
                     scoreResponses.add(pipeline.zscore(sortKey, id));
@@ -2208,18 +2382,13 @@ public final class RedisQueryIndexManager<T, ID> {
             }
             pipeline.sync();
         }
-
-        LinkedHashMap<String, double[]> scoresById = new LinkedHashMap<>(orderedIds.size());
-        for (String id : orderedIds) {
-            scoresById.put(id, new double[sorts.size()]);
-        }
-        for (int sortIndex = 0; sortIndex < sorts.size(); sortIndex++) {
+        for (int sortIndex = 0; sortIndex < sortCount; sortIndex++) {
             QuerySort sort = sorts.get(sortIndex);
+            double missing = missingSortScore(sort);
             List<Response<Double>> scoreResponses = responses.get(sortIndex);
-            for (int idIndex = 0; idIndex < orderedIds.size(); idIndex++) {
+            for (int idIndex = 0; idIndex < idCount; idIndex++) {
                 Double score = scoreResponses.get(idIndex).get();
-                scoresById.get(orderedIds.get(idIndex))[sortIndex] =
-                        score == null ? missingSortScore(sort) : score;
+                scoresById.get(orderedIds.get(idIndex))[sortIndex] = score == null ? missing : score;
             }
         }
         return scoresById;
@@ -2728,6 +2897,10 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private List<String> resolveIndexedAndResidualCandidates(QuerySpec querySpec) {
+        IndexQueryScope<T> scope = activeQueryScope.get();
+        if (scope != null && scope.resolvedCandidatesQuery == querySpec && scope.resolvedCandidates != null) {
+            return scope.resolvedCandidates;
+        }
         Set<String> candidates = resolveIndexedCandidates(querySpec.rootGroup()).candidates();
         if (candidates == null) {
             candidates =
@@ -2739,7 +2912,12 @@ public final class RedisQueryIndexManager<T, ID> {
         if (!fullyIndexed(querySpec.rootGroup()) && !candidates.isEmpty()) {
             candidates = filterResidualCandidates(candidates, querySpec.rootGroup());
         }
-        return new ArrayList<>(candidates);
+        List<String> result = new ArrayList<>(candidates);
+        if (scope != null) {
+            scope.resolvedCandidatesQuery = querySpec;
+            scope.resolvedCandidates = result;
+        }
+        return result;
     }
 
     private Resolution resolveIndexedCandidates(QueryNode node) {
@@ -3048,23 +3226,37 @@ public final class RedisQueryIndexManager<T, ID> {
         if (tokens.isEmpty()) {
             return null;
         }
+        if (tokens.size() == 1) {
+            return boundedSetMembers(
+                    keyStrategy.indexTokenKey(
+                            metadata.redisNamespace(), column, encodeKeyPart(tokens.get(0))),
+                    "text token index " + column);
+        }
 
+        ArrayList<String> tokenKeys = new ArrayList<>(tokens.size());
+        for (int i = 0; i < tokens.size(); i++) {
+            tokenKeys.add(
+                    keyStrategy.indexTokenKey(
+                            metadata.redisNamespace(), column, encodeKeyPart(tokens.get(i))));
+        }
+        Map<String, Set<String>> fetched =
+                jedis.smembersBatch(tokenKeys, config.maxMaterializedCandidateIds());
         LinkedHashSet<String> candidates = null;
-        for (String token : tokens) {
-            LinkedHashSet<String> tokenMatches =
-                    boundedSetMembers(
-                            keyStrategy.indexTokenKey(
-                                    metadata.redisNamespace(), column, encodeKeyPart(token)),
-                            "text token index " + column);
-            candidates =
-                    candidates == null
-                            ? tokenMatches
-                            : new LinkedHashSet<>(intersect(candidates, tokenMatches));
-            if (candidates.isEmpty()) {
-                return candidates;
+        for (int i = 0; i < tokenKeys.size(); i++) {
+            Set<String> tokenMatches = fetched.get(tokenKeys.get(i));
+            if (tokenMatches == null || tokenMatches.isEmpty()) {
+                return new LinkedHashSet<>();
+            }
+            if (candidates == null) {
+                candidates = new LinkedHashSet<>(tokenMatches);
+            } else {
+                candidates.retainAll(tokenMatches);
+                if (candidates.isEmpty()) {
+                    return candidates;
+                }
             }
         }
-        return candidates;
+        return candidates == null ? new LinkedHashSet<>() : candidates;
     }
 
     private LinkedHashSet<String> filterResidualCandidates(
@@ -3516,13 +3708,15 @@ public final class RedisQueryIndexManager<T, ID> {
             return mappedIds;
         }
 
+        boolean directAccess = rawBinding.codec().directColumnAccess();
         for (String payload : payloads) {
             if (payload == null) {
                 continue;
             }
             Object targetEntity = rawBinding.codec().fromRedisValue(payload);
-            Map<String, Object> targetColumns = rawBinding.codec().toColumns(targetEntity);
-            Object ownerId = targetColumns.get(mappedByColumn);
+            Object ownerId = directAccess
+                    ? rawBinding.codec().entityColumnValue(targetEntity, mappedByColumn)
+                    : rawBinding.codec().toColumns(targetEntity).get(mappedByColumn);
             if (ownerId != null) {
                 mappedIds.add(String.valueOf(ownerId));
             }
@@ -3574,16 +3768,17 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private void upsertPartitionedSortIndexes(
             AbstractPipeline pipeline, String idValue, Map<String, Object> columns) {
-        if (!supportsPartitionedExactSortIndexes() || columns == null || columns.isEmpty()) {
+        if (cachedPartitionedSorts.isEmpty() || columns == null || columns.isEmpty()) {
             return;
         }
-        for (String exactColumn : partitionedExactSortColumns()) {
+        for (Map.Entry<String, List<String>> entry : cachedPartitionedSorts.entrySet()) {
+            String exactColumn = entry.getKey();
             Object exactValue = columns.get(exactColumn);
             if (exactValue == null && !columns.containsKey(exactColumn)) {
                 continue;
             }
             String encodedExactValue = encodeKeyPart(serializeValue(exactValue));
-            for (String sortColumn : partitionedSortColumns(exactColumn)) {
+            for (String sortColumn : entry.getValue()) {
                 Double score =
                         RedisScoreSupport.toScore(
                                 metadata.columnTypes(), sortColumn, columns.get(sortColumn));
@@ -3604,18 +3799,19 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private void removePartitionedSortIndexes(
             AbstractPipeline pipeline, String idValue, Map<String, String> priorMetaValues) {
-        if (!supportsPartitionedExactSortIndexes()
+        if (cachedPartitionedSorts.isEmpty()
                 || priorMetaValues == null
                 || priorMetaValues.isEmpty()) {
             return;
         }
-        for (String exactColumn : partitionedExactSortColumns()) {
+        for (Map.Entry<String, List<String>> entry : cachedPartitionedSorts.entrySet()) {
+            String exactColumn = entry.getKey();
             String serializedExactValue = priorMetaValues.get(exactColumn);
             if (serializedExactValue == null) {
                 continue;
             }
             String encodedExactValue = encodeKeyPart(serializedExactValue);
-            for (String sortColumn : partitionedSortColumns(exactColumn)) {
+            for (String sortColumn : entry.getValue()) {
                 pipeline.zrem(
                         keyStrategy.indexPartitionSortKey(
                                 metadata.redisNamespace(),
@@ -4079,6 +4275,8 @@ public final class RedisQueryIndexManager<T, ID> {
 
         Map<String, String> fields = loadLearnedStatsFieldsSafely(expression);
         if (fields == null || fields.isEmpty()) {
+            // Negative-cache misses for the planner TTL window to avoid repeated HGETALL RTTs on reads.
+            boundedPut(learnedStatsCache, cacheKey, new CachedLearnedStats(ABSENT_LEARNED_STATS, now, 0L, 0L), MAX_PLANNER_CACHE_ENTRIES);
             return null;
         }
         LearnedStats learnedStats =
@@ -4287,25 +4485,73 @@ public final class RedisQueryIndexManager<T, ID> {
         long clearedCount = 0L;
         String cursor = "0";
         int iterations = 0;
+        String ns = metadata.redisNamespace();
+        String sigKey = keyStrategy.compositeIndexSignatureKey(ns);
+        String degradedKey = keyStrategy.indexDegradedKey(ns);
+        ArrayList<String> deleteBatch = new ArrayList<>(256);
         do {
             if (++iterations > 100_000) throw new IllegalStateException("Index cleanup scan exceeds 100000 iterations; indexes remain degraded");
             redis.clients.jedis.resps.ScanResult<String> scan =
                     jedis.scan(
                             cursor,
                             new redis.clients.jedis.params.ScanParams()
-                                    .match(keyStrategy.indexPattern(metadata.redisNamespace()))
+                                    .match(keyStrategy.indexPattern(ns))
                                     .count(256));
             for (String key : scan.getResult()) {
                 if (lockKey.equals(key) || compositeFence.reserved(key)
-                        || keyStrategy.compositeIndexSignatureKey(metadata.redisNamespace()).equals(key)
-                        || keyStrategy.indexDegradedKey(metadata.redisNamespace()).equals(key)) {
+                        || sigKey.equals(key)
+                        || degradedKey.equals(key)) {
                     continue;
                 }
-                clearedCount += jedis.commands().del(key);
+                deleteBatch.add(key);
+                if (deleteBatch.size() >= 256) {
+                    clearedCount += flushDeleteBatch(deleteBatch);
+                    deleteBatch.clear();
+                }
             }
             cursor = scan.getCursor();
         } while (!"0".equals(cursor));
+        if (!deleteBatch.isEmpty()) {
+            clearedCount += flushDeleteBatch(deleteBatch);
+        }
         return clearedCount;
+    }
+
+    private long flushDeleteBatch(List<String> keys) {
+        if (keys.isEmpty()) {
+            return 0L;
+        }
+        if (keys.size() == 1) {
+            return jedis.commands().del(keys.get(0));
+        }
+        AbstractPipeline pipe = null;
+        try {
+            pipe = jedis.pipeline();
+        } catch (RuntimeException ignored) {
+            pipe = null;
+        }
+        if (pipe == null) {
+            long removed = 0L;
+            for (int i = 0; i < keys.size(); i++) {
+                removed += jedis.commands().del(keys.get(i));
+            }
+            return removed;
+        }
+        ArrayList<Response<Long>> responses = new ArrayList<>(keys.size());
+        try (AbstractPipeline activePipe = pipe) {
+            for (int i = 0; i < keys.size(); i++) {
+                responses.add(activePipe.del(keys.get(i)));
+            }
+            activePipe.sync();
+        }
+        long removed = 0L;
+        for (int i = 0; i < responses.size(); i++) {
+            Long val = responses.get(i).get();
+            if (val != null) {
+                removed += val;
+            }
+        }
+        return removed;
     }
 
     private List<String> scanAllEntityIds() {
@@ -4328,7 +4574,7 @@ public final class RedisQueryIndexManager<T, ID> {
                     String id = key.substring(prefix.length());
                     if (hasCompositeSortIndexes()) RedisCompositeIndexes.validateMember(id);
                     if (ids.add(id) && hasCompositeSortIndexes())
-                        idBytes += id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                        idBytes += com.reactor.cachedb.core.codec.Utf8Length.of(id);
                     if (hasCompositeSortIndexes() && (ids.size() > Math.min(10_000, config.maxMaterializedCandidateIds())
                             || idBytes > COMPOSITE_MAX_BYTES))
                         throw new IllegalStateException("Bounded entity fallback capacity exceeded");
@@ -4397,15 +4643,21 @@ public final class RedisQueryIndexManager<T, ID> {
                 || operator == QueryOperator.LTE;
     }
 
-    private void invalidatePlannerStatistics() {
+    private void invalidateLocalPlannerStatistics() {
         cardinalityCache.clear();
         histogramCache.clear();
         learnedStatsCache.clear();
-        IndexQueryScope scope = activeQueryScope.get();
+        IndexQueryScope<T> scope = activeQueryScope.get();
         if (scope != null) {
             scope.fullSetCardinality = null;
             scope.plannerEpoch = null;
+            scope.resolvedCandidatesQuery = null;
+            scope.resolvedCandidates = null;
         }
+    }
+
+    private void invalidatePlannerStatistics() {
+        invalidateLocalPlannerStatistics();
         if (config.plannerStatisticsPersisted()) {
             try {
                 jedis.commands().incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
@@ -4473,10 +4725,42 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private void storeEstimateInRedisSafely(QueryFilter filter, QueryCardinalityEstimate estimate) {
+        String key = estimate.expression();
+        if (pendingEstimatePersists.size() < MAX_PLANNER_CACHE_ENTRIES || pendingEstimatePersists.containsKey(key)) {
+            pendingEstimatePersists.put(key, new PendingEstimatePersist(filter, estimate));
+        }
+        if (estimatePersistInFlight.compareAndSet(false, true)) {
+            Thread.ofVirtual()
+                    .name("cachedb-planner-estimate-flush")
+                    .inheritInheritableThreadLocals(false)
+                    .start(this::drainPendingEstimates);
+        }
+    }
+
+    private void drainPendingEstimates() {
         try {
-            storeEstimateInRedis(filter, estimate);
-        } catch (RuntimeException exception) {
-            markIndexFeaturesDegradedSafely();
+            while (!pendingEstimatePersists.isEmpty()) {
+                var iterator = pendingEstimatePersists.keySet().iterator();
+                while (iterator.hasNext()) {
+                    String key = iterator.next();
+                    PendingEstimatePersist pending = pendingEstimatePersists.remove(key);
+                    if (pending != null) {
+                        try {
+                            storeEstimateInRedis(pending.filter(), pending.estimate());
+                        } catch (RuntimeException exception) {
+                            markIndexFeaturesDegradedSafely();
+                        }
+                    }
+                }
+            }
+        } finally {
+            estimatePersistInFlight.set(false);
+            if (!pendingEstimatePersists.isEmpty() && estimatePersistInFlight.compareAndSet(false, true)) {
+                Thread.ofVirtual()
+                        .name("cachedb-planner-estimate-flush")
+                        .inheritInheritableThreadLocals(false)
+                        .start(this::drainPendingEstimates);
+            }
         }
     }
 
@@ -4534,10 +4818,41 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private void storeHistogramInRedisSafely(String column, List<QueryHistogramBucket> buckets) {
+        if (pendingHistogramPersists.size() < MAX_HISTOGRAM_CACHE_ENTRIES || pendingHistogramPersists.containsKey(column)) {
+            pendingHistogramPersists.put(column, buckets);
+        }
+        if (histogramPersistInFlight.compareAndSet(false, true)) {
+            Thread.ofVirtual()
+                    .name("cachedb-planner-histogram-flush")
+                    .inheritInheritableThreadLocals(false)
+                    .start(this::drainPendingHistograms);
+        }
+    }
+
+    private void drainPendingHistograms() {
         try {
-            storeHistogramInRedis(column, buckets);
-        } catch (RuntimeException exception) {
-            markIndexFeaturesDegradedSafely();
+            while (!pendingHistogramPersists.isEmpty()) {
+                var iterator = pendingHistogramPersists.keySet().iterator();
+                while (iterator.hasNext()) {
+                    String column = iterator.next();
+                    List<QueryHistogramBucket> buckets = pendingHistogramPersists.remove(column);
+                    if (buckets != null) {
+                        try {
+                            storeHistogramInRedis(column, buckets);
+                        } catch (RuntimeException exception) {
+                            markIndexFeaturesDegradedSafely();
+                        }
+                    }
+                }
+            }
+        } finally {
+            histogramPersistInFlight.set(false);
+            if (!pendingHistogramPersists.isEmpty() && histogramPersistInFlight.compareAndSet(false, true)) {
+                Thread.ofVirtual()
+                        .name("cachedb-planner-histogram-flush")
+                        .inheritInheritableThreadLocals(false)
+                        .start(this::drainPendingHistograms);
+            }
         }
     }
 

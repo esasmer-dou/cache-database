@@ -76,11 +76,10 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
                 }
                 if (from < 1) throw new CacheCodecException("Invalid schema version");
                 if (from > version) throw new CacheCodecException("Future payload schema is not supported by this reader");
-                byte[] inner = java.util.Arrays.copyOfRange(raw, idx, raw.length);
                 if (from == version) {
-                    return delegate.fromWireBytes(inner);
+                    return delegate.fromWireBytes(raw, idx, raw.length - idx);
                 }
-                return fromRedisValue("~v" + from + ':' + new String(inner, StandardCharsets.UTF_8));
+                return fromRedisValue("~v" + from + ':' + new String(raw, idx, raw.length - idx, StandardCharsets.UTF_8));
             }
             if (version == 1) {
                 return delegate.fromWireBytes(raw);

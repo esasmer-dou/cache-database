@@ -70,7 +70,7 @@ final class RedisCompositeIndexes {
         metadata.compositeExactIndexes().forEach((name, columns) -> {
             Objects.requireNonNull(columns);
             int minimumPrefix = metadata.compositeSortColumns().containsKey(name) ? 1 : 2;
-            if (!name.matches("[A-Za-z_][A-Za-z0-9_]{0,127}") || columns.size() < minimumPrefix || columns.size() > 4
+            if (!isValidCompositeName(name, 0) || columns.size() < minimumPrefix || columns.size() > 4
                     || columns.stream().distinct().count() != columns.size() || !metadata.indexedColumns().containsAll(columns))
                 throw new IllegalArgumentException("Invalid composite index declaration");
         });
@@ -82,20 +82,35 @@ final class RedisCompositeIndexes {
         });
     }
 
+    private static boolean isValidCompositeName(String value, int offset) {
+        if (value == null) return false;
+        int len = value.length() - offset;
+        if (len < 1 || len > 128) return false;
+        char first = value.charAt(offset);
+        if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_')) return false;
+        for (int i = offset + 1; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+        }
+        return true;
+    }
+
+    private static final java.util.Set<String> SORT_TYPES = java.util.Set.of(
+            "int", "java.lang.Integer", "long", "java.lang.Long",
+            "double", "java.lang.Double", "float", "java.lang.Float",
+            "short", "java.lang.Short", "byte", "java.lang.Byte",
+            "java.time.Instant", "java.time.LocalDate", "java.time.LocalDateTime",
+            "java.time.OffsetDateTime");
+
     static boolean supportsSortType(String type) {
-        return type != null && java.util.Set.of(
-                "int", "java.lang.Integer", "long", "java.lang.Long",
-                "double", "java.lang.Double", "float", "java.lang.Float",
-                "short", "java.lang.Short", "byte", "java.lang.Byte",
-                "java.time.Instant", "java.time.LocalDate", "java.time.LocalDateTime",
-                "java.time.OffsetDateTime").contains(type);
+        return type != null && SORT_TYPES.contains(type);
     }
 
     record SortEntry(String key, double score) {}
 
     static SortEntry sortEntry(String marker) {
         int split = marker.lastIndexOf('|');
-        if (split < 1 || marker.length() > 8192 || !marker.substring(0, split).endsWith(":sort"))
+        if (split < 5 || marker.length() > 8192 || !marker.regionMatches(split - 5, ":sort", 0, 5))
             throw new IllegalArgumentException("Malformed composite sort marker");
         double score = Double.parseDouble(marker.substring(split + 1));
         if (!Double.isFinite(score)) throw new IllegalArgumentException("Composite score must be finite");
@@ -120,7 +135,7 @@ final class RedisCompositeIndexes {
             if (enabled && current != null) pipeline.zadd(current.key(), current.score(), id);
         }
         return new RedisIndexMutationPlanner.Plan(plan.prior(), plan.next(),
-                java.util.Collections.unmodifiableSet(regular));
+                java.util.Collections.unmodifiableSet(regular), plan.forced());
     }
 
     static void validateMember(String id) {
@@ -144,7 +159,7 @@ final class RedisCompositeIndexes {
         if (meta.size() > com.reactor.cachedb.core.codec.LengthPrefixedPayloadCodec.MAX_FIELDS)
             throw new IllegalArgumentException("Too many composite metadata fields");
         for (var entry : meta.entrySet()) if (entry.getKey().startsWith(SORT_MARKER)) {
-            if (++markers > 32 || !entry.getKey().substring(SORT_MARKER.length()).matches("[A-Za-z_][A-Za-z0-9_]{0,127}"))
+            if (++markers > 32 || !isValidCompositeName(entry.getKey(), SORT_MARKER.length()))
                 throw new IllegalArgumentException("Invalid composite sort metadata name/count");
             sortEntry(java.util.Objects.requireNonNull(entry.getValue(), "sort marker"));
         }

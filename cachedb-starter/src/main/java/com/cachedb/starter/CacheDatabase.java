@@ -1186,6 +1186,10 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
         return producerGuard.snapshot();
     }
 
+    public com.reactor.cachedb.core.queue.RedisGuardrailSnapshot cachedRedisGuardrailSnapshot() {
+        return producerGuard.cachedSnapshot();
+    }
+
     public com.reactor.cachedb.core.queue.RedisRuntimeProfileSnapshot
             redisRuntimeProfileSnapshot() {
         return producerGuard.runtimeProfileSnapshot();
@@ -1236,6 +1240,12 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
         return projectionRefreshWorker == null
                 ? ProjectionRefreshSnapshot.empty()
                 : projectionRefreshWorker.snapshot();
+    }
+
+    public ProjectionRefreshSnapshot cachedProjectionRefreshSnapshot() {
+        return projectionRefreshWorker == null
+                ? ProjectionRefreshSnapshot.empty()
+                : projectionRefreshWorker.cachedSnapshot();
     }
 
     public List<ProjectionRefreshFailureEntry> projectionRefreshFailures(int limit) {

@@ -59,6 +59,12 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     private final java.util.concurrent.atomic.AtomicLong reorderedOperations = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong reorderSkippedMixedOptIn = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.Set<String> reorderLoggedEntities = new java.util.HashSet<>();
+    private volatile int cachedMaxColumns = -1;
+    private volatile ProtectedTargetsSnapshot cachedProtectedTargets;
+
+    private record ProtectedTargetsSnapshot(
+            java.util.List<com.reactor.cachedb.core.registry.EntityBinding<?, ?>> bindings,
+            Map<String, com.reactor.cachedb.core.model.EntityMetadata<?, ?>> targets) {}
 
     public long reorderedBatches() { return reorderedBatches.get(); }
     public long reorderedOperations() { return reorderedOperations.get(); }
@@ -97,15 +103,29 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
 
     private void validateWriteShapes(Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
         JdbcDatabaseDialect dialect = dialectForValidation();
-        var databaseMetadata = connection.getMetaData();
-        int maxColumns = dialect == null
-                ? columnDialect.resolveMaxColumnsInTable(databaseMetadata)
-                : dialect.resolveMaxColumnsInTable(databaseMetadata);
+        java.sql.DatabaseMetaData databaseMetadata = null;
+        int maxColumns = cachedMaxColumns;
+        if (maxColumns <= 0) {
+            databaseMetadata = connection.getMetaData();
+            maxColumns = dialect == null
+                    ? columnDialect.resolveMaxColumnsInTable(databaseMetadata)
+                    : dialect.resolveMaxColumnsInTable(databaseMetadata);
+            if (maxColumns > 0) {
+                cachedMaxColumns = maxColumns;
+            }
+        }
         for (QueuedWriteOperation operation : operations) {
             if (entityRegistry != null) {
                 var binding = entityRegistry.find(operation.entityName());
-                if (binding.isPresent() && com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(binding.get().metadata()))
-                    encryptedSchema.verify(databaseMetadata, binding.get().metadata(), encryptedSourceValues(operation));
+                if (binding.isPresent() && com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(binding.get().metadata())) {
+                    Map<String, String> sourceValues = encryptedSourceValues(operation);
+                    if (!encryptedSchema.verifyCached(binding.get().metadata(), sourceValues)) {
+                        if (databaseMetadata == null) {
+                            databaseMetadata = connection.getMetaData();
+                        }
+                        encryptedSchema.verify(databaseMetadata, binding.get().metadata(), sourceValues);
+                    }
+                }
             }
             if (operation.atomicBatch()) throw new IllegalArgumentException("Atomic envelopes must be expanded before JDBC flush");
             var columns = operation.columns();
@@ -302,17 +322,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         }
         var protectedBindings=entityRegistry.tenantProtectedBindings();
         if(protectedBindings.isEmpty()&&!com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps())return;
-        var targets=new java.util.HashMap<String,com.reactor.cachedb.core.model.EntityMetadata<?,?>>();
-        int registered=0;
-        for(var binding:protectedBindings){
-            if(++registered>10000)throw new SQLException("Protection registry exceeds bounded validation","CDBGP");
-            if(binding.metadata().tenantPurgeEnabled()){
-                String table=binding.metadata().tableName().toUpperCase(java.util.Locale.ROOT);
-                var previous=targets.putIfAbsent(table,binding.metadata());
-                if(previous!=null && !previous.entityName().equals(binding.metadata().entityName()))
-                    throw new SQLException("Ambiguous protected source ownership","CDBGP");
-            }
-        }
+        Map<String, com.reactor.cachedb.core.model.EntityMetadata<?, ?>> targets = resolveProtectedTargets(protectedBindings);
         var generations=new java.util.TreeMap<com.reactor.cachedb.core.protection.ProtectionKey,Long>();
         java.util.HashMap<String, String> scopeHashes = null;
         for(var operation:operations){
@@ -352,6 +362,46 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             }
             tenantGuard.authorizeWrites(connection, batch);
         }
+    }
+
+    private Map<String, com.reactor.cachedb.core.model.EntityMetadata<?, ?>> resolveProtectedTargets(
+            java.util.Collection<com.reactor.cachedb.core.registry.EntityBinding<?, ?>> protectedBindings)
+            throws SQLException {
+        ProtectedTargetsSnapshot cached = cachedProtectedTargets;
+        if (cached != null && sameBindingSnapshot(cached.bindings(), protectedBindings)) {
+            return cached.targets();
+        }
+        var snapshotList = new ArrayList<com.reactor.cachedb.core.registry.EntityBinding<?, ?>>(protectedBindings.size());
+        var targets = java.util.HashMap.<String, com.reactor.cachedb.core.model.EntityMetadata<?, ?>>newHashMap(protectedBindings.size());
+        int registered = 0;
+        for (var binding : protectedBindings) {
+            if (++registered > 10000) throw new SQLException("Protection registry exceeds bounded validation", "CDBGP");
+            snapshotList.add(binding);
+            if (binding.metadata().tenantPurgeEnabled()) {
+                String table = binding.metadata().tableName().toUpperCase(java.util.Locale.ROOT);
+                var previous = targets.putIfAbsent(table, binding.metadata());
+                if (previous != null && !previous.entityName().equals(binding.metadata().entityName()))
+                    throw new SQLException("Ambiguous protected source ownership", "CDBGP");
+            }
+        }
+        Map<String, com.reactor.cachedb.core.model.EntityMetadata<?, ?>> immutableTargets = java.util.Collections.unmodifiableMap(targets);
+        cachedProtectedTargets = new ProtectedTargetsSnapshot(List.copyOf(snapshotList), immutableTargets);
+        return immutableTargets;
+    }
+
+    private static boolean sameBindingSnapshot(
+            List<com.reactor.cachedb.core.registry.EntityBinding<?, ?>> cached,
+            java.util.Collection<com.reactor.cachedb.core.registry.EntityBinding<?, ?>> current) {
+        if (cached.size() != current.size()) {
+            return false;
+        }
+        int i = 0;
+        for (var b : current) {
+            if (cached.get(i++) != b) {
+                return false;
+            }
+        }
+        return true;
     }
 
     protected boolean coalesceWrites(List<QueuedWriteOperation> operations) {
@@ -523,9 +573,31 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     }
 
     private static String checkedIdentifier(String value, boolean qualified) {
-        if (value == null || !(qualified ? QUALIFIED_IDENT : SIMPLE_IDENT).matcher(value).matches())
+        if (value == null || !isValidPatchIdentifier(value, qualified))
             throw new IllegalArgumentException("Invalid SQL identifier for PATCH");
         return value;
+    }
+
+    private static boolean isValidPatchIdentifier(String value, boolean qualified) {
+        int len = value.length();
+        if (len == 0) return false;
+        int segments = 0;
+        int start = 0;
+        while (start < len) {
+            if (++segments > (qualified ? 3 : 1)) return false;
+            char first = value.charAt(start);
+            if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_')) return false;
+            int i = start + 1;
+            while (i < len && value.charAt(i) != '.') {
+                char c = value.charAt(i);
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+                i++;
+            }
+            if (i == len) return true;
+            if (!qualified || i == len - 1) return false;
+            start = i + 1;
+        }
+        return false;
     }
 
     protected static <K> LinkedHashMap<K, List<QueuedWriteOperation>> groupOperations(

@@ -1975,7 +1975,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             builder.append("                default -> null;\n            };\n        }\n");
         }
         builder.append("        public Map<String, Object> normalizePatchColumns(Map<String, Object> updates) {\n")
-                .append("            Map<String, Object> result = new LinkedHashMap<>();\n")
+                .append("            Map<String, Object> result = new LinkedHashMap<>((updates.size() * 4 + 2) / 3 + 1);\n")
                 .append("            for (var entry : updates.entrySet()) {\n");
         if (wide) {
             builder.append("                Integer index = FIELD_INDEX.get(entry.getKey());\n")
@@ -2108,6 +2108,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("    public static final class Scope {\n");
         builder.append("        private final CacheSession cacheSession;\n");
         builder.append("        private final CachePolicy cachePolicy;\n");
+        builder.append("        private final java.util.concurrent.locks.ReentrantLock scopeLock = new java.util.concurrent.locks.ReentrantLock();\n");
         for (EntityModel model : models) {
             String accessorName = packageScopeAccessorName(model, models);
             builder.append("        private volatile ").append(model.bindingName()).append(".Scope ")
@@ -2125,7 +2126,8 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             builder.append("            ").append(model.bindingName()).append(".Scope resolved = ")
                     .append(accessorName).append("Scope;\n");
             builder.append("            if (resolved == null) {\n");
-            builder.append("                synchronized (this) {\n");
+            builder.append("                scopeLock.lock();\n");
+            builder.append("                try {\n");
             builder.append("                    resolved = ").append(accessorName).append("Scope;\n");
             builder.append("                    if (resolved == null) {\n");
             builder.append("                        resolved = cachePolicy == null ? ")
@@ -2133,6 +2135,8 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                     .append(model.bindingName()).append(".using(cacheSession, cachePolicy);\n");
             builder.append("                        ").append(accessorName).append("Scope = resolved;\n");
             builder.append("                    }\n");
+            builder.append("                } finally {\n");
+            builder.append("                    scopeLock.unlock();\n");
             builder.append("                }\n");
             builder.append("            }\n");
             builder.append("            return resolved;\n");
@@ -2375,11 +2379,12 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("        public Function<").append(model.simpleName()).append(", ").append(model.idField().typeName()).append("> idAccessor() {\n");
         builder.append("            return entity -> ").append(accessExpression(model, model.idField())).append(";\n");
         builder.append("        }\n\n");
+        builder.append("        private static final List<String> COLUMNS = List.of(");
+        appendQuotedList(builder, model.persistedFields().stream().map(FieldModel::columnName).toList());
+        builder.append(");\n\n");
         builder.append("        @Override\n");
         builder.append("        public List<String> columns() {\n");
-        builder.append("            return List.of(");
-        appendQuotedList(builder, model.persistedFields().stream().map(FieldModel::columnName).toList());
-        builder.append(");\n");
+        builder.append("            return COLUMNS;\n");
         builder.append("        }\n\n");
         builder.append("        @Override\n");
         builder.append("        public Map<String, String> columnTypes() {\n");
@@ -2434,15 +2439,16 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             builder.append("            return Map.copyOf(indexes);\n");
         }
         builder.append("        }\n\n");
-        builder.append("        @Override\n");
-        builder.append("        public List<RelationDefinition> relations() {\n");
         if (model.relations().isEmpty()) {
+            builder.append("        @Override\n");
+            builder.append("        public List<RelationDefinition> relations() {\n");
             builder.append("            return List.of();\n");
+            builder.append("        }\n");
         } else {
-            builder.append("            return List.of(\n");
+            builder.append("        private static final List<RelationDefinition> RELATIONS = List.of(\n");
             for (int index = 0; index < model.relations().size(); index++) {
                 RelationModel relation = model.relations().get(index);
-                builder.append("                    new RelationDefinition(")
+                builder.append("                new RelationDefinition(")
                         .append(javaStringLiteral(relation.name())).append(", ")
                         .append(javaStringLiteral(relation.targetEntity())).append(", ")
                         .append(javaStringLiteral(relation.mappedBy())).append(", RelationKind.")
@@ -2450,9 +2456,12 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                         .append(relation.batchLoadOnly()).append(")");
                 builder.append(index == model.relations().size() - 1 ? "\n" : ",\n");
             }
-            builder.append("            );\n");
+            builder.append("        );\n\n");
+            builder.append("        @Override\n");
+            builder.append("        public List<RelationDefinition> relations() {\n");
+            builder.append("            return RELATIONS;\n");
+            builder.append("        }\n");
         }
-        builder.append("        }\n");
         builder.append("    }\n");
     }
 
@@ -2584,6 +2593,10 @@ public final class CacheEntityProcessor extends AbstractProcessor {
     }
 
     private void encryptedContext(StringBuilder out, EntityModel model, String source) {
+        encryptedContext(out, model, source, true);
+    }
+
+    private void encryptedContext(StringBuilder out, EntityModel model, String source, boolean materializeNamespace) {
         FieldModel id = model.idField(), tenant = encryptedTenant(model);
         if (!source.equals("entity")) {
             String raw = source.equals("redis") ? "value" + model.persistedFields().indexOf(id)
@@ -2591,18 +2604,30 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             out.append("                ").append(id.typeName()).append(" aadIdValue = ")
                     .append(source.equals("redis") ? fromStringExpression(raw, id) : fromColumnExpression(raw, id)).append(";\n");
         }
-        out.append("                String rowId = com.reactor.cachedb.core.crypto.EncryptedCodecSupport.rowId(")
-                .append(toStringExpression(source.equals("entity") ? accessExpression(model, id) : "aadIdValue", id)).append(");\n");
-        out.append("                String namespace = ");
-        if (tenant == null) out.append(javaStringLiteral(model.redisNamespace()));
-        else {
-            String raw = source.equals("entity") ? accessExpression(model, tenant) : source.equals("redis")
-                    ? "value" + model.persistedFields().indexOf(tenant)
-                    : "(String) columnValue(columns, " + javaStringLiteral(tenant.columnName()) + ")";
-            out.append("com.reactor.cachedb.core.crypto.EncryptedCodecSupport.tenantNamespace(")
-                    .append(javaStringLiteral(model.redisNamespace())).append(", ").append(raw).append(")");
+        if (materializeNamespace) {
+            out.append("                String rowId = com.reactor.cachedb.core.crypto.EncryptedCodecSupport.rowId(")
+                    .append(toStringExpression(source.equals("entity") ? accessExpression(model, id) : "aadIdValue", id)).append(");\n");
+            out.append("                String namespace = ");
+            if (tenant == null) out.append(javaStringLiteral(model.redisNamespace()));
+            else {
+                String raw = source.equals("entity") ? accessExpression(model, tenant) : source.equals("redis")
+                        ? "value" + model.persistedFields().indexOf(tenant)
+                        : "(String) columnValue(columns, " + javaStringLiteral(tenant.columnName()) + ")";
+                out.append("com.reactor.cachedb.core.crypto.EncryptedCodecSupport.tenantNamespace(")
+                        .append(javaStringLiteral(model.redisNamespace())).append(", ").append(raw).append(")");
+            }
+            out.append(";\n");
+        } else {
+            out.append("                com.reactor.cachedb.core.crypto.EncryptedCodecSupport.rowId(")
+                    .append(toStringExpression(source.equals("entity") ? accessExpression(model, id) : "aadIdValue", id)).append(");\n");
+            if (tenant != null) {
+                String raw = source.equals("entity") ? accessExpression(model, tenant) : source.equals("redis")
+                        ? "value" + model.persistedFields().indexOf(tenant)
+                        : "(String) columnValue(columns, " + javaStringLiteral(tenant.columnName()) + ")";
+                out.append("                com.reactor.cachedb.core.crypto.EncryptedCodecSupport.validateTenantNamespace(")
+                        .append(javaStringLiteral(model.redisNamespace())).append(", ").append(raw).append(");\n");
+            }
         }
-        out.append(";\n");
     }
 
     private String encryptedExpression(EntityModel model, FieldModel field, String raw, boolean decrypt) {
@@ -2664,7 +2689,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 .append("        public boolean encryptionBound() { return encryption != null; }\n")
                 .append("        public boolean encryptedMapping() { return true; }\n")
                 .append("        public boolean directColumnAccess() { return true; }\n")
-                .append("        public boolean binaryWireCodec() { return false; }\n");
+                .append("        public boolean binaryWireCodec() { return true; }\n");
         encryptedStart(out, "byte[] toWireBytes(" + entity + " entity)");
         encryptedContext(out, model, "entity");
         out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.writer(")
@@ -2681,12 +2706,14 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         }
         out.append("                return writer.toByteArray();\n");
         encryptedEnd(out);
-        encryptedStart(out, entity + " fromWireBytes(byte[] wire)");
-        out.append("                if (wire == null) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
-                .append("                if (wire.length < 3 || wire[0] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
-                .append("                    return fromRedisValue(new String(wire, java.nio.charset.StandardCharsets.UTF_8));\n")
+        out.append("        public ").append(entity).append(" fromWireBytes(byte[] wire) {\n")
+                .append("            return fromWireBytes(wire, 0, wire == null ? 0 : wire.length);\n        }\n");
+        encryptedStart(out, entity + " fromWireBytes(byte[] wire, int offset, int length)");
+        out.append("                if (wire == null || offset < 0 || length < 0 || offset + length > wire.length) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
+                .append("                if (length < 3 || wire[offset] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[offset + 1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
+                .append("                    return fromRedisValue(new String(wire, offset, length, java.nio.charset.StandardCharsets.UTF_8));\n")
                 .append("                }\n")
-                .append("                var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, ").append(fieldCount).append(");\n")
+                .append("                var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, offset, length, ").append(fieldCount).append(");\n")
                 .append("                if (reader.wireFieldCount() != ").append(fieldCount).append(") throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n");
         FieldModel idField = model.idField();
         FieldModel encTenant = encryptedTenant(model);
@@ -2741,20 +2768,19 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedEnd(out);
         encryptedStart(out, "EntityCodec.EncodedWrite encodeWrite(" + entity + " entity)");
         encryptedContext(out, model, "entity");
-        out.append("                StringBuilder payload = new StringBuilder(").append(fieldCount * 32).append(");\n")
-                .append("                Map<String, Object> queued = new LinkedHashMap<>(").append((fieldCount + 2) * 4 / 3 + 2).append(");\n");
+        out.append("                var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.stringWriter(")
+                .append(fieldCount).append(", ").append(fieldCount * 24).append(");\n")
+                .append("                Map<String, Object> queued = new LinkedHashMap<>(").append(((fieldCount + 2) * 4 + 2) / 3 + 1).append(");\n");
         for (int i = 0; i < fieldCount; i++) {
             FieldModel field = model.persistedFields().get(i);
-            String prefixLit = javaStringLiteral(field.columnName().length() + ":" + field.columnName());
             if (field.encryption() != null) {
                 String clear = toStringExpression(accessExpression(model, field), field);
                 out.append("                String enc").append(i).append(" = ")
                         .append(encryptedExpression(model, field, clear, false)).append(";\n")
-                        .append("                LengthPrefixedPayloadCodec.appendField(payload, ").append(prefixLit).append(", enc").append(i).append(");\n")
+                        .append("                writer.writeString(").append(i).append(", enc").append(i).append(");\n")
                         .append("                queued.put(").append(javaStringLiteral(field.columnName())).append(", enc").append(i).append(");\n");
             } else {
-                String clear = toStringExpression(accessExpression(model, field), field);
-                out.append("                LengthPrefixedPayloadCodec.appendField(payload, ").append(prefixLit).append(", ").append(clear).append(");\n")
+                out.append("                ").append(binaryWriteStatement(model, field, i, "writer")).append('\n')
                         .append("                queued.put(").append(javaStringLiteral(field.columnName())).append(", ")
                         .append(toColumnValueExpression(model, field)).append(");\n");
             }
@@ -2764,7 +2790,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             out.append("                queued.put(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_TENANT, \"~T1:\" + ")
                     .append(accessExpression(model, encTenant)).append(");\n");
         }
-        out.append("                String wireText = payload.toString();\n")
+        out.append("                String wireText = writer.toString();\n")
                 .append("                return new EntityCodec.EncodedWrite(null, wireText, queued);\n");
         encryptedEnd(out);
         encryptedStart(out, "String toBinaryRedisValue(" + entity + " entity)");
@@ -2861,15 +2887,15 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedHydrate(out, model, true, false);
         encryptedEnd(out);
         encryptedStart(out, "Map<String, Object> toColumns(" + entity + " entity)");
-        encryptedContext(out, model, "entity");
-        out.append("                Map<String, Object> columns = new LinkedHashMap<>();\n");
+        encryptedContext(out, model, "entity", false);
+        out.append("                Map<String, Object> columns = new LinkedHashMap<>(").append((fieldCount * 4 + 2) / 3 + 1).append(");\n");
         for (FieldModel field : model.persistedFields()) out.append("                columns.put(")
                 .append(javaStringLiteral(field.columnName())).append(", ").append(toColumnValueExpression(model, field)).append(");\n");
         out.append("                return columns;\n");
         encryptedEnd(out);
         encryptedStart(out, "Map<String, Object> toSourceColumns(" + entity + " entity)");
         encryptedContext(out, model, "entity");
-        out.append("                Map<String, Object> columns = new LinkedHashMap<>();\n");
+        out.append("                Map<String, Object> columns = new LinkedHashMap<>(").append((fieldCount * 4 + 2) / 3 + 1).append(");\n");
         for (FieldModel field : model.persistedFields()) {
             String value = field.encryption() != null && field.encryption().scope().equals("REDIS_AND_SOURCE")
                     ? encryptedExpression(model, field, toStringExpression(accessExpression(model, field), field), false)
@@ -2883,12 +2909,12 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedHydrate(out, model, false, false);
         encryptedEnd(out);
         encryptedStart(out, entity + " fromLogicalColumns(Map<String, Object> columns)");
-        encryptedContext(out, model, "columns");
+        encryptedContext(out, model, "columns", false);
         encryptedHydrate(out, model, false, true);
         encryptedEnd(out);
         encryptedStart(out, "Map<String, Object> toIndexColumns(" + entity + " entity)");
-        encryptedContext(out, model, "entity");
-        out.append("                Map<String, Object> columns = new LinkedHashMap<>();\n");
+        encryptedContext(out, model, "entity", false);
+        out.append("                Map<String, Object> columns = new LinkedHashMap<>(").append((fieldCount * 4 + 2) / 3 + 1).append(");\n");
         for (FieldModel field : model.persistedFields()) {
             if (field.encryption() != null && !field.encryption().blindIndex()) continue;
             String value = field.encryption() == null ? toColumnValueExpression(model, field)
@@ -2926,7 +2952,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedEnd(out);
         encryptedStart(out, "Map<String, Object> normalizePatchColumns(Map<String, Object> updates)");
         out.append("                if (updates.size() > 128) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
-                .append("                Map<String, Object> result = new LinkedHashMap<>();\n")
+                .append("                Map<String, Object> result = new LinkedHashMap<>((updates.size() * 4 + 2) / 3 + 1);\n")
                 .append("                for (var entry : updates.entrySet()) {\n                    Object raw = entry.getValue();\n                    Object normalized = switch (entry.getKey()) {\n");
         for (FieldModel field : model.persistedFields()) {
             out.append("                        case ").append(javaStringLiteral(field.columnName())).append(" -> {\n");
@@ -2985,7 +3011,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedStart(out, "Map<String, Object> toQueuedColumns(" + entity + " entity, Map<String, Object> assignments)");
         encryptedContext(out, model, "entity");
         out.append("                if (assignments.isEmpty() || assignments.size() > 128) throw ").append(support).append(".invalidValue();\n")
-                .append("                Map<String, Object> queued = new LinkedHashMap<>();\n")
+                .append("                Map<String, Object> queued = new LinkedHashMap<>(((assignments.size() + 2) * 4 + 2) / 3 + 1);\n")
                 .append("                for (var entry : assignments.entrySet()) {\n                    Object raw = entry.getValue();\n")
                 .append("                    if (raw instanceof com.reactor.cachedb.core.model.PatchDeltaSpec) throw ").append(support).append(".invalidValue();\n")
                 .append("                    Object stored = switch (entry.getKey()) {\n");
@@ -3015,7 +3041,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 .append("                String namespace = ").append(javaStringLiteral(model.redisNamespace())).append(";\n");
         else out.append("                String namespace = ").append(support).append(".tenantNamespace(")
                 .append(javaStringLiteral(model.redisNamespace())).append(", verifiedTenant);\n");
-        out.append("                Map<String, Object> queued = new LinkedHashMap<>();\n")
+        out.append("                Map<String, Object> queued = new LinkedHashMap<>(((assignments.size() + 2) * 4 + 2) / 3 + 1);\n")
                 .append("                for (var entry : assignments.entrySet()) {\n                    Object raw = entry.getValue();\n")
                 .append("                    if (raw instanceof com.reactor.cachedb.core.model.PatchDeltaSpec) throw ").append(support).append(".invalidValue();\n")
                 .append("                    Object stored = switch (entry.getKey()) {\n");
@@ -3056,7 +3082,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 .append("                if (queued.containsKey(").append(javaStringLiteral(tenant.columnName()))
                 .append(") && !tenant.equals(queued.get(").append(javaStringLiteral(tenant.columnName()))
                 .append("))) throw ").append(support).append(".invalidValue();\n");
-        out.append("                Map<String, String> source = new LinkedHashMap<>();\n")
+        out.append("                Map<String, String> source = new LinkedHashMap<>((queued.size() * 4 + 2) / 3 + 1);\n")
                 .append("                for (var entry : queued.entrySet()) {\n")
                 .append("                    if (entry.getKey().equals(").append(support).append(".QUEUE_FORMAT) || entry.getKey().equals(")
                 .append(support).append(".QUEUE_TENANT)) continue;\n")
@@ -3211,10 +3237,14 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 .append("        }\n\n")
                 .append("        @Override\n")
                 .append("        public ").append(model.simpleName()).append(" fromWireBytes(byte[] wire) {\n")
-                .append("            if (wire == null || wire.length < 3 || wire[0] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
-                .append("                return fromRedisValue(wire == null ? null : new String(wire, java.nio.charset.StandardCharsets.UTF_8));\n")
+                .append("            return fromWireBytes(wire, 0, wire == null ? 0 : wire.length);\n")
+                .append("        }\n\n")
+                .append("        @Override\n")
+                .append("        public ").append(model.simpleName()).append(" fromWireBytes(byte[] wire, int offset, int length) {\n")
+                .append("            if (wire == null || offset < 0 || length < 3 || offset + length > wire.length || wire[offset] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[offset + 1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
+                .append("                return fromRedisValue(wire == null ? null : new String(wire, offset, length, java.nio.charset.StandardCharsets.UTF_8));\n")
                 .append("            }\n")
-                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, ").append(fieldCount).append(");\n");
+                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, offset, length, ").append(fieldCount).append(");\n");
         if (model.recordType()) {
             for (int i = 0; i < fieldCount; i++) {
                 FieldModel field = model.persistedFields().get(i);
@@ -3427,10 +3457,12 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            writeWire").append(chunk).append("(entity, writer);\n");
         builder.append("            return writer.toByteArray();\n        }\n")
                 .append("        public ").append(entity).append(" fromWireBytes(byte[] wire) {\n")
-                .append("            if (wire == null || wire.length < 3 || wire[0] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
-                .append("                return fromRedisValue(wire == null ? null : new String(wire, java.nio.charset.StandardCharsets.UTF_8));\n")
+                .append("            return fromWireBytes(wire, 0, wire == null ? 0 : wire.length);\n        }\n")
+                .append("        public ").append(entity).append(" fromWireBytes(byte[] wire, int offset, int length) {\n")
+                .append("            if (wire == null || offset < 0 || length < 3 || offset + length > wire.length || wire[offset] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.MAGIC_0 || wire[offset + 1] != com.reactor.cachedb.core.codec.BinaryPayloadCodec.VERSION_2) {\n")
+                .append("                return fromRedisValue(wire == null ? null : new String(wire, offset, length, java.nio.charset.StandardCharsets.UTF_8));\n")
                 .append("            }\n")
-                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, ").append(count).append(");\n")
+                .append("            var reader = com.reactor.cachedb.core.codec.BinaryPayloadCodec.reader(wire, offset, length, ").append(count).append(");\n")
                 .append("            ").append(entity).append(" entity = new ").append(entity).append("();\n");
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            readWire").append(chunk).append("(entity, reader);\n");
         builder.append("            reader.finish();\n")
@@ -4142,6 +4174,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
     private void renderScopeClass(StringBuilder builder, EntityModel model) {
         builder.append("    public static final class Scope {\n");
         builder.append("        private final CacheSession cacheSession;\n");
+        builder.append("        private final java.util.concurrent.locks.ReentrantLock sourceLock = new java.util.concurrent.locks.ReentrantLock();\n");
         builder.append("        private final EntityRepository<").append(model.simpleName()).append(", ")
                 .append(model.idField().typeName()).append("> repository;\n");
         builder.append("        private volatile SourceRepository<").append(model.simpleName()).append(", ")
@@ -4250,12 +4283,15 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         builder.append("            SourceRepository<").append(model.simpleName()).append(", ")
                 .append(model.idField().typeName()).append("> resolved = sourceRepository;\n");
         builder.append("            if (resolved == null) {\n");
-        builder.append("                synchronized (this) {\n");
+        builder.append("                sourceLock.lock();\n");
+        builder.append("                try {\n");
         builder.append("                    resolved = sourceRepository;\n");
         builder.append("                    if (resolved == null) {\n");
         builder.append("                        resolved = cacheSession.sourceRepository(METADATA, cacheSession.runtimeCodec(METADATA, CODEC));\n");
         builder.append("                        sourceRepository = resolved;\n");
         builder.append("                    }\n");
+        builder.append("                } finally {\n");
+        builder.append("                    sourceLock.unlock();\n");
         builder.append("                }\n");
         builder.append("            }\n");
         builder.append("            return resolved;\n");
@@ -4447,6 +4483,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
     private void renderProjectionGroup(StringBuilder builder, EntityModel model) {
         builder.append("    public static final class Projections {\n");
         builder.append("        private final Scope scope;\n");
+        builder.append("        private final java.util.concurrent.locks.ReentrantLock projectionLock = new java.util.concurrent.locks.ReentrantLock();\n");
         for (ProjectionModel projection : model.projections()) {
             builder.append("        private volatile ProjectionRepository<").append(projection.projectionTypeName()).append(", ")
                     .append(model.idField().typeName()).append("> ").append(projection.accessorName()).append(";\n");
@@ -4468,13 +4505,16 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             builder.append("            ProjectionRepository<").append(projection.projectionTypeName()).append(", ")
                     .append(model.idField().typeName()).append("> resolved = ").append(projection.accessorName()).append(";\n");
             builder.append("            if (resolved == null) {\n");
-            builder.append("                synchronized (this) {\n");
+            builder.append("                projectionLock.lock();\n");
+            builder.append("                try {\n");
             builder.append("                    resolved = ").append(projection.accessorName()).append(";\n");
             builder.append("                    if (resolved == null) {\n");
             builder.append("                        resolved = scope.repository().projected(")
                     .append(projection.accessorName()).append("Projection());\n");
             builder.append("                        ").append(projection.accessorName()).append(" = resolved;\n");
             builder.append("                    }\n");
+            builder.append("                } finally {\n");
+            builder.append("                    projectionLock.unlock();\n");
             builder.append("                }\n");
             builder.append("            }\n");
             builder.append("            return resolved;\n");

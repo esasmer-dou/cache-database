@@ -7,10 +7,18 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /** One bounded atomic fetch, with bounded generation-hint resync; every Redis key is declared. */
 final class CacheDbCacheStore {
-    record Scope(String cacheName, String hash, String stem) {
-        String generationKey() { return stem + ":generation"; }
-        String stateKey() { return stem + ":state"; }
-        String revisionKey(String key) { return stem + ":revision:" + key; }
+    record Scope(String cacheName, String hash, String stem, String generationKey, String stateKey,
+            String revisionPrefix, String keyMessagePrefix, String clearMessagePrefix) {
+        Scope(String cacheName, String hash, String stem) {
+            this(cacheName, hash, stem,
+                    stem + ":generation",
+                    stem + ":state",
+                    stem + ":revision:",
+                    "sc1|K|" + cacheName + "|" + hash + "|",
+                    "sc1|C|" + cacheName + "|" + hash + "|");
+        }
+        String revisionKey(String key) { return revisionPrefix + key; }
+        String keyMessage(String key) { return keyMessagePrefix + key; }
     }
     record Generation(String incarnation, String counter) {
         String valueKey(Scope scope, String key) { return scope.stem + ":g" + incarnation + "-" + counter + ":" + key; }
@@ -36,14 +44,33 @@ final class CacheDbCacheStore {
             end
             local incarnation=redis.call('GET',KEYS[2])
             local generation=redis.call('GET',KEYS[1])
-            redis.call('PEXPIRE',KEYS[1],ARGV[5])
-            redis.call('PEXPIRE',KEYS[2],ARGV[5])
+            local metaTtl=tonumber(ARGV[5])
+            if mode == 'READ' then
+              if not fresh then
+                local renewFloor=metaTtl - 5000
+                if redis.call('PTTL',KEYS[1]) < renewFloor then redis.call('PEXPIRE',KEYS[1],ARGV[5]) end
+                if redis.call('PTTL',KEYS[2]) < renewFloor then redis.call('PEXPIRE',KEYS[2],ARGV[5]) end
+              end
+            else
+              redis.call('PEXPIRE',KEYS[1],ARGV[5])
+              redis.call('PEXPIRE',KEYS[2],ARGV[5])
+            end
             if fresh then redis.call('PUBLISH',ARGV[11],ARGV[13] .. incarnation .. ',' .. generation) end
             if incarnation ~= ARGV[1] or generation ~= ARGV[2] then return {0,incarnation,generation} end
-            if redis.call('EXISTS',KEYS[3]) == 0 then redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[5]) end
+            local revFresh=false
+            if redis.call('EXISTS',KEYS[3]) == 0 then
+              redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[5])
+              revFresh=true
+            end
             if redis.call('STRLEN',KEYS[3]) ~= 36 then return redis.error_reply('Invalid Spring Cache key version') end
             local revision=redis.call('GET',KEYS[3])
-            redis.call('PEXPIRE',KEYS[3],ARGV[5])
+            if mode == 'READ' then
+              if not revFresh and redis.call('PTTL',KEYS[3]) < (metaTtl - 5000) then
+                redis.call('PEXPIRE',KEYS[3],ARGV[5])
+              end
+            else
+              redis.call('PEXPIRE',KEYS[3],ARGV[5])
+            end
             local function value()
               if redis.call('STRLEN',KEYS[4]) > tonumber(ARGV[7]) then
                 return redis.error_reply('Spring Cache value byte limit exceeded')
@@ -88,10 +115,15 @@ final class CacheDbCacheStore {
     private final CacheDbCacheConfiguration config;
     private final CacheDbCacheInvalidationCoordinator invalidations;
     private final String metadataTtl;
+    private final String valueTtl;
+    private final String maxValueBytesStr;
     CacheDbCacheStore(RedisClientOperations redis, CacheDbCacheConfiguration config,
             CacheDbCacheInvalidationCoordinator invalidations) {
         this.redis = redis; this.config = config; this.invalidations = invalidations;
-        metadataTtl = Long.toString(config.ttl().toMillis() + 60000);
+        long ttlMillis = config.ttl().toMillis();
+        metadataTtl = Long.toString(ttlMillis + 60000);
+        valueTtl = Long.toString(ttlMillis);
+        maxValueBytesStr = Integer.toString(config.maxValueBytes());
     }
 
     Result execute(Scope scope, String key, Generation candidate, State expected, String mode, String payload) {
@@ -100,11 +132,12 @@ final class CacheDbCacheStore {
         List<String> keys = List.of(scope.generationKey(), scope.stateKey(), scope.revisionKey(key), candidate.valueKey(scope, key));
         // On metadata loss, never recreate a cached old incarnation (even if its counter was zero).
         String newIncarnation = unknown ? candidate.incarnation : freshToken();
+        boolean readOnlyMode = "READ".equals(mode) || "CHECK".equals(mode);
+        String keyNotification = readOnlyMode ? "" : scope.keyMessage(key);
         Object raw = eval(EXECUTE, keys, List.of(candidate.incarnation, candidate.counter,
-                newIncarnation, freshToken(), metadataTtl, Long.toString(config.ttl().toMillis()),
-                Integer.toString(config.maxValueBytes()), mode, payload, expected == null ? "" : expected.revision,
-                invalidations.channel(), CacheDbCacheInvalidationCoordinator.message("K", scope.cacheName, scope.hash, key),
-                CacheDbCacheInvalidationCoordinator.message("C", scope.cacheName, scope.hash, "")));
+                newIncarnation, freshToken(), metadataTtl, valueTtl,
+                maxValueBytesStr, mode, payload, expected == null ? "" : expected.revision,
+                invalidations.channel(), keyNotification, scope.clearMessagePrefix()));
         List<?> result = list(raw);
         int status = ((Number) result.get(0)).intValue();
         if (result.size() < 3) throw new IllegalStateException("Invalid Spring Cache Redis reply");
@@ -123,8 +156,7 @@ final class CacheDbCacheStore {
 
     void clear(Scope scope) {
         Object result = eval(CLEAR, List.of(scope.generationKey(), scope.stateKey()),
-                List.of(metadataTtl, freshToken(), invalidations.channel(),
-                        CacheDbCacheInvalidationCoordinator.message("C", scope.cacheName, scope.hash, "")));
+                List.of(metadataTtl, freshToken(), invalidations.channel(), scope.clearMessagePrefix()));
         if (!(result instanceof Number number) || number.intValue() != 1)
             throw new IllegalStateException("Invalid Spring Cache clear reply");
     }

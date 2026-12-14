@@ -7,7 +7,7 @@
 CacheDB 0.19.0, eski varsayılan kitaplığın üzerine yazmak yerine yan yana bir Redis Function kitaplığı yükler.
 Bu isim değişikliği; varlık, sürüm, silinme işareti, stream ve indeks anahtarlarının düzenini değiştirmez.
 
-| Ayar | 0.18.1 varsayılanı | 0.19.0 / 0.19.1 varsayılanı | 0.19.2 / 0.19.3 varsayılanı | 0.19.4 / 0.19.5 varsayılanı | 0.19.6 varsayılanı |
+| Ayar | 0.18.1 varsayılanı | 0.19.0 / 0.19.1 varsayılanı | 0.19.2 / 0.19.3 varsayılanı | 0.19.4 / 0.19.5 varsayılanı | 0.19.6 / 0.19.7 varsayılanı |
 | --- | --- | --- | --- | --- | --- |
 | libraryName | cachedb | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 |
 | libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 | 0.19.4 | 0.19.6 |

@@ -32,6 +32,8 @@ public record AggregateResult(long count, BigDecimal sum, BigDecimal min, BigDec
     }
     public static final class Accumulator {
         private long count, numericCount;
+        private boolean integralOnly = true;
+        private long longSum, longMin = Long.MAX_VALUE, longMax = Long.MIN_VALUE;
         private BigDecimal sum = BigDecimal.ZERO, min, max;
         public void addCount(long rows) {
             if (rows < 0) throw new IllegalArgumentException("Negative aggregate count");
@@ -41,14 +43,43 @@ public record AggregateResult(long count, BigDecimal sum, BigDecimal min, BigDec
             count++;
             if (value == null) return;
             if (!(value instanceof Number numeric)) throw new IllegalArgumentException("Aggregate field is not numeric");
+            if (integralOnly
+                    && (numeric instanceof Integer || numeric instanceof Long
+                    || numeric instanceof Short || numeric instanceof Byte)) {
+                long v = numeric.longValue();
+                long nextSum = longSum + v;
+                if (((longSum ^ nextSum) & (v ^ nextSum)) >= 0L) {
+                    longSum = nextSum;
+                    if (v < longMin) longMin = v;
+                    if (v > longMax) longMax = v;
+                    numericCount++;
+                    return;
+                }
+                promoteIntegralToDecimal();
+            } else if (integralOnly) {
+                promoteIntegralToDecimal();
+            }
             BigDecimal number = com.reactor.cachedb.core.model.NumericValues.boundedDecimal(numeric);
             numericCount++; sum = sum.add(number);
             min = min == null ? number : min.min(number);
             max = max == null ? number : max.max(number);
         }
+        private void promoteIntegralToDecimal() {
+            integralOnly = false;
+            if (numericCount > 0L) {
+                sum = BigDecimal.valueOf(longSum);
+                min = BigDecimal.valueOf(longMin);
+                max = BigDecimal.valueOf(longMax);
+            } else {
+                sum = BigDecimal.ZERO;
+            }
+        }
         public AggregateResult result() {
-            BigDecimal mean = numericCount == 0 ? null : sum.divide(BigDecimal.valueOf(numericCount), java.math.MathContext.DECIMAL128);
-            return new AggregateResult(count, sum, min, max, mean == null ? OptionalDouble.empty() : OptionalDouble.of(mean.doubleValue()), mean);
+            BigDecimal finalSum = integralOnly ? (numericCount == 0L ? BigDecimal.ZERO : BigDecimal.valueOf(longSum)) : sum;
+            BigDecimal finalMin = integralOnly ? (numericCount == 0L ? null : BigDecimal.valueOf(longMin)) : min;
+            BigDecimal finalMax = integralOnly ? (numericCount == 0L ? null : BigDecimal.valueOf(longMax)) : max;
+            BigDecimal mean = numericCount == 0 ? null : finalSum.divide(BigDecimal.valueOf(numericCount), java.math.MathContext.DECIMAL128);
+            return new AggregateResult(count, finalSum, finalMin, finalMax, mean == null ? OptionalDouble.empty() : OptionalDouble.of(mean.doubleValue()), mean);
         }
     }
 }

@@ -55,6 +55,19 @@ public final class EncryptedCodecSupport {
         return namespace;
     }
 
+    /** Zero-allocation context check equivalent to {@link #tenantNamespace(String, String)}. */
+    public static void validateTenantNamespace(String base, String tenant) {
+        int baseBytes = CryptoSupport.componentLength(base, JcaFieldEncryption.MAX_NAMESPACE_BYTES);
+        if (tenant == null || tenant.isEmpty()) throw new CacheEncryptionException(INVALID_CONTEXT);
+        int tenantBytes;
+        try { tenantBytes = CryptoSupport.textLength(tenant, 512); }
+        catch (CacheEncryptionException invalid) { throw new CacheEncryptionException(INVALID_CONTEXT); }
+        int encodedLen = (tenantBytes / 3) * 4 + (tenantBytes % 3 == 0 ? 0 : (tenantBytes % 3) + 1);
+        if (baseBytes + 8 + encodedLen > JcaFieldEncryption.MAX_NAMESPACE_BYTES) {
+            throw new CacheEncryptionException(INVALID_CONTEXT);
+        }
+    }
+
     public static String sourceEnvelope(Object raw) {
         if (raw == null || raw instanceof String) return (String) raw;
         // Numeric columns, byte arrays and JDBC Clob handles are not compatible text schemas.

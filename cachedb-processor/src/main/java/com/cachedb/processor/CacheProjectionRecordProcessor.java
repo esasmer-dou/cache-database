@@ -250,10 +250,74 @@ public final class CacheProjectionRecordProcessor extends AbstractProcessor {
         String packageName = processingEnv.getElementUtils().getPackageOf(record).getQualifiedName().toString();
         String recordName = record.getSimpleName().toString();
         String generatedName = recordName + "ProjectionSchema";
+        int fieldCount = components.size();
         StringBuilder source = new StringBuilder();
         source.append("package ").append(packageName).append(";\n\n");
+        source.append("import com.reactor.cachedb.core.codec.BinaryPayloadCodec;\n");
         source.append("import com.reactor.cachedb.core.projection.ProjectionSchema;\n\n");
         source.append("public final class ").append(generatedName).append(" {\n");
+        source.append("    private static final ProjectionSchema.DirectBinaryCodec<").append(recordName).append("> DIRECT = new ProjectionSchema.DirectBinaryCodec<>() {\n");
+        source.append("        @Override\n");
+        source.append("        public byte[] toWireBytes(").append(recordName).append(" projection) {\n");
+        source.append("            var writer = BinaryPayloadCodec.typedWriter(").append(fieldCount).append(", ").append(fieldCount * 16).append(");\n");
+        for (int index = 0; index < fieldCount; index++) {
+            Component component = components.get(index);
+            source.append("            ").append(binaryWriteCall(component, index, "writer")).append('\n');
+        }
+        source.append("            return writer.toByteArray();\n");
+        source.append("        }\n\n");
+        source.append("        @Override\n");
+        source.append("        public ").append(recordName).append(" fromWireBytes(byte[] wire, int offset, int length) {\n");
+        source.append("            var reader = BinaryPayloadCodec.typedReader(wire, offset, length, ").append(fieldCount).append(");\n");
+        for (int index = 0; index < fieldCount; index++) {
+            Component component = components.get(index);
+            source.append("            ").append(component.type()).append(" val").append(index)
+                    .append(" = ").append(binaryReadCall(component, index, "reader")).append(";\n");
+        }
+        source.append("            reader.finish();\n");
+        source.append("            return new ").append(recordName).append("(");
+        for (int index = 0; index < fieldCount; index++) {
+            if (index > 0) source.append(", ");
+            source.append("val").append(index);
+        }
+        source.append(");\n");
+        source.append("        }\n\n");
+        source.append("        @Override\n");
+        source.append("        public String toBinaryRedisValue(").append(recordName).append(" projection) {\n");
+        source.append("            var writer = BinaryPayloadCodec.typedStringWriter(").append(fieldCount).append(", ").append(fieldCount * 16).append(");\n");
+        for (int index = 0; index < fieldCount; index++) {
+            Component component = components.get(index);
+            source.append("            ").append(binaryWriteCall(component, index, "writer")).append('\n');
+        }
+        source.append("            return writer.toString();\n");
+        source.append("        }\n\n");
+        source.append("        @Override\n");
+        source.append("        public ").append(recordName).append(" fromBinaryRedisValue(String encoded) {\n");
+        source.append("            var reader = BinaryPayloadCodec.typedStringReader(encoded, ").append(fieldCount).append(");\n");
+        for (int index = 0; index < fieldCount; index++) {
+            Component component = components.get(index);
+            source.append("            ").append(component.type()).append(" val").append(index)
+                    .append(" = ").append(binaryReadCall(component, index, "reader")).append(";\n");
+        }
+        source.append("            reader.finish();\n");
+        source.append("            return new ").append(recordName).append("(");
+        for (int index = 0; index < fieldCount; index++) {
+            if (index > 0) source.append(", ");
+            source.append("val").append(index);
+        }
+        source.append(");\n");
+        source.append("        }\n\n");
+        source.append("        @Override\n");
+        source.append("        public Object columnValue(").append(recordName).append(" projection, String columnName) {\n");
+        source.append("            return switch (columnName) {\n");
+        for (Component component : components) {
+            source.append("                case \"").append(component.column()).append("\" -> projection.")
+                    .append(component.name()).append("();\n");
+        }
+        source.append("                default -> null;\n");
+        source.append("            };\n");
+        source.append("        }\n");
+        source.append("    };\n\n");
         source.append("    public static final ProjectionSchema<").append(recordName).append("> SCHEMA =\n");
         source.append("            ProjectionSchema.<").append(recordName).append(">builder()\n");
         for (Component component : components) {
@@ -269,6 +333,7 @@ public final class CacheProjectionRecordProcessor extends AbstractProcessor {
                     .append(index == components.size() - 1 ? "\n" : ",\n");
         }
         source.append("                    ))\n");
+        source.append("                    .directBinaryCodec(DIRECT)\n");
         source.append("                    .build();\n\n");
         source.append("    private ").append(generatedName).append("() {\n");
         source.append("    }\n");
@@ -289,6 +354,57 @@ public final class CacheProjectionRecordProcessor extends AbstractProcessor {
                     record
             );
         }
+    }
+
+    private String binaryWriteCall(Component component, int ordinal, String writerVar) {
+        String access = "projection." + component.name() + "()";
+        return switch (component.type()) {
+            case "java.lang.String" -> writerVar + ".writeString(" + ordinal + ", " + access + ");";
+            case "long" -> writerVar + ".writeLong(" + ordinal + ", " + access + ");";
+            case "java.lang.Long" -> writerVar + ".writeBoxedLong(" + ordinal + ", " + access + ");";
+            case "int" -> writerVar + ".writeInt(" + ordinal + ", " + access + ");";
+            case "java.lang.Integer" -> writerVar + ".writeBoxedInt(" + ordinal + ", " + access + ");";
+            case "short" -> writerVar + ".writeShort(" + ordinal + ", " + access + ");";
+            case "java.lang.Short" -> writerVar + ".writeBoxedShort(" + ordinal + ", " + access + ");";
+            case "double" -> writerVar + ".writeDouble(" + ordinal + ", " + access + ");";
+            case "java.lang.Double" -> writerVar + ".writeBoxedDouble(" + ordinal + ", " + access + ");";
+            case "float" -> writerVar + ".writeFloat(" + ordinal + ", " + access + ");";
+            case "java.lang.Float" -> writerVar + ".writeBoxedFloat(" + ordinal + ", " + access + ");";
+            case "boolean" -> writerVar + ".writeBoolean(" + ordinal + ", " + access + ");";
+            case "java.lang.Boolean" -> writerVar + ".writeBoxedBoolean(" + ordinal + ", " + access + ");";
+            case "java.math.BigDecimal" -> writerVar + ".writeBigDecimal(" + ordinal + ", " + access + ");";
+            case "java.util.UUID" -> writerVar + ".writeUuid(" + ordinal + ", " + access + ");";
+            case "java.time.Instant" -> writerVar + ".writeInstant(" + ordinal + ", " + access + ");";
+            case "java.time.LocalDate" -> writerVar + ".writeLocalDate(" + ordinal + ", " + access + ");";
+            case "java.time.LocalDateTime" -> writerVar + ".writeLocalDateTime(" + ordinal + ", " + access + ");";
+            case "java.time.LocalTime" -> writerVar + ".writeLocalTime(" + ordinal + ", " + access + ");";
+            default -> throw new IllegalArgumentException("Unsupported projection binary type: " + component.type());
+        };
+    }
+
+    private String binaryReadCall(Component component, int ordinal, String readerVar) {
+        return switch (component.type()) {
+            case "java.lang.String" -> readerVar + ".readString(" + ordinal + ")";
+            case "long" -> readerVar + ".readPrimitiveLong(" + ordinal + ")";
+            case "java.lang.Long" -> readerVar + ".readBoxedLong(" + ordinal + ")";
+            case "int" -> readerVar + ".readPrimitiveInt(" + ordinal + ")";
+            case "java.lang.Integer" -> readerVar + ".readBoxedInt(" + ordinal + ")";
+            case "short" -> readerVar + ".readPrimitiveShort(" + ordinal + ")";
+            case "java.lang.Short" -> readerVar + ".readBoxedShort(" + ordinal + ")";
+            case "double" -> readerVar + ".readPrimitiveDouble(" + ordinal + ")";
+            case "java.lang.Double" -> readerVar + ".readBoxedDouble(" + ordinal + ")";
+            case "float" -> readerVar + ".readPrimitiveFloat(" + ordinal + ")";
+            case "java.lang.Float" -> readerVar + ".readBoxedFloat(" + ordinal + ")";
+            case "boolean" -> readerVar + ".readPrimitiveBoolean(" + ordinal + ")";
+            case "java.lang.Boolean" -> readerVar + ".readBoxedBoolean(" + ordinal + ")";
+            case "java.math.BigDecimal" -> readerVar + ".readBigDecimal(" + ordinal + ")";
+            case "java.util.UUID" -> readerVar + ".readUuid(" + ordinal + ")";
+            case "java.time.Instant" -> readerVar + ".readInstant(" + ordinal + ")";
+            case "java.time.LocalDate" -> readerVar + ".readLocalDate(" + ordinal + ")";
+            case "java.time.LocalDateTime" -> readerVar + ".readLocalDateTime(" + ordinal + ")";
+            case "java.time.LocalTime" -> readerVar + ".readLocalTime(" + ordinal + ")";
+            default -> throw new IllegalArgumentException("Unsupported projection binary type: " + component.type());
+        };
     }
 
     private void writeProjection(

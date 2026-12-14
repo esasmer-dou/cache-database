@@ -12,26 +12,78 @@ import org.springframework.cache.interceptor.SimpleKey;
 
 final class CacheDbCacheKeys {
     static final int MAX_INPUT_CHARS = 65536;
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
+    private static final HexFormat HEX_FORMAT = HexFormat.of();
+    private static final int MAX_POOLED_DIGESTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+    private static final java.util.concurrent.ConcurrentLinkedQueue<MessageDigest> SHA_256_POOL =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger POOLED_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
     private CacheDbCacheKeys() {}
 
+    private static MessageDigest borrowSha256() {
+        MessageDigest md = SHA_256_POOL.poll();
+        if (md != null) {
+            POOLED_COUNT.decrementAndGet();
+            return md;
+        }
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
+    }
+
+    private static void releaseSha256(MessageDigest md) {
+        md.reset();
+        if (POOLED_COUNT.incrementAndGet() <= MAX_POOLED_DIGESTS) {
+            SHA_256_POOL.offer(md);
+        } else {
+            POOLED_COUNT.decrementAndGet();
+        }
+    }
+
     static void checkName(String name) {
-        if (name == null || name.length() > 128 || name.isBlank()
-                || !name.matches("[A-Za-z0-9_.-]+"))
+        if (!isValidName(name))
             throw new IllegalArgumentException("Cache name must be 1..128 ASCII letters/digits/._-");
     }
 
+    private static boolean isValidName(String name) {
+        if (name == null) return false;
+        int len = name.length();
+        if (len == 0 || len > 128) return false;
+        for (int i = 0; i < len; i++) {
+            char c = name.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '.' || c == '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static String prefix(String prefix) {
-        if (prefix == null || prefix.length() > 128 || prefix.isBlank()
-                || !prefix.matches("[A-Za-z0-9_.:-]+"))
+        if (!isValidPrefix(prefix))
             throw new IllegalArgumentException("Spring Cache prefix must be 1..128 ASCII letters/digits/._:- (no hash tags)");
         return prefix;
+    }
+
+    private static boolean isValidPrefix(String prefix) {
+        if (prefix == null) return false;
+        int len = prefix.length();
+        if (len == 0 || len > 128) return false;
+        for (int i = 0; i < len; i++) {
+            char c = prefix.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '.' || c == ':' || c == '-')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static String encode(Object key) {
         String raw = scalar(key);
         byte[] bytes = raw.getBytes(StandardCharsets.UTF_8);
         String encoded = bytes.length <= 768
-                ? Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) : null;
+                ? URL_ENCODER.encodeToString(bytes) : null;
         return encoded != null && encoded.length() <= 1024 ? encoded : "h:" + hash(bytes);
     }
 
@@ -83,7 +135,11 @@ final class CacheDbCacheKeys {
         return hash(value.getBytes(StandardCharsets.UTF_8));
     }
     private static String hash(byte[] value) {
-        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value)); }
-        catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
+        MessageDigest md = borrowSha256();
+        try {
+            return HEX_FORMAT.formatHex(md.digest(value));
+        } finally {
+            releaseSha256(md);
+        }
     }
 }

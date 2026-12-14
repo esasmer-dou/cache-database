@@ -46,6 +46,11 @@ public final class JdbcEntitySourceLoader<T, ID>
     private final int queryTimeoutSeconds;
     private final String tableName;
     private final List<String> selectColumns;
+    private final String selectListSql;
+    private final String idColumnSql;
+    private final String versionColumnSql;
+    private final String loadByIdSqlPrefix;
+    private final String loadVersionByIdSqlPrefix;
     private final Set<String> allowedColumns;
     private final JdbcQueryDialect dialect;
 
@@ -98,29 +103,32 @@ public final class JdbcEntitySourceLoader<T, ID>
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.tableName = requireQualifiedIdentifier(metadata.tableName(), "tableName");
         this.selectColumns = validateColumns(metadata.columns());
+        this.selectListSql = String.join(", ", selectColumns);
         this.allowedColumns = new HashSet<>(selectColumns);
-        this.allowedColumns.add(requireIdentifier(metadata.idColumn(), "idColumn"));
+        this.idColumnSql = requireIdentifier(metadata.idColumn(), "idColumn");
+        this.allowedColumns.add(this.idColumnSql);
         if (metadata.versionColumn() != null && !metadata.versionColumn().isBlank()) {
-            this.allowedColumns.add(requireIdentifier(metadata.versionColumn(), "versionColumn"));
+            this.versionColumnSql = requireIdentifier(metadata.versionColumn(), "versionColumn");
+            this.allowedColumns.add(this.versionColumnSql);
+        } else {
+            this.versionColumnSql = null;
         }
         if (metadata.deletedColumn() != null && !metadata.deletedColumn().isBlank()) {
             this.allowedColumns.add(requireIdentifier(metadata.deletedColumn(), "deletedColumn"));
         }
+        this.loadByIdSqlPrefix = "SELECT " + this.selectListSql + " FROM " + this.tableName + " WHERE " + this.idColumnSql + " = ?";
+        this.loadVersionByIdSqlPrefix = this.versionColumnSql == null
+                ? null
+                : "SELECT " + this.versionColumnSql + " FROM " + this.tableName + " WHERE " + this.idColumnSql + "=?";
     }
 
     @Override
     public Optional<VersionedEntity<T>> loadVersionedById(ID id) {
         Objects.requireNonNull(id, "id");
-        ArrayList<Object> parameters = new ArrayList<>();
+        ArrayList<Object> parameters = new ArrayList<>(3);
         parameters.add(id);
-        String sql = "SELECT " + selectList()
-                + " FROM " + tableName
-                + " WHERE " + requireAllowedColumn(metadata.idColumn()) + " = ?"
-                + activePredicate(parameters)
-                + " ORDER BY " + requireAllowedColumn(metadata.idColumn()) + " ASC"
-                + dialect.offsetFetchClause();
-        parameters.add(0);
-        parameters.add(1);
+        String active = activePredicate(parameters);
+        String sql = active.isEmpty() ? loadByIdSqlPrefix : loadByIdSqlPrefix + active;
         List<VersionedEntity<T>> rows = executeVersioned(sql, parameters, 1);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
@@ -160,10 +168,14 @@ public final class JdbcEntitySourceLoader<T, ID>
     @Override
     public java.util.OptionalLong loadVersionById(ID id) {
         Objects.requireNonNull(id, "id");
-        var parameters = new ArrayList<Object>();
+        var parameters = new ArrayList<Object>(3);
         parameters.add(id);
-        String sql = "SELECT " + requireAllowedColumn(metadata.versionColumn()) + " FROM " + tableName
-                + " WHERE " + requireAllowedColumn(metadata.idColumn()) + "=?" + activePredicate(parameters);
+        String prefix = loadVersionByIdSqlPrefix != null
+                ? loadVersionByIdSqlPrefix
+                : "SELECT " + requireAllowedColumn(metadata.versionColumn()) + " FROM " + tableName
+                        + " WHERE " + idColumnSql + "=?";
+        String active = activePredicate(parameters);
+        String sql = active.isEmpty() ? prefix : prefix + active;
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(sql)) {
             statement.setQueryTimeout(queryTimeoutSeconds);
             statement.setMaxRows(1);
@@ -242,7 +254,9 @@ public final class JdbcEntitySourceLoader<T, ID>
                 statement.setQueryTimeout(queryTimeoutOverrideSeconds > 0
                         ? queryTimeoutOverrideSeconds
                         : queryTimeoutSeconds);
-                statement.setFetchSize(Math.min(boundedExpectedLimit, maxRows));
+                statement.setFetchSize(streamPg
+                        ? Math.min(256, boundedExpectedLimit)
+                        : Math.min(boundedExpectedLimit, maxRows));
                 statement.setMaxRows(boundedExpectedLimit);
                 for (int index = 0; index < parameters.size(); index++) {
                     dialect.bindParameter(statement, index + 1, parameters.get(index));
@@ -382,22 +396,29 @@ public final class JdbcEntitySourceLoader<T, ID>
     }
 
     private long versionFromResultSet(ResultSet resultSet, int versionOrdinal) throws SQLException {
-        Object value = resultSet.getObject(versionOrdinal);
-        if (value == null) {
-            return 1L;
-        }
         long version;
-        if (value instanceof Number number) {
-            version = number.longValue();
-        } else {
-            try {
-                version = Long.parseLong(String.valueOf(value));
-            } catch (NumberFormatException ignored) {
-                throw invalidVersion(metadata.versionColumn(), value);
+        try {
+            version = resultSet.getLong(versionOrdinal);
+            if (resultSet.wasNull()) {
+                return 1L;
+            }
+        } catch (SQLException nonNumericFallback) {
+            Object value = resultSet.getObject(versionOrdinal);
+            if (value == null) {
+                return 1L;
+            }
+            if (value instanceof Number number) {
+                version = number.longValue();
+            } else {
+                try {
+                    version = Long.parseLong(String.valueOf(value));
+                } catch (NumberFormatException ignored) {
+                    throw invalidVersion(metadata.versionColumn(), value);
+                }
             }
         }
         if (version < 0L) {
-            throw invalidVersion(metadata.versionColumn(), value);
+            throw invalidVersion(metadata.versionColumn(), version);
         }
         return Math.max(1L, version);
     }
@@ -560,9 +581,18 @@ public final class JdbcEntitySourceLoader<T, ID>
         StringJoiner chunks = new StringJoiner(" OR ", "(", ")");
         for (int start = 0; start < values.size(); start += chunkSize) {
             int end = Math.min(values.size(), start + chunkSize);
+            int actualCount = end - start;
+            // Pad IN placeholder count to next power-of-2 bucket (capped at chunkSize) to keep SQL Plan Cache bounded.
+            int paddedCount = actualCount <= 1 ? 1 : Math.min(chunkSize, Integer.highestOneBit(actualCount - 1) << 1);
             StringJoiner placeholders = new StringJoiner(", ", "(", ")");
+            Object lastValue = null;
             for (int index = start; index < end; index++) {
-                parameters.add(values.get(index));
+                lastValue = values.get(index);
+                parameters.add(lastValue);
+                placeholders.add("?");
+            }
+            for (int pad = actualCount; pad < paddedCount; pad++) {
+                parameters.add(lastValue);
                 placeholders.add("?");
             }
             chunks.add(column + " IN " + placeholders);
@@ -620,7 +650,7 @@ public final class JdbcEntitySourceLoader<T, ID>
     }
 
     private String selectList() {
-        return String.join(", ", selectColumns);
+        return selectListSql;
     }
 
     private List<String> validateColumns(List<String> columns) {
@@ -649,7 +679,7 @@ public final class JdbcEntitySourceLoader<T, ID>
 
     private static String requireIdentifier(String value, String label) {
         String normalized = value == null ? "" : value.trim();
-        if (normalized.matches(IDENTIFIER)) {
+        if (isSimpleIdentifier(normalized, 0, normalized.length())) {
             return normalized;
         }
         throw new IllegalArgumentException(label + " must be a safe SQL identifier: " + value);
@@ -657,9 +687,35 @@ public final class JdbcEntitySourceLoader<T, ID>
 
     private static String requireQualifiedIdentifier(String value, String label) {
         String normalized = value == null ? "" : value.trim();
-        if (normalized.matches(QUALIFIED_IDENTIFIER)) {
+        if (isQualifiedIdentifier(normalized)) {
             return normalized;
         }
         throw new IllegalArgumentException(label + " must be a safe SQL identifier: " + value);
+    }
+
+    private static boolean isSimpleIdentifier(String value, int start, int end) {
+        if (start >= end) return false;
+        char first = value.charAt(start);
+        if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_')) return false;
+        for (int i = start + 1; i < end; i++) {
+            char c = value.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+        }
+        return true;
+    }
+
+    private static boolean isQualifiedIdentifier(String value) {
+        int len = value.length();
+        if (len == 0) return false;
+        int start = 0;
+        while (start < len) {
+            int dot = value.indexOf('.', start);
+            int end = dot < 0 ? len : dot;
+            if (!isSimpleIdentifier(value, start, end)) return false;
+            if (dot < 0) return true;
+            if (dot == len - 1) return false;
+            start = dot + 1;
+        }
+        return false;
     }
 }

@@ -255,6 +255,41 @@ class Faz5Proposal5CompactFcallAndClusterCompactionTest {
             @Override public AbstractPipeline pipeline() {
                 return new AbstractPipeline((redis.clients.jedis.CommandObjects) null) {
                     @Override public <T> Response<T> appendCommand(CommandObject<T> commandObject) { return null; }
+                    @Override public Response<Map<String, String>> hgetAll(String key) {
+                        Map<String, String> body = compactionPayloads.getOrDefault(key, Map.of());
+                        List<byte[]> raw = new ArrayList<>(body.size() * 2);
+                        body.forEach((k, v) -> {
+                            raw.add(k.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            raw.add(v.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        });
+                        Response<Map<String, String>> r = new Response<>(BuilderFactory.STRING_MAP);
+                        r.set(raw);
+                        return r;
+                    }
+                    @Override public Response<Long> xack(String key, String group, StreamEntryID... ids) {
+                        xackCalls.incrementAndGet();
+                        Response<Long> r = new Response<>(BuilderFactory.LONG);
+                        r.set((long) ids.length);
+                        return r;
+                    }
+                    @Override public Response<Long> xdel(String key, StreamEntryID... ids) {
+                        Response<Long> r = new Response<>(BuilderFactory.LONG);
+                        r.set((long) ids.length);
+                        return r;
+                    }
+                    @Override public Response<Object> fcall(String name, List<String> keys, List<String> args) {
+                        Response<Object> r = new Response<>(BuilderFactory.RAW_OBJECT);
+                        if (name.endsWith("_batch")) {
+                            batchFcallCount.incrementAndGet();
+                            batchKeyCount.set(keys.size());
+                            int n = Integer.parseInt(args.get(0));
+                            r.set(Collections.nCopies(n, "CLEARED"));
+                        } else {
+                            singleFcallCount.incrementAndGet();
+                            r.set("CLEARED");
+                        }
+                        return r;
+                    }
                     @Override public Response<Object> eval(String script, List<String> keys, List<String> args) {
                         Response<Object> r = new Response<>(BuilderFactory.RAW_OBJECT);
                         r.set(1L);

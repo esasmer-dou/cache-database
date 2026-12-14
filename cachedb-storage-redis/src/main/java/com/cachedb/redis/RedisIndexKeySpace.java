@@ -10,10 +10,12 @@ import java.util.Locale;
 
 /** Canonical index encodings. Changes here must preserve existing Redis keys. */
 final class RedisIndexKeySpace {
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
+
     static String serializeValue(Object value) { return value == null ? "__NULL__" : String.valueOf(value); }
     static String decodeValue(String value) { return "__NULL__".equals(value) ? null : value; }
     static String encodeKeyPart(String value) {
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(StandardCharsets.UTF_8));
+        return URL_ENCODER.encodeToString(value.getBytes(StandardCharsets.UTF_8));
     }
     static String normalizeText(String value) { return value == null ? "" : value.trim().toLowerCase(Locale.ROOT); }
     static List<String> tokenize(String value, QueryIndexConfig config) {

@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.7] - 2026-12-14
+
+Zero-copy codecs, multi-tenant coalescing, index efficiency, lock-free telemetry/Spring Cache, and Cluster/SQL pipeline release on Java 21 ([EN Notes](docs/releases/v0.19.7.md) · [TR Notlar](tr/docs/releases/v0.19.7.md)).
+
+### Added
+- **Zero-copy typed projection codecs (`~B3:` / `0xCB 0x04`):** Generated `@CacheProjectionRecord` codecs skip string conversion and row-map allocation (**-32.9% payload size**, **-86.9% heap**, **6.7× faster**).
+- **4-leader multi-tenant write coalescing & batched protected point reads:** Disjoint tenants execute up to **4 concurrent batches** (**2.02× wall-time gain**), and protected bulk lookups batch up to 64 IDs per Lua round-trip.
+
+### Changed
+- **Pooled compression, field crypto & compact write-behind:** Pooled raw binary DEFLATE (**-24.3% wire**, **-80.7% heap**, **2.0× faster**), pooled AES-GCM/HMAC crypto (**-82.5% heap**, **3.1× faster**), and zero-string-copy compact `_b` frames (**-49.2% heap**).
+- **Zero-thrash indexes, off-heap ASCII lookups & instant L1 tracking:** Prefix/token diffing cuts update commands by **83.3%** (**2.15× faster**, **-56.4% heap**), ASCII off-heap L1 lookups allocate **0 key bytes (-31.1% total)**, page-cache RTTs drop **66.7%–98.5%**, and RESP3 L1 invalidation converges in **5–25 ms**.
+- **Cluster write-behind & SQL provider pipelining:** Cluster durability batches **50 scripts into 1 (-98% RTTs)**, compaction enqueues pipeline **6 → 2 RTTs**, Cluster workers pipeline `HGETALL`/`XACK`/`XDEL` (**128 → 1 RTT**) and deduplicate dependency keys (**-90%**), Oracle fences drop **3 → 1 SQL RTT**, SQL Server `OPENJSON` collapses **1,045 plans into 1**, and PostgreSQL `COPY` caches temp tables per connection.
+- **Lock-free telemetry, query engine & Spring Cache:** 8-thread latency recording (**1.73× faster**), zero-box numeric filtering (**2.9× faster**, **0 B/op**), cached cursor fingerprints (**26.2× faster**, **0 B/op**), zero-regex Spring Cache keys (**4.72× faster**, **0 B/op**) with pooled hashing (**1.37×**), 0 background threads for non-near Spring Caches, and zero-alloc empty tenant/MDC scopes.
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0`–`0.19.6`; `libraryVersion` stays `"0.19.6"` (no Redis Function reload needed from `0.19.6`).
+
+---
+
 ## [0.19.6] - 2026-12-13
 
 Round-trip, write-behind memory, query-engine, and SQL provider efficiency release on Java 21 ([EN Notes](docs/releases/v0.19.6.md) · [TR Notlar](tr/docs/releases/v0.19.6.md)).

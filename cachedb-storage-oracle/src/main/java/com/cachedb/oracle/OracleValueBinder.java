@@ -20,7 +20,23 @@ final class OracleValueBinder {
             String javaTypeName,
             OracleWriteBehindOptions.EmptyStringPolicy emptyStringPolicy
     ) throws SQLException {
-        if (encodedValue != null && encodedValue.isEmpty() && "java.lang.String".equals(javaTypeName)) {
+        JdbcWriteBehindSupport.ColumnKind kind = javaTypeName == null
+                ? null
+                : JdbcWriteBehindSupport.ColumnKind.fromTypeName(javaTypeName);
+        bind(statement, parameterIndex, encodedValue, kind, javaTypeName, emptyStringPolicy);
+    }
+
+    static void bind(
+            PreparedStatement statement,
+            int parameterIndex,
+            String encodedValue,
+            JdbcWriteBehindSupport.ColumnKind kind,
+            String javaTypeName,
+            OracleWriteBehindOptions.EmptyStringPolicy emptyStringPolicy
+    ) throws SQLException {
+        boolean isString = kind == JdbcWriteBehindSupport.ColumnKind.STRING
+                && "java.lang.String".equals(javaTypeName);
+        if (encodedValue != null && encodedValue.isEmpty() && isString) {
             if (emptyStringPolicy == OracleWriteBehindOptions.EmptyStringPolicy.REJECT) {
                 throw new SQLException(
                         "Oracle converts an empty character value to NULL; configure NORMALIZE_TO_NULL explicitly or avoid empty strings",
@@ -31,48 +47,65 @@ final class OracleValueBinder {
             return;
         }
         if (encodedValue == null) {
-            statement.setNull(parameterIndex, sqlTypeFor(javaTypeName));
+            statement.setNull(parameterIndex, kind != null ? sqlTypeFor(kind, javaTypeName) : sqlTypeFor(javaTypeName));
             return;
         }
-        if (javaTypeName != null) {
-            switch (javaTypeName) {
-                case "java.lang.String" -> {
-                    statement.setString(parameterIndex, encodedValue);
-                    return;
+        if (kind != null && javaTypeName != null) {
+            switch (kind) {
+                case STRING -> {
+                    if ("java.lang.String".equals(javaTypeName)) {
+                        statement.setString(parameterIndex, encodedValue);
+                        return;
+                    }
                 }
-                case "int", "java.lang.Integer" -> {
+                case INT -> {
                     statement.setInt(parameterIndex, Integer.parseInt(encodedValue));
                     return;
                 }
-                case "long", "java.lang.Long" -> {
+                case LONG -> {
                     statement.setLong(parameterIndex, Long.parseLong(encodedValue));
                     return;
                 }
-                case "short", "java.lang.Short" -> {
+                case SHORT -> {
                     statement.setShort(parameterIndex, Short.parseShort(encodedValue));
                     return;
                 }
-                case "byte", "java.lang.Byte" -> {
+                case BYTE -> {
                     statement.setByte(parameterIndex, Byte.parseByte(encodedValue));
                     return;
                 }
-                case "double", "java.lang.Double" -> {
+                case DOUBLE -> {
                     statement.setDouble(parameterIndex, Double.parseDouble(encodedValue));
                     return;
                 }
-                case "float", "java.lang.Float" -> {
+                case FLOAT -> {
                     statement.setFloat(parameterIndex, Float.parseFloat(encodedValue));
                     return;
                 }
-                case "boolean", "java.lang.Boolean" -> {
+                case BOOLEAN -> {
                     statement.setInt(parameterIndex, Boolean.parseBoolean(encodedValue) ? 1 : 0);
                     return;
                 }
-                case "java.math.BigDecimal" -> {
+                case BIG_DECIMAL -> {
                     statement.setBigDecimal(parameterIndex, new java.math.BigDecimal(encodedValue));
                     return;
                 }
-                default -> {}
+                case INSTANT -> {
+                    statement.setObject(parameterIndex, OffsetDateTime.ofInstant(Instant.parse(encodedValue), ZoneOffset.UTC));
+                    return;
+                }
+                case OFFSET_DATE_TIME -> {
+                    statement.setObject(parameterIndex, OffsetDateTime.parse(encodedValue));
+                    return;
+                }
+                case LOCAL_DATE -> {
+                    statement.setObject(parameterIndex, java.time.LocalDate.parse(encodedValue));
+                    return;
+                }
+                case LOCAL_DATE_TIME -> {
+                    statement.setObject(parameterIndex, java.time.LocalDateTime.parse(encodedValue));
+                    return;
+                }
             }
         }
         Object value = JdbcWriteBehindSupport.convertValue(encodedValue, javaTypeName);
@@ -89,6 +122,20 @@ final class OracleValueBinder {
             return;
         }
         statement.setObject(parameterIndex, value);
+    }
+
+    private static int sqlTypeFor(JdbcWriteBehindSupport.ColumnKind kind, String rawTypeName) {
+        return switch (kind) {
+            case BYTE, SHORT, INT, BOOLEAN -> Types.INTEGER;
+            case LONG -> Types.BIGINT;
+            case FLOAT -> Types.FLOAT;
+            case DOUBLE -> Types.DOUBLE;
+            case BIG_DECIMAL -> Types.NUMERIC;
+            case LOCAL_DATE -> Types.DATE;
+            case LOCAL_DATE_TIME -> Types.TIMESTAMP;
+            case INSTANT, OFFSET_DATE_TIME -> Types.TIMESTAMP_WITH_TIMEZONE;
+            case STRING -> "java.time.LocalTime".equals(rawTypeName) ? Types.TIME : Types.VARCHAR;
+        };
     }
 
     private static int sqlTypeFor(String javaTypeName) {

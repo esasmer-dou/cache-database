@@ -31,6 +31,8 @@ final class RedisCompactStreamCodec {
     static final String FIELD_NAME = "_b";
     private static final String PREFIX_NAMED = "~SC1:";
     private static final String PREFIX_ORDINAL = "~SC2:";
+    private static final byte[] PREFIX_NAMED_BYTES = {'~', 'S', 'C', '1', ':'};
+    private static final byte[] PREFIX_ORDINAL_BYTES = {'~', 'S', 'C', '2', ':'};
 
     private static final int HEADER_FIELDS = 13;
 
@@ -48,15 +50,40 @@ final class RedisCompactStreamCodec {
         return encodeInternal(operation, encodedTrace, ordinalMode, true);
     }
 
+    /**
+     * Zero-copy UTF-8 encoding for binary {@code FCALL}: writes {@code ~SC1:/~SC2: + ~B2:}
+     * directly into one {@code byte[]} with zero intermediate {@code String} or prefix copy.
+     */
+    static <T, ID> byte[] encodeBytesForFcall(
+            WriteOperation<T, ID> operation, String encodedTrace, boolean ordinalMode) {
+        EntityMetadata<T, ID> meta = operation.metadata();
+        Map<String, Object> cols = operation.columns();
+        boolean isPatch = operation.type() == OperationType.PATCH;
+        boolean useOrdinal = ordinalMode && !isPatch && meta.columns() != null && !meta.columns().isEmpty();
+        BinaryPayloadCodec.StringWriter w = buildWriter(operation, encodedTrace, useOrdinal, true);
+        return w.toUtf8BytesWithPrefix(useOrdinal ? PREFIX_ORDINAL_BYTES : PREFIX_NAMED_BYTES);
+    }
+
     private static <T, ID> String encodeInternal(
             WriteOperation<T, ID> operation,
             String encodedTrace,
             boolean ordinalMode,
             boolean skipLuaInjectedColumns) {
         EntityMetadata<T, ID> meta = operation.metadata();
-        Map<String, Object> cols = operation.columns();
         boolean isPatch = operation.type() == OperationType.PATCH;
         boolean useOrdinal = ordinalMode && !isPatch && meta.columns() != null && !meta.columns().isEmpty();
+        BinaryPayloadCodec.StringWriter w = buildWriter(operation, encodedTrace, useOrdinal, skipLuaInjectedColumns);
+        return (useOrdinal ? PREFIX_ORDINAL : PREFIX_NAMED) + w.toString();
+    }
+
+    private static <T, ID> BinaryPayloadCodec.StringWriter buildWriter(
+            WriteOperation<T, ID> operation,
+            String encodedTrace,
+            boolean useOrdinal,
+            boolean skipLuaInjectedColumns) {
+        EntityMetadata<T, ID> meta = operation.metadata();
+        Map<String, Object> cols = operation.columns();
+        boolean isPatch = operation.type() == OperationType.PATCH;
         String versionCol = skipLuaInjectedColumns ? meta.versionColumn() : null;
         String deletedCol = (skipLuaInjectedColumns && !isPatch) ? meta.deletedColumn() : null;
 
@@ -82,7 +109,7 @@ final class RedisCompactStreamCodec {
                     operation.dependency() == null ? null : operation.dependency().id(),
                     operation.dependency() == null ? 0L : operation.dependency().version(),
                     null);
-            for (int i = 0; i < schemaCols.size(); i++) {
+            for (int i = 0, n = schemaCols.size(); i < n; i++) {
                 String colName = schemaCols.get(i);
                 if (skipLuaInjectedColumns
                         && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
@@ -90,10 +117,10 @@ final class RedisCompactStreamCodec {
                 }
                 Object v = cols.get(colName);
                 if (v != null) {
-                    w.writeString(HEADER_FIELDS + i, String.valueOf(v));
+                    w.writeString(HEADER_FIELDS + i, v instanceof String s ? s : String.valueOf(v));
                 }
             }
-            return PREFIX_ORDINAL + w.toString();
+            return w;
         }
 
         int colCount = cols.size();
@@ -122,24 +149,24 @@ final class RedisCompactStreamCodec {
                 operation.dependency() == null ? 0L : operation.dependency().version(),
                 null);
         w.writeInt(HEADER_FIELDS, colCount);
-        int[] ordRef = {HEADER_FIELDS + 1};
-        cols.forEach((colName, val) -> {
+        int ord = HEADER_FIELDS + 1;
+        for (Map.Entry<String, Object> entry : cols.entrySet()) {
+            String colName = entry.getKey();
             if (skipLuaInjectedColumns
                     && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
-                return;
+                continue;
             }
-            int ord = ordRef[0];
+            Object val = entry.getValue();
             w.writeString(ord++, colName);
             if (isPatch) {
                 w.writeString(ord++, PatchColumnValues.encode(val));
             } else if (val != null) {
-                w.writeString(ord++, String.valueOf(val));
+                w.writeString(ord++, val instanceof String s ? s : String.valueOf(val));
             } else {
                 ord++;
             }
-            ordRef[0] = ord;
-        });
-        return PREFIX_NAMED + w.toString();
+        }
+        return w;
     }
 
     static String encodeQueued(QueuedWriteOperation operation, EntityRegistry registry) {
@@ -154,7 +181,9 @@ final class RedisCompactStreamCodec {
             EntityBinding<?, ?> binding = registry.find(operation.entityName()).orElse(null);
             if (binding != null && binding.metadata().columns() != null && !binding.metadata().columns().isEmpty()) {
                 List<String> candidate = binding.metadata().columns();
-                if (cols.size() <= candidate.size() && candidate.containsAll(cols.keySet())) {
+                Map<String, String> knownTypes = binding.metadata().columnTypes();
+                if (cols.size() <= candidate.size()
+                        && allColumnsKnown(cols, candidate, knownTypes)) {
                     schemaCols = candidate;
                 }
             }
@@ -237,18 +266,17 @@ final class RedisCompactStreamCodec {
             throw new IllegalArgumentException("Invalid compact write-behind stream payload");
         }
         boolean ordinalMode;
-        String inner;
         if (packed.startsWith(PREFIX_ORDINAL)) {
             ordinalMode = true;
-            inner = packed.substring(PREFIX_ORDINAL.length());
         } else if (packed.startsWith(PREFIX_NAMED)) {
             ordinalMode = false;
-            inner = packed.substring(PREFIX_NAMED.length());
         } else {
             throw new IllegalArgumentException("Unsupported compact write-behind stream header");
         }
 
-        BinaryPayloadCodec.StringReader r = BinaryPayloadCodec.stringReader(inner, BinaryPayloadCodec.MAX_FIELDS);
+        // Zero-copy offset read avoids allocating packed.substring(5) on every dequeued operation.
+        BinaryPayloadCodec.StringReader r = BinaryPayloadCodec.stringReader(
+                packed, PREFIX_ORDINAL.length(), BinaryPayloadCodec.MAX_FIELDS);
         String typeStr = r.readString(0);
         String entity = r.readString(1);
         String table = r.readString(2);
@@ -268,13 +296,15 @@ final class RedisCompactStreamCodec {
         long depVer = 0L;
         String txGroup = null;
         if (depAndGroup != null && !depAndGroup.isEmpty()) {
-            // Packed as "depNs\0depId\0depVer\0txGroup"
-            String[] parts = depAndGroup.split("\0", -1);
-            if (parts.length >= 4) {
-                depNs = parts[0].isEmpty() ? null : parts[0];
-                depId = parts[1].isEmpty() ? null : parts[1];
-                depVer = parts[2].isEmpty() ? 0L : Long.parseLong(parts[2]);
-                txGroup = parts[3].isEmpty() ? null : parts[3];
+            // Packed as "depNs\0depId\0depVer\0txGroup" — zero-regex indexOf scan.
+            int s1 = depAndGroup.indexOf('\0');
+            int s2 = s1 >= 0 ? depAndGroup.indexOf('\0', s1 + 1) : -1;
+            int s3 = s2 >= 0 ? depAndGroup.indexOf('\0', s2 + 1) : -1;
+            if (s3 >= 0) {
+                depNs = s1 == 0 ? null : depAndGroup.substring(0, s1);
+                depId = s2 == s1 + 1 ? null : depAndGroup.substring(s1 + 1, s2);
+                depVer = s3 == s2 + 1 ? 0L : Long.parseLong(depAndGroup, s2 + 1, s3, 10);
+                txGroup = s3 + 1 == depAndGroup.length() ? null : depAndGroup.substring(s3 + 1);
             }
         }
 
@@ -349,6 +379,17 @@ final class RedisCompactStreamCodec {
                 txGroup,
                 members == null ? List.of() : members,
                 traceMap);
+    }
+
+    private static boolean allColumnsKnown(
+            Map<String, String> cols, List<String> candidate, Map<String, String> knownTypes) {
+        if (knownTypes != null && knownTypes.size() == candidate.size()) {
+            for (String key : cols.keySet()) {
+                if (!knownTypes.containsKey(key)) return false;
+            }
+            return true;
+        }
+        return candidate.containsAll(cols.keySet());
     }
 
     private static void writeHeader(

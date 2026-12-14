@@ -628,6 +628,10 @@ final class RedisTrackingCoordinator implements AutoCloseable {
             long sequence = 0;
             boolean first = true;
             long budget = TimeUnit.MILLISECONDS.toNanos(config.healthTimeoutMillis());
+            long activeUntil = 0L;
+            long activeBurstWindowNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(250L, config.heartbeatMillis() * 2L));
+            long idleDrainMillis = Math.max(1L, Math.min(config.heartbeatMillis(), 25L));
+            long burstDrainMillis = Math.max(1L, Math.min(idleDrainMillis, 5L));
             while (!closed && !stopped.get() && !epoch.failed.get()) {
                 long started = System.nanoTime(), previous = subscriptionUntil;
                 String token = Long.toString(++sequence);
@@ -638,6 +642,7 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                 connection.sendCommand(Command.PING, token);
                 subscriber.flush();
                 boolean received = false;
+                int drainedMessages = 0;
                 while (!received && !closed && !stopped.get() && !epoch.failed.get()) {
                     Object raw = connection.getUnflushedObject();
                     if (System.nanoTime() - started >= budget)
@@ -650,6 +655,7 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                         received = true;
                     } else if ("message".equals(kind) && message.size() == 3
                             && channel.equals(RedisTrackingTopology.text(message.get(1)))) {
+                        drainedMessages++;
                         acceptPayload(message.get(2));
                     } else throw new IllegalStateException("Unexpected subscription reply");
                 }
@@ -659,7 +665,11 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                     throw new IllegalStateException("Subscription health lease expired");
                 subscriptionUntil = now + budget;
                 if (first) { first = false; firstRound.countDown(); }
-                pause(config.heartbeatMillis());
+                if (drainedMessages > 0) {
+                    activeUntil = now + activeBurstWindowNanos;
+                }
+                long pauseMillis = (now - activeUntil) < 0L ? burstDrainMillis : idleDrainMillis;
+                pause(pauseMillis);
             }
         }
         long deadline(long now) { return earlierDeadline(subscriptionUntil, controlUntil, now); }

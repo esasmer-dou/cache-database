@@ -544,6 +544,80 @@ final class RedisStandaloneIndexSnapshot {
                 denied != null ? 0 : total, denied);
     }
 
+    /**
+     * Pipelined numeric/field aggregate batches over a single reserved standalone connection.
+     * Collapses N sequential 512-row EVAL calls into 1 pipelined EVALSHA round-trip.
+     */
+    static Optional<List<RedisClientOperations.IndexAggregateBatch>> aggregateIndexEvals(Pool<Connection> pool,
+            int candidates, java.util.function.IntFunction<RedisClientOperations.IndexReadKeys> windows,
+            String tenant, String field, boolean countOnly) {
+        if (candidates <= MAX_ROWS || (candidates - 1) / MAX_ROWS + 1 > MAX_COMMANDS) {
+            return Optional.empty();
+        }
+        int windowCount = (candidates - 1) / MAX_ROWS + 1;
+        Phase phase = new Phase();
+        try {
+            for (int start = 0; start < candidates; start += MAX_ROWS) {
+                if (Thread.currentThread().isInterrupted()) throw new CancellationException("Native snapshot interrupted");
+                var window = Objects.requireNonNull(windows.apply(start), "aggregate window");
+                int expected = Math.min(MAX_ROWS, candidates - start);
+                if (window.entities().size() != expected || (window.owners() == null) != (tenant == null)) {
+                    throw new IllegalArgumentException("Invalid aggregate window");
+                }
+                var command = RedisClientOperations.indexAggregateCommand(window.entities(), window.tombstones(),
+                        window.indexMetadata(), window.owners(), tenant, field, countOnly);
+                phase.addIndexEval(command.script(), command.keys(), command.arguments());
+            }
+        } catch (NativeBudgetUnavailable unsupported) {
+            return Optional.empty();
+        }
+        var results = new ArrayList<RedisClientOperations.IndexAggregateBatch>(windowCount);
+        boolean denied = false;
+        long totalJavaBytes = 0L;
+        try (Lease lease = Lease.open(pool)) {
+            if (!lease.supported()) return Optional.empty();
+            try {
+                List<Object> replies;
+                if (lease.connection.getClass() == Connection.class) {
+                    Phase shaPhase = toEvalshaPhase(phase);
+                    replies = lease.exchange(shaPhase);
+                    if (needsEvalFallback(replies)) {
+                        replies = lease.exchange(phase);
+                    }
+                } else {
+                    phase.independentIndexEvalScripts();
+                    replies = lease.exchange(phase);
+                }
+                for (int i = 0; i < replies.size(); i++) {
+                    if (Thread.currentThread().isInterrupted()) throw new CancellationException("Native snapshot interrupted");
+                    Object reply = replies.get(i);
+                    if (commandDenied(reply, Command.EVAL) || (tenant != null && ownerKeyDenied(reply))) {
+                        denied = true;
+                        continue;
+                    }
+                    Object value = redis.clients.jedis.BuilderFactory.AGGRESSIVE_ENCODED_OBJECT.build(checked(reply));
+                    int size = Math.min(MAX_ROWS, candidates - i * MAX_ROWS);
+                    var batch = RedisClientOperations.parseIndexAggregateResponse(value, size, countOnly).orElseThrow();
+                    for (String numeric : batch.values()) {
+                        totalJavaBytes = Math.addExact(totalJavaBytes, 2L * numeric.length());
+                        if (totalJavaBytes > MAX_BYTES) {
+                            throw new IllegalStateException("Aggregate byte budget exceeded");
+                        }
+                    }
+                    results.add(batch);
+                }
+                if (denied) {
+                    lease.discardAfterVerifiedRejection();
+                    return Optional.empty();
+                }
+            } catch (RuntimeException | Error failure) {
+                lease.failed = true;
+                throw failure;
+            }
+        }
+        return Optional.of(results);
+    }
+
     static Optional<List<RedisClientOperations.FacetIndexBatch>> facetIndexEvals(Pool<Connection> pool, int candidates,
             java.util.function.IntFunction<RedisClientOperations.IndexReadKeys> windows,
             String tenant, String groupField, String valueField) {

@@ -1,6 +1,7 @@
 package com.reactor.cachedb.redis;
 
 import com.reactor.cachedb.core.codec.LengthPrefixedPayloadCodec;
+import com.reactor.cachedb.core.codec.Utf8Length;
 import com.reactor.cachedb.core.model.EntityMetadata;
 import com.reactor.cachedb.core.readmodel.CountFacetRead;
 import com.reactor.cachedb.core.readmodel.CountFacetReadModel;
@@ -190,9 +191,7 @@ public final class RedisCountFacetReadModel implements CountFacetReadModel {
                     : decode(rawPayload);
             snapshot = new CountFacetSnapshot(gen, instant(reply, 4),
                     instant(reply, 5), instant(reply, 6), decoded);
-            if (snapshotCache.size() < 256) {
-                snapshotCache.put(currentScope, new CachedSnapshot(snapshot, rawPayload));
-            }
+            putCachedSnapshot(currentScope, new CachedSnapshot(snapshot, rawPayload));
         }
         if (checkedAt.isBefore(snapshot.publishedAt())) throw malformed();
         boolean fresh = java.time.Duration.between(snapshot.observedFrom(), checkedAt)
@@ -233,6 +232,7 @@ public final class RedisCountFacetReadModel implements CountFacetReadModel {
             release = false;
             Instant through = instant(published, 2);
             var snapshot = new CountFacetSnapshot(number(published.get(1)), from, through, through, values);
+            putCachedSnapshot(scope, new CachedSnapshot(snapshot, payload));
             return new CountFacetRefresh(CountFacetRefresh.Status.PUBLISHED, Optional.of(snapshot));
         } catch (RuntimeException | Error problem) {
             failure = problem;
@@ -281,12 +281,24 @@ public final class RedisCountFacetReadModel implements CountFacetReadModel {
         return List.of(base, base + ":lease", base + ":sequence");
     }
 
+    private void putCachedSnapshot(String scope, CachedSnapshot entry) {
+        if (!snapshotCache.containsKey(scope) && snapshotCache.size() >= 256) {
+            int evict = 64;
+            var it = snapshotCache.keySet().iterator();
+            while (evict-- > 0 && it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        snapshotCache.put(scope, entry);
+    }
+
     private static String encode(CountFacetValues values) {
-        var fields = new LinkedHashMap<String, String>();
+        var fields = LinkedHashMap.<String, String>newLinkedHashMap(values.groups().size() + 1);
         fields.put("count", Long.toString(values.count()));
         values.groups().forEach((key, count) -> fields.put("group:" + key, Long.toString(count)));
         String encoded = LengthPrefixedPayloadCodec.encode(fields);
-        if (encoded.getBytes(StandardCharsets.UTF_8).length > MAX_VALUES_BYTES) {
+        if (Utf8Length.of(encoded) > MAX_VALUES_BYTES) {
             throw new IllegalArgumentException("Read-model values exceed the bounded payload limit");
         }
         return encoded;

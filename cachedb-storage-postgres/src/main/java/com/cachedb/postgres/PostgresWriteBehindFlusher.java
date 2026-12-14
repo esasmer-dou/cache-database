@@ -36,6 +36,43 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     protected com.reactor.cachedb.jdbc.JdbcDatabaseDialect dialectForValidation() { return dialect; }
     private final WriteBehindConfig config;
     private final StoragePerformanceCollector performanceCollector;
+    private final FlushExecutionPolicy defaultFlushPolicy;
+    private final java.util.concurrent.locks.ReentrantLock connectionCacheLock =
+            new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.WeakHashMap<Connection, Boolean> realPostgresCache = new java.util.WeakHashMap<>();
+    private final java.util.WeakHashMap<Connection, java.util.Set<String>> createdTempTables = new java.util.WeakHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<PgShapeKey, PgShapePlan> pgShapeCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+
+    private record PgShapeKey(
+            OperationType type,
+            String tableName,
+            String idColumn,
+            String versionColumn,
+            List<String> columnNames) {
+        private static PgShapeKey of(QueuedWriteOperation op) {
+            List<String> cols = op.type() == OperationType.DELETE
+                    ? List.of()
+                    : List.copyOf(op.columns().keySet());
+            return new PgShapeKey(op.type(), op.tableName(), op.idColumn(), op.versionColumn(), cols);
+        }
+    }
+
+    private record PgShapePlan(
+            List<String> colNames,
+            JdbcWriteBehindSupport.ColumnKind[] kinds,
+            String[] pgArrayTypes,
+            boolean supportsUnnest,
+            String upsertSingleSql,
+            String upsertUnnestSql,
+            String upsertCopyMergeSql,
+            String upsertCopyStagingTable,
+            String deleteSingleSql,
+            String deleteUnnestSql,
+            String deleteCopyMergeSql,
+            String deleteCopyStagingTable,
+            JdbcWriteBehindSupport.ColumnKind idKind,
+            String pgIdArrayType) {}
 
     public PostgresWriteBehindFlusher(DataSource dataSource, EntityRegistry entityRegistry) {
         this(dataSource, entityRegistry, WriteBehindConfig.defaults(), null);
@@ -56,6 +93,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         this.dialect = new PostgresDatabaseDialect();
         this.config = config;
         this.performanceCollector = performanceCollector;
+        this.defaultFlushPolicy = new FlushExecutionPolicy(
+                false,
+                PersistenceSemantics.EXACT_SEQUENCE,
+                config.postgresCopyBulkLoadEnabled(),
+                config.postgresMultiRowFlushEnabled(),
+                config.maxFlushBatchSize(),
+                config.postgresMultiRowStatementRowLimit(),
+                config.postgresCopyThreshold());
     }
 
     @Override
@@ -325,15 +370,10 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private void flushUpsertPreparedBatch(
             Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
         QueuedWriteOperation template = operations.get(0);
-        List<Map.Entry<String, String>> entries = new ArrayList<>(template.columns().entrySet());
-        ArrayList<String> colNames = new ArrayList<>(entries.size());
-        for (Map.Entry<String, String> entry : entries) {
-            colNames.add(entry.getKey());
-        }
-        JdbcWriteBehindSupport.ColumnKind[] kinds =
-                JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
-        String sql = upsertSql(template, entries);
-        try (PreparedStatement statement = prepareStatement(connection, sql)) {
+        PgShapePlan plan = cachedPgShapePlan(template);
+        List<String> colNames = plan.colNames();
+        JdbcWriteBehindSupport.ColumnKind[] kinds = plan.kinds();
+        try (PreparedStatement statement = prepareStatement(connection, plan.upsertSingleSql())) {
             for (QueuedWriteOperation operation : operations) {
                 Map<String, String> cols = operation.columns();
                 for (int i = 0; i < colNames.size(); i++) {
@@ -360,11 +400,11 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             int end = Math.min(operations.size(), start + effectiveLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             QueuedWriteOperation template = chunk.get(0);
-            String idTypeName = columnType(template, template.idColumn());
-            JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(idTypeName);
-            String pgIdArrayType = pg ? pgArrayTypeName(idKind) : null;
+            PgShapePlan plan = cachedPgShapePlan(template);
+            JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
+            String pgIdArrayType = pg ? plan.pgIdArrayType() : null;
             if (pgIdArrayType != null && chunk.size() > 1) {
-                flushDeleteUnnest(connection, template, chunk, idKind, pgIdArrayType);
+                flushDeleteUnnest(connection, plan, chunk);
                 continue;
             }
             for (int subStart = 0; subStart < chunk.size(); subStart += rowLimit) {
@@ -389,26 +429,20 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     private void flushDeleteUnnest(
             Connection connection,
-            QueuedWriteOperation template,
-            List<QueuedWriteOperation> chunk,
-            JdbcWriteBehindSupport.ColumnKind idKind,
-            String pgIdArrayType) throws SQLException {
+            PgShapePlan plan,
+            List<QueuedWriteOperation> chunk) throws SQLException {
         int n = chunk.size();
         Object[] ids = new Object[n];
         Long[] versions = new Long[n];
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
         for (int i = 0; i < n; i++) {
             QueuedWriteOperation op = chunk.get(i);
             ids[i] = convertForPgArray(op.id(), idKind);
             versions[i] = op.version();
         }
-        String sql = "DELETE FROM " + template.tableName() + " target USING "
-                + "UNNEST(?::" + pgIdArrayType + "[], ?::int8[]) AS staged(id_val, ver_val) "
-                + "WHERE target." + template.idColumn() + " = staged.id_val "
-                + "AND (target." + template.versionColumn() + " IS NULL OR target."
-                + template.versionColumn() + " <= staged.ver_val)";
-        java.sql.Array idArr = connection.createArrayOf(pgIdArrayType, ids);
+        java.sql.Array idArr = connection.createArrayOf(plan.pgIdArrayType(), ids);
         java.sql.Array verArr = connection.createArrayOf("int8", versions);
-        try (PreparedStatement statement = prepareStatement(connection, sql)) {
+        try (PreparedStatement statement = prepareStatement(connection, plan.deleteUnnestSql())) {
             statement.setArray(1, idArr);
             statement.setArray(2, verArr);
             VersionGuardedWriteSupport.verifyAggregateOutcome(
@@ -429,18 +463,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             int end = Math.min(operations.size(), start + effectiveLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             QueuedWriteOperation template = chunk.get(0);
-            List<Map.Entry<String, String>> entries =
-                    new ArrayList<>(template.columns().entrySet());
-            ArrayList<String> colNames = new ArrayList<>(entries.size());
-            for (Map.Entry<String, String> entry : entries) {
-                colNames.add(entry.getKey());
-            }
-            JdbcWriteBehindSupport.ColumnKind[] kinds =
-                    JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
-            if (pg && chunk.size() > 1 && supportsUnnestUpsert(kinds)) {
-                flushUpsertUnnest(connection, template, chunk, colNames, kinds);
+            PgShapePlan plan = cachedPgShapePlan(template);
+            if (pg && chunk.size() > 1 && plan.supportsUnnest()) {
+                flushUpsertUnnest(connection, plan, chunk);
                 continue;
             }
+            List<String> colNames = plan.colNames();
+            JdbcWriteBehindSupport.ColumnKind[] kinds = plan.kinds();
+            List<Map.Entry<String, String>> entries = new ArrayList<>(template.columns().entrySet());
             for (int subStart = 0; subStart < chunk.size(); subStart += rowLimit) {
                 List<QueuedWriteOperation> subChunk = chunk.subList(subStart, Math.min(chunk.size(), subStart + rowLimit));
                 String sql = upsertMultiRowSql(template, entries, subChunk.size());
@@ -466,31 +496,13 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     private void flushUpsertUnnest(
             Connection connection,
-            QueuedWriteOperation template,
-            List<QueuedWriteOperation> chunk,
-            List<String> colNames,
-            JdbcWriteBehindSupport.ColumnKind[] kinds) throws SQLException {
+            PgShapePlan plan,
+            List<QueuedWriteOperation> chunk) throws SQLException {
+        List<String> colNames = plan.colNames();
+        JdbcWriteBehindSupport.ColumnKind[] kinds = plan.kinds();
+        String[] pgTypes = plan.pgArrayTypes();
         int colCount = colNames.size();
         int rowCount = chunk.size();
-        StringJoiner colList = new StringJoiner(", ");
-        StringJoiner unnestParams = new StringJoiner(", ");
-        StringJoiner updateSet = new StringJoiner(", ");
-        String[] pgTypes = new String[colCount];
-        for (int c = 0; c < colCount; c++) {
-            String col = colNames.get(c);
-            pgTypes[c] = pgArrayTypeName(kinds[c]);
-            colList.add(col);
-            unnestParams.add("?::" + pgTypes[c] + "[]");
-            if (!col.equals(template.idColumn())) {
-                updateSet.add(col + " = EXCLUDED." + col);
-            }
-        }
-        String sql = "INSERT INTO " + template.tableName() + " (" + colList + ") "
-                + "SELECT * FROM UNNEST(" + unnestParams + ") AS v(" + colList + ") "
-                + "ON CONFLICT (" + template.idColumn() + ") DO UPDATE SET " + updateSet
-                + " WHERE " + template.tableName() + "." + template.versionColumn()
-                + " IS NULL OR EXCLUDED." + template.versionColumn() + " > "
-                + template.tableName() + "." + template.versionColumn();
         java.sql.Array[] arrays = new java.sql.Array[colCount];
         try {
             for (int c = 0; c < colCount; c++) {
@@ -502,7 +514,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 }
                 arrays[c] = connection.createArrayOf(pgTypes[c], colValues);
             }
-            try (PreparedStatement statement = prepareStatement(connection, sql)) {
+            try (PreparedStatement statement = prepareStatement(connection, plan.upsertUnnestSql())) {
                 for (int c = 0; c < colCount; c++) {
                     statement.setArray(c + 1, arrays[c]);
                 }
@@ -516,13 +528,131 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         }
     }
 
-    private static boolean isRealPostgres(Connection connection) {
+    private PgShapePlan cachedPgShapePlan(QueuedWriteOperation template) {
+        PgShapeKey key = PgShapeKey.of(template);
+        PgShapePlan cached = pgShapeCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        String idType = columnType(template, template.idColumn());
+        JdbcWriteBehindSupport.ColumnKind idKind = JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType);
+        String pgIdArrayType = pgArrayTypeName(idKind);
+        PgShapePlan computed;
+        if (template.type() == OperationType.DELETE) {
+            List<String> cols = List.of(template.idColumn(), template.versionColumn());
+            String stagingTable = sessionTempTableName("cachedb_ds", template.tableName(), cols);
+            String deleteUnnestSql = pgIdArrayType == null ? null :
+                    "DELETE FROM " + template.tableName() + " target USING "
+                            + "UNNEST(?::" + pgIdArrayType + "[], ?::int8[]) AS staged(id_val, ver_val) "
+                            + "WHERE target." + template.idColumn() + " = staged.id_val "
+                            + "AND (target." + template.versionColumn() + " IS NULL OR target."
+                            + template.versionColumn() + " <= staged.ver_val)";
+            String deleteCopyMergeSql = "DELETE FROM " + template.tableName() + " target USING " + stagingTable
+                    + " staged WHERE target." + template.idColumn() + " = CAST(staged." + template.idColumn()
+                    + " AS " + dialect.sqlCastType(idType) + ") AND (target." + template.versionColumn()
+                    + " IS NULL OR target." + template.versionColumn() + " <= staged." + template.versionColumn() + ")";
+            computed = new PgShapePlan(
+                    cols, null, null, false,
+                    null, null, null, null,
+                    dialect.deleteSql(template), deleteUnnestSql, deleteCopyMergeSql, stagingTable,
+                    idKind, pgIdArrayType);
+        } else {
+            List<Map.Entry<String, String>> entries = new ArrayList<>(template.columns().entrySet());
+            List<String> colNames = List.copyOf(template.columns().keySet());
+            JdbcWriteBehindSupport.ColumnKind[] kinds =
+                    JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
+            int colCount = colNames.size();
+            String[] pgTypes = new String[colCount];
+            boolean supportsUnnest = true;
+            StringJoiner colList = new StringJoiner(", ");
+            StringJoiner unnestParams = new StringJoiner(", ");
+            StringJoiner updateSet = new StringJoiner(", ");
+            for (int c = 0; c < colCount; c++) {
+                String col = colNames.get(c);
+                String t = pgArrayTypeName(kinds[c]);
+                pgTypes[c] = t;
+                if (t == null) supportsUnnest = false;
+                colList.add(col);
+                if (t != null) unnestParams.add("?::" + t + "[]");
+                if (!col.equals(template.idColumn())) {
+                    updateSet.add(col + " = EXCLUDED." + col);
+                }
+            }
+            String upsertUnnestSql = !supportsUnnest ? null :
+                    "INSERT INTO " + template.tableName() + " (" + colList + ") "
+                            + "SELECT * FROM UNNEST(" + unnestParams + ") AS v(" + colList + ") "
+                            + "ON CONFLICT (" + template.idColumn() + ") DO UPDATE SET " + updateSet
+                            + " WHERE " + template.tableName() + "." + template.versionColumn()
+                            + " IS NULL OR EXCLUDED." + template.versionColumn() + " > "
+                            + template.tableName() + "." + template.versionColumn();
+            String stagingTable = sessionTempTableName("cachedb_us", template.tableName(), colNames);
+            String upsertCopyMergeSql = "INSERT INTO " + template.tableName() + " (" + colList + ") SELECT "
+                    + colList + " FROM " + stagingTable + " ON CONFLICT (" + template.idColumn()
+                    + ") DO UPDATE SET " + updateSet + " WHERE " + template.tableName() + "."
+                    + template.versionColumn() + " IS NULL OR EXCLUDED." + template.versionColumn()
+                    + " > " + template.tableName() + "." + template.versionColumn();
+            computed = new PgShapePlan(
+                    colNames, kinds, pgTypes, supportsUnnest,
+                    upsertSql(template, entries), upsertUnnestSql, upsertCopyMergeSql, stagingTable,
+                    null, null, null, null,
+                    idKind, pgIdArrayType);
+        }
+        if (pgShapeCache.size() < 256) {
+            pgShapeCache.putIfAbsent(key, computed);
+        }
+        return computed;
+    }
+
+    private Connection physicalConnection(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            return md == null ? connection : (md.getConnection() != null ? md.getConnection() : connection);
+        } catch (SQLException | RuntimeException ignored) {
+            return connection;
+        }
+    }
+
+    private boolean isRealPostgres(Connection connection) {
+        connectionCacheLock.lock();
+        try {
+            Boolean cached = realPostgresCache.get(connection);
+            if (cached != null) return cached;
+        } finally {
+            connectionCacheLock.unlock();
+        }
+        boolean result = false;
         try {
             var md = connection.getMetaData();
             var physical = md == null ? null : md.getConnection();
-            return physical != null && physical.getClass().getName().startsWith("org.postgresql.");
+            result = physical != null && physical.getClass().getName().startsWith("org.postgresql.");
         } catch (SQLException ignored) {
-            return false;
+            result = false;
+        }
+        connectionCacheLock.lock();
+        try {
+            realPostgresCache.put(connection, result);
+        } finally {
+            connectionCacheLock.unlock();
+        }
+        return result;
+    }
+
+    private boolean hasSessionTempTable(Connection physical, String tableName) {
+        connectionCacheLock.lock();
+        try {
+            var set = createdTempTables.get(physical);
+            return set != null && set.contains(tableName);
+        } finally {
+            connectionCacheLock.unlock();
+        }
+    }
+
+    private void markSessionTempTable(Connection physical, String tableName) {
+        connectionCacheLock.lock();
+        try {
+            createdTempTables.computeIfAbsent(physical, ignored -> new java.util.HashSet<>()).add(tableName);
+        } finally {
+            connectionCacheLock.unlock();
         }
     }
 
@@ -585,43 +715,27 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private void flushDeleteCopy(Connection connection, List<QueuedWriteOperation> operations)
             throws SQLException {
         QueuedWriteOperation template = operations.get(0);
-        List<String> columns = List.of(template.idColumn(), template.versionColumn());
-        String stagingTable = sessionTempTableName("cachedb_ds", template.tableName(), columns);
-        try (PreparedStatement createStatement =
-                prepareStatement(
-                        connection,
-                        "CREATE TEMP TABLE IF NOT EXISTS "
-                                + stagingTable
-                                + " ("
-                                + template.idColumn()
-                                + " TEXT, "
-                                + template.versionColumn()
-                                + " BIGINT) ON COMMIT DELETE ROWS")) {
-            createStatement.executeUpdate();
+        PgShapePlan plan = cachedPgShapePlan(template);
+        List<String> columns = plan.colNames();
+        String stagingTable = plan.deleteCopyStagingTable();
+        Connection physical = physicalConnection(connection);
+        if (!hasSessionTempTable(physical, stagingTable)) {
+            try (PreparedStatement createStatement =
+                    prepareStatement(
+                            connection,
+                            "CREATE TEMP TABLE IF NOT EXISTS "
+                                    + stagingTable
+                                    + " ("
+                                    + template.idColumn()
+                                    + " TEXT, "
+                                    + template.versionColumn()
+                                    + " BIGINT) ON COMMIT DELETE ROWS")) {
+                createStatement.executeUpdate();
+            }
+            markSessionTempTable(physical, stagingTable);
         }
         streamDeleteCsv(connection, stagingTable, columns, operations);
-        try (PreparedStatement statement =
-                prepareStatement(
-                        connection,
-                        "DELETE FROM "
-                                + template.tableName()
-                                + " target USING "
-                                + stagingTable
-                                + " staged "
-                                + "WHERE target."
-                                + template.idColumn()
-                                + " = CAST(staged."
-                                + template.idColumn()
-                                + " AS "
-                                + sqlCastType(template, template.idColumn())
-                                + ") "
-                                + "AND (target."
-                                + template.versionColumn()
-                                + " IS NULL OR target."
-                                + template.versionColumn()
-                                + " <= staged."
-                                + template.versionColumn()
-                                + ")")) {
+        try (PreparedStatement statement = prepareStatement(connection, plan.deleteCopyMergeSql())) {
             VersionGuardedWriteSupport.verifyAggregateOutcome(
                     connection,
                     entityRegistry,
@@ -634,51 +748,25 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private void flushUpsertCopy(Connection connection, List<QueuedWriteOperation> operations)
             throws SQLException {
         QueuedWriteOperation template = operations.get(0);
-        List<String> columns = new ArrayList<>(template.columns().keySet());
-        String stagingTable = sessionTempTableName("cachedb_us", template.tableName(), columns);
-        try (PreparedStatement createStatement =
-                prepareStatement(
-                        connection,
-                        "CREATE TEMP TABLE IF NOT EXISTS "
-                                + stagingTable
-                                + " (LIKE "
-                                + template.tableName()
-                                + " INCLUDING DEFAULTS) ON COMMIT DELETE ROWS")) {
-            createStatement.executeUpdate();
+        PgShapePlan plan = cachedPgShapePlan(template);
+        List<String> columns = plan.colNames();
+        String stagingTable = plan.upsertCopyStagingTable();
+        Connection physical = physicalConnection(connection);
+        if (!hasSessionTempTable(physical, stagingTable)) {
+            try (PreparedStatement createStatement =
+                    prepareStatement(
+                            connection,
+                            "CREATE TEMP TABLE IF NOT EXISTS "
+                                    + stagingTable
+                                    + " (LIKE "
+                                    + template.tableName()
+                                    + " INCLUDING DEFAULTS) ON COMMIT DELETE ROWS")) {
+                createStatement.executeUpdate();
+            }
+            markSessionTempTable(physical, stagingTable);
         }
         streamUpsertCsv(connection, stagingTable, columns, operations);
-        StringJoiner insertColumns = new StringJoiner(", ");
-        StringJoiner updateSet = new StringJoiner(", ");
-        for (String column : columns) {
-            insertColumns.add(column);
-            if (!column.equals(template.idColumn())) {
-                updateSet.add(column + " = EXCLUDED." + column);
-            }
-        }
-        String sql =
-                "INSERT INTO "
-                        + template.tableName()
-                        + " ("
-                        + insertColumns
-                        + ") SELECT "
-                        + insertColumns
-                        + " FROM "
-                        + stagingTable
-                        + " ON CONFLICT ("
-                        + template.idColumn()
-                        + ") DO UPDATE SET "
-                        + updateSet
-                        + " WHERE "
-                        + template.tableName()
-                        + "."
-                        + template.versionColumn()
-                        + " IS NULL OR EXCLUDED."
-                        + template.versionColumn()
-                        + " > "
-                        + template.tableName()
-                        + "."
-                        + template.versionColumn();
-        try (PreparedStatement statement = prepareStatement(connection, sql)) {
+        try (PreparedStatement statement = prepareStatement(connection, plan.upsertCopyMergeSql())) {
             VersionGuardedWriteSupport.verifyAggregateOutcome(
                     connection,
                     entityRegistry,
@@ -913,14 +1001,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     }
 
     private FlushExecutionPolicy defaultFlushExecutionPolicy() {
-        return new FlushExecutionPolicy(
-                false,
-                PersistenceSemantics.EXACT_SEQUENCE,
-                config.postgresCopyBulkLoadEnabled(),
-                config.postgresMultiRowFlushEnabled(),
-                config.maxFlushBatchSize(),
-                config.postgresMultiRowStatementRowLimit(),
-                config.postgresCopyThreshold());
+        return defaultFlushPolicy;
     }
 
     private FlushExecutionPolicy resolveFlushExecutionPolicy(QueuedWriteOperation operation) {
@@ -976,7 +1057,6 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private record StatementKey(
             OperationType type,
             String tableName,
-            String observationTag,
             String idColumn,
             String versionColumn,
             List<String> columns,
@@ -985,7 +1065,6 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             return new StatementKey(
                     operation.type(),
                     operation.tableName(),
-                    operation.observationTag(),
                     operation.idColumn(),
                     operation.versionColumn(),
                     List.copyOf(operation.columns().keySet()),

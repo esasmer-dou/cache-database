@@ -33,19 +33,19 @@ public final class CacheDatabaseMetrics implements MeterBinder {
     public void bindTo(MeterRegistry registry) {
         new CacheDatabaseMetricsMeterBinder(cacheDatabase).bindTo(registry);
         Gauge.builder("cachedb.redis.memory.used.bytes", cacheDatabase,
-                        database -> database.redisGuardrailSnapshot().usedMemoryBytes())
+                        database -> database.cachedRedisGuardrailSnapshot().usedMemoryBytes())
                 .baseUnit("bytes")
                 .description("Redis used memory observed by CacheDB guardrails")
                 .strongReference(true)
                 .register(registry);
         Gauge.builder("cachedb.projection.lag", cacheDatabase,
-                        database -> database.projectionRefreshSnapshot().lagEstimateMillis())
+                        database -> database.cachedProjectionRefreshSnapshot().lagEstimateMillis())
                 .baseUnit("milliseconds")
                 .description("Estimated projection refresh lag")
                 .strongReference(true)
                 .register(registry);
         Gauge.builder("cachedb.projection.pending", cacheDatabase,
-                        database -> database.projectionRefreshSnapshot().pendingCount())
+                        database -> database.cachedProjectionRefreshSnapshot().pendingCount())
                 .description("Pending projection refresh entries")
                 .strongReference(true)
                 .register(registry);

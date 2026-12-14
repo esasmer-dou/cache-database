@@ -27,7 +27,9 @@ public final class BinaryPayloadCodec {
     public static final byte MAGIC_0 = (byte) 0xCB;
     public static final byte VERSION_2 = (byte) 0x02;
     public static final byte VERSION_3_ENVELOPE = (byte) 0x03;
+    public static final byte VERSION_4_TYPED = (byte) 0x04;
     public static final String STRING_HEADER = "~B2:";
+    public static final String TYPED_STRING_HEADER = "~B3:";
     public static final int MAX_FIELDS = 4096;
     public static final int MAX_WIRE_BYTES = PayloadCompressionCodec.MAX_PAYLOAD_BYTES;
 
@@ -56,14 +58,8 @@ public final class BinaryPayloadCodec {
         return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
     }
 
-    private static byte[] claimVtByteScratch(int slot) {
-        byte[] buf = VT_BYTE_POOL.getAndSet(slot, null);
-        return buf != null ? buf : new byte[POOLED_BYTE_BUF_SIZE];
-    }
-
-    private static char[] claimVtCharScratch(int slot) {
-        char[] buf = VT_CHAR_POOL.getAndSet(slot, null);
-        return buf != null ? buf : new char[POOLED_CHAR_BUF_SIZE];
+    private static int vtNextStripe(int slot) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
     }
 
     private static ScratchHolder tryClaimByteScratch(int minSize) {
@@ -107,32 +103,85 @@ public final class BinaryPayloadCodec {
                 && wire[0] == MAGIC_0
                 && (wire[1] == VERSION_2
                         || wire[1] == VERSION_3_ENVELOPE
+                        || wire[1] == VERSION_4_TYPED
                         || wire[1] == PayloadCompressionCodec.BINARY_COMPRESSED_MAGIC_1);
     }
 
+    public static boolean isTypedBinaryFrame(byte[] wire, int offset, int length) {
+        return wire != null
+                && offset >= 0
+                && length >= 3
+                && offset + length <= wire.length
+                && wire[offset] == MAGIC_0
+                && wire[offset + 1] == VERSION_4_TYPED;
+    }
+
     public static boolean isBinaryString(String encoded) {
+        return isBinaryString(encoded, 0);
+    }
+
+    public static boolean isBinaryString(String encoded, int startOffset) {
         return encoded != null
-                && encoded.length() >= 5
-                && encoded.charAt(0) == '~'
-                && encoded.charAt(1) == 'B'
-                && encoded.charAt(2) == '2'
-                && encoded.charAt(3) == ':';
+                && startOffset >= 0
+                && encoded.length() - startOffset >= 5
+                && encoded.charAt(startOffset) == '~'
+                && encoded.charAt(startOffset + 1) == 'B'
+                && encoded.charAt(startOffset + 2) == '2'
+                && encoded.charAt(startOffset + 3) == ':';
+    }
+
+    public static boolean isTypedBinaryString(String encoded) {
+        return isTypedBinaryString(encoded, 0);
+    }
+
+    public static boolean isTypedBinaryString(String encoded, int startOffset) {
+        return encoded != null
+                && startOffset >= 0
+                && encoded.length() - startOffset >= 5
+                && encoded.charAt(startOffset) == '~'
+                && encoded.charAt(startOffset + 1) == 'B'
+                && encoded.charAt(startOffset + 2) == '3'
+                && encoded.charAt(startOffset + 3) == ':';
     }
 
     public static Writer writer(int fieldCount, int estimatedPayloadBytes) {
-        return new Writer(fieldCount, estimatedPayloadBytes);
+        return new Writer(fieldCount, estimatedPayloadBytes, VERSION_2);
+    }
+
+    public static Writer typedWriter(int fieldCount, int estimatedPayloadBytes) {
+        return new Writer(fieldCount, estimatedPayloadBytes, VERSION_4_TYPED);
     }
 
     public static Reader reader(byte[] wire, int expectedFields) {
-        return new Reader(wire, expectedFields);
+        return new Reader(wire, 0, wire == null ? 0 : wire.length, expectedFields, VERSION_2);
+    }
+
+    public static Reader reader(byte[] wire, int offset, int length, int expectedFields) {
+        return new Reader(wire, offset, length, expectedFields, VERSION_2);
+    }
+
+    public static Reader typedReader(byte[] wire, int offset, int length, int expectedFields) {
+        return new Reader(wire, offset, length, expectedFields, VERSION_4_TYPED);
     }
 
     public static StringWriter stringWriter(int fieldCount, int estimatedPayloadChars) {
-        return new StringWriter(fieldCount, estimatedPayloadChars);
+        return new StringWriter(fieldCount, estimatedPayloadChars, '2');
+    }
+
+    public static StringWriter typedStringWriter(int fieldCount, int estimatedPayloadChars) {
+        return new StringWriter(fieldCount, estimatedPayloadChars, '3');
     }
 
     public static StringReader stringReader(String encoded, int expectedFields) {
-        return new StringReader(encoded, expectedFields);
+        return new StringReader(encoded, 0, expectedFields, '2');
+    }
+
+    public static StringReader stringReader(String encoded, int startOffset, int expectedFields) {
+        return new StringReader(encoded, startOffset, expectedFields, '2');
+    }
+
+    public static StringReader typedStringReader(String encoded, int expectedFields) {
+        return new StringReader(encoded, 0, expectedFields, '3');
     }
 
     public static final class Writer {
@@ -145,6 +194,10 @@ public final class BinaryPayloadCodec {
         private int pos;
 
         public Writer(int fieldCount, int estimatedPayloadBytes) {
+            this(fieldCount, estimatedPayloadBytes, VERSION_2);
+        }
+
+        private Writer(int fieldCount, int estimatedPayloadBytes, byte versionByte) {
             if (fieldCount < 0 || fieldCount > MAX_FIELDS) {
                 throw new IllegalArgumentException("Invalid binary field count: " + fieldCount);
             }
@@ -156,13 +209,27 @@ public final class BinaryPayloadCodec {
                 this.buf = scratchOwner.byteBuf;
             } else if (initial <= POOLED_BYTE_BUF_SIZE && Thread.currentThread().isVirtual()) {
                 int slot = vtStripe();
-                this.vtPoolSlot = slot;
-                this.buf = claimVtByteScratch(slot);
+                byte[] pooled = VT_BYTE_POOL.getAndSet(slot, null);
+                if (pooled == null) {
+                    int alt = vtNextStripe(slot);
+                    pooled = VT_BYTE_POOL.getAndSet(alt, null);
+                    if (pooled != null) {
+                        slot = alt;
+                    }
+                }
+                if (pooled != null) {
+                    this.vtPoolSlot = slot;
+                    this.buf = pooled;
+                } else {
+                    // Sized allocation avoids wasting 4 KiB on virtual-thread stripe collision.
+                    this.vtPoolSlot = -1;
+                    this.buf = new byte[Math.max(64, initial)];
+                }
             } else {
                 this.buf = new byte[Math.min(initial, 65_536)];
             }
             buf[0] = MAGIC_0;
-            buf[1] = VERSION_2;
+            buf[1] = versionByte;
             this.pos = 2;
             writeUnsignedVarInt(fieldCount);
             this.bitsetOffset = this.pos;
@@ -174,6 +241,7 @@ public final class BinaryPayloadCodec {
         private void ensureCapacity(int additional) {
             long required = (long) pos + additional;
             if (required > MAX_WIRE_BYTES) {
+                releaseScratchOnly();
                 throw new CacheCodecException("Binary payload exceeds byte limit");
             }
             if (required <= buf.length) {
@@ -183,7 +251,32 @@ public final class BinaryPayloadCodec {
             while (next < required) {
                 next = next >= MAX_WIRE_BYTES / 2 ? MAX_WIRE_BYTES : next << 1;
             }
-            buf = Arrays.copyOf(buf, next);
+            byte[] previous = buf;
+            buf = Arrays.copyOf(previous, next);
+            if (scratchOwner != null) {
+                scratchOwner.byteInUse = false;
+                scratchOwner = null;
+            } else if (vtPoolSlot >= 0) {
+                int slot = vtPoolSlot;
+                vtPoolSlot = -1;
+                if (previous.length == POOLED_BYTE_BUF_SIZE) {
+                    VT_BYTE_POOL.lazySet(slot, previous);
+                }
+            }
+        }
+
+        private void releaseScratchOnly() {
+            if (scratchOwner != null) {
+                scratchOwner.byteInUse = false;
+                scratchOwner = null;
+            } else if (vtPoolSlot >= 0) {
+                int slot = vtPoolSlot;
+                vtPoolSlot = -1;
+                byte[] pooled = this.buf;
+                if (pooled != null && pooled.length == POOLED_BYTE_BUF_SIZE) {
+                    VT_BYTE_POOL.lazySet(slot, pooled);
+                }
+            }
         }
 
         public void markPresent(int ordinal) {
@@ -390,6 +483,7 @@ public final class BinaryPayloadCodec {
         private void writeStringLong(String value, int charLen) {
             long utf8Len = Utf8Length.of(value);
             if (utf8Len > MAX_WIRE_BYTES) {
+                releaseScratchOnly();
                 throw new CacheCodecException("String field exceeds wire limit");
             }
             int byteLen = (int) utf8Len;
@@ -409,7 +503,8 @@ public final class BinaryPayloadCodec {
                 } else if (c < 0x800) {
                     buf[pos++] = (byte) (0xC0 | (c >>> 6));
                     buf[pos++] = (byte) (0x80 | (c & 0x3F));
-                } else if (Character.isHighSurrogate(c)) {
+                } else if (Character.isHighSurrogate(c) && i + 1 < charLen
+                        && Character.isLowSurrogate(value.charAt(i + 1))) {
                     int cp = Character.toCodePoint(c, value.charAt(++i));
                     buf[pos++] = (byte) (0xF0 | (cp >>> 18));
                     buf[pos++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
@@ -474,6 +569,7 @@ public final class BinaryPayloadCodec {
 
     public static final class Reader {
         private final byte[] buf;
+        private final int end;
         private final int expectedFields;
         private final int wireFieldCount;
         private final int bitsetOffset;
@@ -481,24 +577,33 @@ public final class BinaryPayloadCodec {
         private int pos;
 
         public Reader(byte[] wire, int expectedFields) {
-            if (wire == null || wire.length < 3) {
+            this(wire, 0, wire == null ? 0 : wire.length, expectedFields, VERSION_2);
+        }
+
+        public Reader(byte[] wire, int offset, int length, int expectedFields) {
+            this(wire, offset, length, expectedFields, VERSION_2);
+        }
+
+        private Reader(byte[] wire, int offset, int length, int expectedFields, byte expectedVersion) {
+            if (wire == null || offset < 0 || length < 3 || offset + length > wire.length) {
                 throw new CacheCodecException("Malformed or null BINARY_V2 payload");
             }
-            if (wire.length > MAX_WIRE_BYTES) {
+            if (length > MAX_WIRE_BYTES) {
                 throw new CacheCodecException("Binary payload exceeds byte limit");
             }
-            if (wire[0] != MAGIC_0 || wire[1] != VERSION_2) {
+            if (wire[offset] != MAGIC_0 || wire[offset + 1] != expectedVersion) {
                 throw new CacheCodecException("Unsupported wire format: expected BINARY_V2 header");
             }
             this.buf = wire;
+            this.end = offset + length;
             this.expectedFields = expectedFields;
-            this.pos = 2;
+            this.pos = offset + 2;
             this.wireFieldCount = readUnsignedVarInt();
             if (wireFieldCount < 0 || wireFieldCount > MAX_FIELDS) {
                 throw new CacheCodecException("Invalid wire field count: " + wireFieldCount);
             }
             int bitsetBytes = (wireFieldCount + 7) >>> 3;
-            if (pos + bitsetBytes > buf.length) {
+            if (pos + bitsetBytes > end) {
                 throw new CacheCodecException("Truncated BINARY_V2 presence bitset");
             }
             this.bitsetOffset = pos;
@@ -516,7 +621,7 @@ public final class BinaryPayloadCodec {
         }
 
         public void finish() {
-            if (wireFieldCount <= expectedFields && pos != buf.length) {
+            if (wireFieldCount <= expectedFields && pos != end) {
                 throw new CacheCodecException("Trailing bytes in BINARY_V2 payload");
             }
         }
@@ -530,7 +635,7 @@ public final class BinaryPayloadCodec {
         public <E extends Enum<E>> E readEnum(int ordinal, E[] constants) {
             if (!isPresent(ordinal)) return null;
             int len = readUnsignedVarInt();
-            if (len < 0 || pos + len > buf.length) {
+            if (len < 0 || pos + len > end) {
                 throw new CacheCodecException("Truncated enum in BINARY_V2 payload");
             }
             int start = pos;
@@ -698,7 +803,7 @@ public final class BinaryPayloadCodec {
         }
 
         private void requireBytes(int n) {
-            if (n < 0 || pos + n > buf.length) {
+            if (n < 0 || pos + n > end) {
                 throw new CacheCodecException("Truncated BINARY_V2 payload");
             }
         }
@@ -717,7 +822,7 @@ public final class BinaryPayloadCodec {
             int result = 0;
             int shift = 0;
             while (true) {
-                if (pos >= buf.length || shift > 28) {
+                if (pos >= end || shift > 28) {
                     throw new CacheCodecException("Malformed varint32 in BINARY_V2 payload");
                 }
                 int b = buf[pos++] & 0xFF;
@@ -731,7 +836,7 @@ public final class BinaryPayloadCodec {
             long result = 0L;
             int shift = 0;
             while (true) {
-                if (pos >= buf.length || shift > 63) {
+                if (pos >= end || shift > 63) {
                     throw new CacheCodecException("Malformed varint64 in BINARY_V2 payload");
                 }
                 long b = buf[pos++] & 0xFFL;
@@ -756,6 +861,10 @@ public final class BinaryPayloadCodec {
         private int pos;
 
         public StringWriter(int fieldCount, int estimatedPayloadChars) {
+            this(fieldCount, estimatedPayloadChars, '2');
+        }
+
+        private StringWriter(int fieldCount, int estimatedPayloadChars, char versionChar) {
             if (fieldCount < 0 || fieldCount > MAX_FIELDS) {
                 throw new IllegalArgumentException("Invalid binary field count: " + fieldCount);
             }
@@ -766,14 +875,28 @@ public final class BinaryPayloadCodec {
                 this.buf = scratchOwner.charBuf;
             } else if (initial <= POOLED_CHAR_BUF_SIZE && Thread.currentThread().isVirtual()) {
                 int slot = vtStripe();
-                this.vtPoolSlot = slot;
-                this.buf = claimVtCharScratch(slot);
+                char[] pooled = VT_CHAR_POOL.getAndSet(slot, null);
+                if (pooled == null) {
+                    int alt = vtNextStripe(slot);
+                    pooled = VT_CHAR_POOL.getAndSet(alt, null);
+                    if (pooled != null) {
+                        slot = alt;
+                    }
+                }
+                if (pooled != null) {
+                    this.vtPoolSlot = slot;
+                    this.buf = pooled;
+                } else {
+                    // Sized allocation avoids wasting 8 KiB on virtual-thread stripe collision.
+                    this.vtPoolSlot = -1;
+                    this.buf = new char[Math.max(64, initial)];
+                }
             } else {
                 this.buf = new char[Math.min(initial, 65_536)];
             }
             buf[0] = '~';
             buf[1] = 'B';
-            buf[2] = '2';
+            buf[2] = versionChar;
             buf[3] = ':';
             this.pos = 4;
             writeUnsignedVarInt(fieldCount);
@@ -786,6 +909,7 @@ public final class BinaryPayloadCodec {
         private void ensureCapacity(int additional) {
             long required = (long) pos + additional;
             if (required > MAX_WIRE_BYTES) {
+                releaseCharScratchOnly();
                 throw new CacheCodecException("Binary string payload exceeds character limit");
             }
             if (required <= buf.length) {
@@ -795,7 +919,32 @@ public final class BinaryPayloadCodec {
             while (next < required) {
                 next = next >= MAX_WIRE_BYTES / 2 ? MAX_WIRE_BYTES : next << 1;
             }
-            buf = Arrays.copyOf(buf, next);
+            char[] previous = buf;
+            buf = Arrays.copyOf(previous, next);
+            if (scratchOwner != null) {
+                scratchOwner.charInUse = false;
+                scratchOwner = null;
+            } else if (vtPoolSlot >= 0) {
+                int slot = vtPoolSlot;
+                vtPoolSlot = -1;
+                if (previous.length == POOLED_CHAR_BUF_SIZE) {
+                    VT_CHAR_POOL.lazySet(slot, previous);
+                }
+            }
+        }
+
+        private void releaseCharScratchOnly() {
+            if (scratchOwner != null) {
+                scratchOwner.charInUse = false;
+                scratchOwner = null;
+            } else if (vtPoolSlot >= 0) {
+                int slot = vtPoolSlot;
+                vtPoolSlot = -1;
+                char[] pooled = this.buf;
+                if (pooled != null && pooled.length == POOLED_CHAR_BUF_SIZE) {
+                    VT_CHAR_POOL.lazySet(slot, pooled);
+                }
+            }
         }
 
         public void markPresent(int ordinal) {
@@ -1018,6 +1167,73 @@ public final class BinaryPayloadCodec {
             buf[pos++] = (char) ('0' + (int) v);
         }
 
+        /**
+         * Encodes {@code prefixBytes} followed by this {@code ~B2:} frame directly into UTF-8 bytes
+         * in one pass without creating intermediate {@code String} or prefix-concatenation copies.
+         */
+        public byte[] toUtf8BytesWithPrefix(byte[] prefixBytes) {
+            int prefixLen = prefixBytes == null ? 0 : prefixBytes.length;
+            char[] chars = this.buf;
+            int charCount = this.pos;
+            try {
+                // Fast ASCII path: compute exact UTF-8 byte length; if ASCII, copy directly.
+                int utf8Len = 0;
+                boolean ascii = true;
+                for (int i = 0; i < charCount; i++) {
+                    char c = chars[i];
+                    if (c < 0x80) {
+                        utf8Len++;
+                    } else {
+                        ascii = false;
+                        if (c < 0x800) {
+                            utf8Len += 2;
+                        } else if (Character.isHighSurrogate(c) && i + 1 < charCount
+                                && Character.isLowSurrogate(chars[i + 1])) {
+                            utf8Len += 4;
+                            i++;
+                        } else {
+                            utf8Len += 3;
+                        }
+                    }
+                }
+                byte[] out = new byte[prefixLen + utf8Len];
+                if (prefixLen > 0) {
+                    System.arraycopy(prefixBytes, 0, out, 0, prefixLen);
+                }
+                int outPos = prefixLen;
+                if (ascii) {
+                    for (int i = 0; i < charCount; i++) {
+                        out[outPos++] = (byte) chars[i];
+                    }
+                } else {
+                    for (int i = 0; i < charCount; i++) {
+                        char c = chars[i];
+                        if (c < 0x80) {
+                            out[outPos++] = (byte) c;
+                        } else if (c < 0x800) {
+                            out[outPos++] = (byte) (0xC0 | (c >>> 6));
+                            out[outPos++] = (byte) (0x80 | (c & 0x3F));
+                        } else if (Character.isHighSurrogate(c) && i + 1 < charCount
+                                && Character.isLowSurrogate(chars[i + 1])) {
+                            int cp = Character.toCodePoint(c, chars[++i]);
+                            out[outPos++] = (byte) (0xF0 | (cp >>> 18));
+                            out[outPos++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
+                            out[outPos++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
+                            out[outPos++] = (byte) (0x80 | (cp & 0x3F));
+                        } else {
+                            out[outPos++] = (byte) (0xE0 | (c >>> 12));
+                            out[outPos++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+                            out[outPos++] = (byte) (0x80 | (c & 0x3F));
+                        }
+                    }
+                }
+                return out;
+            } finally {
+                releaseCharScratchOnly();
+                this.buf = null;
+            }
+        }
+
         private String cachedString;
 
         @Override
@@ -1027,17 +1243,7 @@ public final class BinaryPayloadCodec {
             }
             String out = new String(buf, 0, pos);
             cachedString = out;
-            if (scratchOwner != null) {
-                scratchOwner.charInUse = false;
-                scratchOwner = null;
-            } else if (vtPoolSlot >= 0) {
-                int slot = vtPoolSlot;
-                vtPoolSlot = -1;
-                char[] pooled = this.buf;
-                if (pooled != null && pooled.length == POOLED_CHAR_BUF_SIZE) {
-                    VT_CHAR_POOL.lazySet(slot, pooled);
-                }
-            }
+            releaseCharScratchOnly();
             this.buf = null;
             return out;
         }
@@ -1057,16 +1263,27 @@ public final class BinaryPayloadCodec {
         private int pos;
 
         public StringReader(String encoded, int expectedFields) {
-            if (!isBinaryString(encoded)) {
-                throw new CacheCodecException("Unsupported wire format: expected ~B2: header");
+            this(encoded, 0, expectedFields, '2');
+        }
+
+        public StringReader(String encoded, int startOffset, int expectedFields) {
+            this(encoded, startOffset, expectedFields, '2');
+        }
+
+        private StringReader(String encoded, int startOffset, int expectedFields, char expectedVersion) {
+            boolean headerOk = expectedVersion == '3'
+                    ? isTypedBinaryString(encoded, startOffset)
+                    : isBinaryString(encoded, startOffset);
+            if (!headerOk) {
+                throw new CacheCodecException("Unsupported wire format: expected ~B" + expectedVersion + ": header");
             }
             this.encoded = encoded;
             this.length = encoded.length();
-            if (length > MAX_WIRE_BYTES) {
+            if (length - startOffset > MAX_WIRE_BYTES) {
                 throw new CacheCodecException("Binary string payload exceeds limit");
             }
             this.expectedFields = expectedFields;
-            this.pos = 4;
+            this.pos = startOffset + 4;
             this.wireFieldCount = readUnsignedVarInt();
             if (wireFieldCount < 0 || wireFieldCount > MAX_FIELDS) {
                 throw new CacheCodecException("Invalid wire field count: " + wireFieldCount);

@@ -16,6 +16,7 @@ import com.reactor.cachedb.core.route.RouteCacheContract;
 
 import redis.clients.jedis.resps.Tuple;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -26,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepository<P, ID> {
@@ -133,17 +135,31 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         try {
             String rawId = String.valueOf(id);
             observationTier(Tier.REDIS);
-            List<String> values =
-                    readRuntime
-                            .jedis()
-                            .mget(readRuntime.payloadKey(id), readRuntime.tombstoneKey(id));
-            if (values.get(1) != null) {
-                observationOutcome(Outcome.TOMBSTONE);
-                return Optional.empty();
-            }
-            String encodedProjection = values.get(0);
-            if (encodedProjection != null) {
-                return Optional.of(readRuntime.codec().fromRedisValue(encodedProjection));
+            if (readRuntime.useBinaryWire()) {
+                List<byte[]> values = readRuntime.jedis().mgetBytes(
+                        readRuntime.payloadKey(id).getBytes(StandardCharsets.UTF_8),
+                        readRuntime.tombstoneKey(id).getBytes(StandardCharsets.UTF_8));
+                if (values.get(1) != null) {
+                    observationOutcome(Outcome.TOMBSTONE);
+                    return Optional.empty();
+                }
+                byte[] encodedProjection = values.get(0);
+                if (encodedProjection != null) {
+                    return Optional.of(readRuntime.codec().fromWireBytes(encodedProjection));
+                }
+            } else {
+                List<String> values =
+                        readRuntime
+                                .jedis()
+                                .mget(readRuntime.payloadKey(id), readRuntime.tombstoneKey(id));
+                if (values.get(1) != null) {
+                    observationOutcome(Outcome.TOMBSTONE);
+                    return Optional.empty();
+                }
+                String encodedProjection = values.get(0);
+                if (encodedProjection != null) {
+                    return Optional.of(readRuntime.codec().fromRedisValue(encodedProjection));
+                }
             }
             Optional<P> missing = missingByRawIdLoader.apply(rawId);
             missing.ifPresent(this::warmProjection);
@@ -300,11 +316,12 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         var owners = tenantOwners.apply(candidates);
         var ids = candidates.stream().filter(id -> tenant.equals(owners.get(id))).toList();
         var rows = new ArrayList<P>();
-        Map<P, Map<String, Object>> columnsByRow = new IdentityHashMap<>();
+        boolean directAccess = readRuntime.codec().directColumnAccess();
+        Map<P, Map<String, Object>> columnsByRow = directAccess ? null : new IdentityHashMap<>();
         long bytes = 0;
         for (int start = 0; start < ids.size(); start += 128) {
             var batch = ids.subList(start, Math.min(ids.size(), start + 128));
-            var keys = new ArrayList<String>();
+            var keys = new ArrayList<String>(batch.size() * 2);
             for (String id : batch) keys.add(readRuntime.payloadKey(id));
             for (String id : batch) keys.add(readRuntime.tombstoneKey(id));
             observationTier(Tier.REDIS);
@@ -315,19 +332,36 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                 bytes += 2L * raw.length();
                 if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Tenant projection byte budget exceeded");
                 P row = readRuntime.codec().fromRedisValue(raw);
-                Map<String, Object> columns = readRuntime.codec().toColumns(row);
-                if (queryEvaluator.matches(columns, spec.rootGroup())) {
-                    rows.add(row);
-                    columnsByRow.put(row, columns);
+                if (directAccess) {
+                    if (queryEvaluator.matches(row, readRuntime.codec(), spec.rootGroup())) {
+                        rows.add(row);
+                    }
+                } else {
+                    Map<String, Object> columns = readRuntime.codec().toColumns(row);
+                    if (queryEvaluator.matches(columns, spec.rootGroup())) {
+                        rows.add(row);
+                        columnsByRow.put(row, columns);
+                    }
                 }
             }
         }
-        rows.sort((left, right) -> {
-            int compared = compareBySorts(columnsByRow.get(left), columnsByRow.get(right), spec.sorts());
-            if (compared != 0) return compared;
-            return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
-                    .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
-        });
+        if (directAccess) {
+            java.util.Comparator<P>[] comparators = buildDirectComparators(spec.sorts());
+            rows.sort((left, right) -> {
+                int compared = compareWithComparators(left, right, comparators);
+                if (compared != 0) return compared;
+                return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
+                        .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
+            });
+        } else {
+            java.util.Comparator<Map<String, Object>>[] comparators = buildMapComparators(spec.sorts());
+            rows.sort((left, right) -> {
+                int compared = compareWithComparators(columnsByRow.get(left), columnsByRow.get(right), comparators);
+                if (compared != 0) return compared;
+                return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
+                        .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
+            });
+        }
         int from = Math.min(spec.offset(), rows.size()), end = (int) Math.min(rows.size(), (long) from + spec.limit());
         return List.copyOf(rows.subList(from, end));
     }
@@ -402,14 +436,16 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
 
             if (!rawIds.isEmpty()) {
                 LinkedHashMap<String, P> resolved = loadProjectionMap(rawIds);
+                boolean directAccess = readRuntime.codec().directColumnAccess();
                 for (String rawId : rawIds) {
                     P projection = resolved.get(rawId);
                     if (projection == null) {
                         continue;
                     }
-                    Map<String, Object> columns =
-                            plan.projection().columnExtractor().apply(projection);
-                    if (queryEvaluator.matches(columns, querySpec.rootGroup())) {
+                    boolean matches = directAccess
+                            ? queryEvaluator.matches(projection, readRuntime.codec(), querySpec.rootGroup())
+                            : queryEvaluator.matches(plan.projection().columnExtractor().apply(projection), querySpec.rootGroup());
+                    if (matches) {
                         matched.add(projection);
                         if (matched.size() >= targetCount) {
                             break;
@@ -599,32 +635,66 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         if (rawIds.isEmpty()) {
             return new LinkedHashMap<>();
         }
-        List<String> payloadKeys = rawIds.stream().map(this::projectionPayloadKey).toList();
-        List<String> tombstoneKeys = rawIds.stream().map(this::projectionTombstoneKey).toList();
-        List<String> values = mgetPayloadAndTombstones(payloadKeys, tombstoneKeys);
-        LinkedHashMap<String, P> resolved = new LinkedHashMap<>();
-        ArrayList<String> missingIds = new ArrayList<>();
-        for (int index = 0; index < rawIds.size(); index++) {
-            if (values.get(rawIds.size() + index) != null) {
-                continue;
+        int count = rawIds.size();
+        LinkedHashMap<String, P> resolved = LinkedHashMap.newLinkedHashMap(count);
+        ArrayList<String> missingIds = null;
+        if (readRuntime.useBinaryWire()) {
+            byte[][] lookupKeys = new byte[count * 2][];
+            for (int index = 0; index < count; index++) {
+                String rawId = rawIds.get(index);
+                lookupKeys[index] = projectionPayloadKey(rawId).getBytes(StandardCharsets.UTF_8);
+                lookupKeys[count + index] = projectionTombstoneKey(rawId).getBytes(StandardCharsets.UTF_8);
             }
-            String encodedProjection = values.get(index);
-            if (encodedProjection != null) {
-                resolved.put(
-                        rawIds.get(index), readRuntime.codec().fromRedisValue(encodedProjection));
-            } else {
-                missingIds.add(rawIds.get(index));
+            observationTier(Tier.REDIS);
+            List<byte[]> values = readRuntime.jedis().mgetBytes(lookupKeys);
+            for (int index = 0; index < count; index++) {
+                if (values.get(count + index) != null) {
+                    continue;
+                }
+                byte[] encodedProjection = values.get(index);
+                if (encodedProjection != null) {
+                    resolved.put(
+                            rawIds.get(index), readRuntime.codec().fromWireBytes(encodedProjection));
+                } else {
+                    if (missingIds == null) missingIds = new ArrayList<>();
+                    missingIds.add(rawIds.get(index));
+                }
+            }
+        } else {
+            String[] lookupKeys = new String[count * 2];
+            for (int index = 0; index < count; index++) {
+                String rawId = rawIds.get(index);
+                lookupKeys[index] = projectionPayloadKey(rawId);
+                lookupKeys[count + index] = projectionTombstoneKey(rawId);
+            }
+            observationTier(Tier.REDIS);
+            List<String> values = readRuntime.jedis().mget(lookupKeys);
+            for (int index = 0; index < count; index++) {
+                if (values.get(count + index) != null) {
+                    continue;
+                }
+                String encodedProjection = values.get(index);
+                if (encodedProjection != null) {
+                    resolved.put(
+                            rawIds.get(index), readRuntime.codec().fromRedisValue(encodedProjection));
+                } else {
+                    if (missingIds == null) missingIds = new ArrayList<>();
+                    missingIds.add(rawIds.get(index));
+                }
             }
         }
 
-        if (!missingIds.isEmpty()) {
+        if (missingIds != null && !missingIds.isEmpty()) {
             Map<String, P> warmed =
                     Optional.ofNullable(missingByRawIdsLoader.apply(missingIds)).orElseGet(Map::of);
             warmProjections(warmed.values());
             resolved.putAll(warmed);
         }
 
-        LinkedHashMap<String, P> ordered = new LinkedHashMap<>();
+        if (missingIds == null || missingIds.isEmpty()) {
+            return resolved;
+        }
+        LinkedHashMap<String, P> ordered = LinkedHashMap.newLinkedHashMap(resolved.size());
         for (String rawId : rawIds) {
             P projection = resolved.get(rawId);
             if (projection != null) {
@@ -807,34 +877,60 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
     private static final class ProjectionQueryCache<P> {
         private final int maxEntries;
         private final long ttlMillis;
+        private final ReentrantLock lock = new ReentrantLock();
         private final LinkedHashMap<String, CachedQueryResult<P>> entries =
                 new LinkedHashMap<>(32, 0.75f, true);
+        private volatile boolean empty = true;
 
         private ProjectionQueryCache(int maxEntries, long ttlMillis) {
             this.maxEntries = Math.max(1, maxEntries);
             this.ttlMillis = Math.max(1L, ttlMillis);
         }
 
-        private synchronized List<P> get(String key) {
-            pruneExpired(System.currentTimeMillis());
-            CachedQueryResult<P> cached = entries.get(key);
-            return cached == null ? null : cached.result();
-        }
-
-        private synchronized void put(String key, List<P> result) {
-            pruneExpired(System.currentTimeMillis());
-            entries.put(
-                    key,
-                    new CachedQueryResult<>(
-                            List.copyOf(result), System.currentTimeMillis() + ttlMillis));
-            while (entries.size() > maxEntries) {
-                String eldestKey = entries.keySet().iterator().next();
-                entries.remove(eldestKey);
+        private List<P> get(String key) {
+            if (empty) {
+                return null;
+            }
+            lock.lock();
+            try {
+                pruneExpired(System.currentTimeMillis());
+                CachedQueryResult<P> cached = entries.get(key);
+                empty = entries.isEmpty();
+                return cached == null ? null : cached.result();
+            } finally {
+                lock.unlock();
             }
         }
 
-        private synchronized void clear() {
-            entries.clear();
+        private void put(String key, List<P> result) {
+            lock.lock();
+            try {
+                pruneExpired(System.currentTimeMillis());
+                entries.put(
+                        key,
+                        new CachedQueryResult<>(
+                                List.copyOf(result), System.currentTimeMillis() + ttlMillis));
+                while (entries.size() > maxEntries) {
+                    String eldestKey = entries.keySet().iterator().next();
+                    entries.remove(eldestKey);
+                }
+                empty = entries.isEmpty();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void clear() {
+            if (empty) {
+                return;
+            }
+            lock.lock();
+            try {
+                entries.clear();
+                empty = true;
+            } finally {
+                lock.unlock();
+            }
         }
 
         private void pruneExpired(long now) {

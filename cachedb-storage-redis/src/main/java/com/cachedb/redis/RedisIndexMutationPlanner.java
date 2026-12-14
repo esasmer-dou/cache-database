@@ -38,22 +38,44 @@ final class RedisIndexMutationPlanner {
                 }
                 continue;
             }
-            if (plan.prior().containsKey(column)) {
-                String old = plan.prior().get(column);
-                if (config.exactIndexEnabled()) pipeline.srem(keys.indexExactKey(namespace,column,RedisIndexKeySpace.encodeKeyPart(old)),id);
-                stringValue(pipeline,keys,namespace,config,id,column,RedisIndexKeySpace.decodeValue(old),false);
-                if (config.rangeIndexEnabled() && RedisScoreSupport.mayHaveScoreIndex(metadata.columnTypes(), column)) {
-                    pipeline.zrem(keys.indexSortKey(namespace,column),id);
+            boolean hasPrior = plan.prior().containsKey(column);
+            boolean hasNext = plan.next().containsKey(column);
+            boolean stringColumn = RedisScoreSupport.isStringColumn(metadata.columnTypes(), column);
+            boolean scoreEligible = config.rangeIndexEnabled()
+                    && RedisScoreSupport.mayHaveScoreIndex(metadata.columnTypes(), column);
+            String oldSerialized = hasPrior ? plan.prior().get(column) : null;
+            Object nextValue = hasNext ? columns.get(column) : null;
+            String nextSerialized = hasNext ? plan.next().get(column) : null;
+
+            if (hasPrior) {
+                if (config.exactIndexEnabled()) {
+                    pipeline.srem(keys.indexExactKey(namespace, column, RedisIndexKeySpace.encodeKeyPart(oldSerialized)), id);
+                }
+                if (scoreEligible) {
+                    pipeline.zrem(keys.indexSortKey(namespace, column), id);
                 }
             }
-            if (plan.next().containsKey(column)) {
-                Object value = columns.get(column);
-                String next = plan.next().get(column);
-                if (config.exactIndexEnabled()) pipeline.sadd(keys.indexExactKey(namespace,column,RedisIndexKeySpace.encodeKeyPart(next)),id);
-                if (value instanceof String text) stringValue(pipeline,keys,namespace,config,id,column,text,true);
-                if (config.rangeIndexEnabled()) {
-                    Double score = RedisScoreSupport.toScore(metadata.columnTypes(),column,value);
-                    if (score != null) pipeline.zadd(keys.indexSortKey(namespace,column),score,id);
+            if (hasNext) {
+                if (config.exactIndexEnabled()) {
+                    pipeline.sadd(keys.indexExactKey(namespace, column, RedisIndexKeySpace.encodeKeyPart(nextSerialized)), id);
+                }
+                if (scoreEligible) {
+                    Double score = RedisScoreSupport.toScore(metadata.columnTypes(), column, nextValue);
+                    if (score != null) pipeline.zadd(keys.indexSortKey(namespace, column), score, id);
+                }
+            }
+            if (stringColumn && (config.prefixIndexEnabled() || config.textIndexEnabled())) {
+                String oldText = hasPrior ? RedisIndexKeySpace.decodeValue(oldSerialized) : null;
+                String nextText = (hasNext && nextValue instanceof String text) ? text : null;
+                if (!plan.forced() && oldText != null && nextText != null) {
+                    applyStringKeyDiff(pipeline, keys, namespace, config, id, column, oldText, nextText);
+                } else {
+                    if (oldText != null) {
+                        stringValue(pipeline, keys, namespace, config, id, column, oldText, false);
+                    }
+                    if (nextText != null) {
+                        stringValue(pipeline, keys, namespace, config, id, column, nextText, true);
+                    }
                 }
             }
         }
@@ -68,7 +90,9 @@ final class RedisIndexMutationPlanner {
                         RedisIndexKeySpace.encodeKeyPart(plan.next().get(column)),sort),score,id);
             }
         }
-        pipeline.sadd(keys.indexAllKey(namespace),id);
+        if (plan.prior().isEmpty() || plan.forced()) {
+            pipeline.sadd(keys.indexAllKey(namespace), id);
+        }
         String meta = keys.indexMetaKey(namespace,id);
         if (plan.prior().isEmpty()) {
             if (!plan.next().isEmpty()) {
@@ -93,6 +117,63 @@ final class RedisIndexMutationPlanner {
             }
             if (updatedFields != null) {
                 pipeline.hset(meta, updatedFields);
+            }
+        }
+    }
+
+    private static void applyStringKeyDiff(
+            AbstractPipeline pipeline,
+            RedisKeyStrategy keys,
+            String namespace,
+            QueryIndexConfig config,
+            String id,
+            String column,
+            String oldText,
+            String nextText) {
+        String oldNorm = RedisIndexKeySpace.normalizeText(oldText);
+        String nextNorm = RedisIndexKeySpace.normalizeText(nextText);
+        if (oldNorm.equals(nextNorm)) {
+            return;
+        }
+        if (config.prefixIndexEnabled()) {
+            int maxLen = config.prefixMaxLength();
+            int oldLen = oldNorm.isBlank() ? 0 : Math.min(maxLen, oldNorm.length());
+            int nextLen = nextNorm.isBlank() ? 0 : Math.min(maxLen, nextNorm.length());
+            int shared = 0;
+            int minLen = Math.min(oldLen, nextLen);
+            while (shared < minLen && oldNorm.charAt(shared) == nextNorm.charAt(shared)) {
+                shared++;
+            }
+            for (int i = shared + 1; i <= oldLen; i++) {
+                pipeline.srem(keys.indexPrefixKey(namespace, column, RedisIndexKeySpace.encodeKeyPart(oldNorm.substring(0, i))), id);
+            }
+            for (int i = shared + 1; i <= nextLen; i++) {
+                pipeline.sadd(keys.indexPrefixKey(namespace, column, RedisIndexKeySpace.encodeKeyPart(nextNorm.substring(0, i))), id);
+            }
+        }
+        if (config.textIndexEnabled()) {
+            List<String> oldTokens = RedisIndexKeySpace.tokenize(oldText, config);
+            List<String> nextTokens = RedisIndexKeySpace.tokenize(nextText, config);
+            if (oldTokens.equals(nextTokens)) {
+                return;
+            }
+            Set<String> nextSet = nextTokens.size() <= 4 ? null : HashSet.newHashSet(nextTokens.size());
+            if (nextSet != null) nextSet.addAll(nextTokens);
+            for (int i = 0; i < oldTokens.size(); i++) {
+                String tok = oldTokens.get(i);
+                boolean kept = nextSet != null ? nextSet.contains(tok) : nextTokens.contains(tok);
+                if (!kept) {
+                    pipeline.srem(keys.indexTokenKey(namespace, column, RedisIndexKeySpace.encodeKeyPart(tok)), id);
+                }
+            }
+            Set<String> oldSet = oldTokens.size() <= 4 ? null : HashSet.newHashSet(oldTokens.size());
+            if (oldSet != null) oldSet.addAll(oldTokens);
+            for (int i = 0; i < nextTokens.size(); i++) {
+                String tok = nextTokens.get(i);
+                boolean existed = oldSet != null ? oldSet.contains(tok) : oldTokens.contains(tok);
+                if (!existed) {
+                    pipeline.sadd(keys.indexTokenKey(namespace, column, RedisIndexKeySpace.encodeKeyPart(tok)), id);
+                }
             }
         }
     }
@@ -123,7 +204,10 @@ final class RedisIndexMutationPlanner {
             }
         }
     }
-    record Plan(Map<String, String> prior, Map<String, String> next, Set<String> changed) {
+    record Plan(Map<String, String> prior, Map<String, String> next, Set<String> changed, boolean forced) {
+        Plan(Map<String, String> prior, Map<String, String> next, Set<String> changed) {
+            this(prior, next, changed, false);
+        }
         boolean unchanged() { return changed.isEmpty(); }
     }
 
@@ -138,6 +222,6 @@ final class RedisIndexMutationPlanner {
             if (force || !next.containsKey(column) || !Objects.equals(prior.get(column), next.get(column))) changed.add(column);
         for (String column : next.keySet())
             if (force || !prior.containsKey(column) || !Objects.equals(prior.get(column), next.get(column))) changed.add(column);
-        return new Plan(prior, next, Collections.unmodifiableSet(changed));
+        return new Plan(prior, next, Collections.unmodifiableSet(changed), force);
     }
 }
