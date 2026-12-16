@@ -115,6 +115,17 @@ public interface EntityCodec<T> {
         return new java.util.LinkedHashMap<>(updates);
     }
 
+    /**
+     * Applies already-normalized logical patch column updates onto {@code current} and returns
+     * the updated entity instance. Generated codecs override this directly without materializing
+     * a full-entity column Map.
+     */
+    default T applyPatch(T current, Map<String, Object> normalizedDelta) {
+        var full = new java.util.LinkedHashMap<String, Object>(toColumns(current));
+        full.putAll(normalizedDelta);
+        return fromLogicalColumns(full);
+    }
+
     /** Generated codecs override this without materializing an entity-wide map. */
     default Object entityColumnValue(T entity, String columnName) {
         return columnValue(toColumns(entity), columnName);

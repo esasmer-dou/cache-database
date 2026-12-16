@@ -13,8 +13,9 @@ import java.util.function.Function;
 
 /** Streaming bounded windows: never retain an allOf array of raw, possibly debatched 16-MiB replies. */
 final class RedisAsyncReadWindow<T, ID> {
-    record Row<T>(T value, long bytes, boolean accessed, String encoded) {
-        Row(T value, long bytes, boolean accessed) { this(value, bytes, accessed, null); }
+    record Row<T>(T value, long bytes, boolean accessed, String encoded, byte[] encodedBytes) {
+        Row(T value, long bytes, boolean accessed) { this(value, bytes, accessed, null, null); }
+        Row(T value, long bytes, boolean accessed, String encoded) { this(value, bytes, accessed, encoded, null); }
         Row {
             if (bytes < 0 || bytes > 16L * 1024 * 1024) throw new IllegalArgumentException("Invalid async row budget");
         }

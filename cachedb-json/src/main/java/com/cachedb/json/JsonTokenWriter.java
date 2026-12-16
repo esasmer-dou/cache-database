@@ -14,7 +14,8 @@ public final class JsonTokenWriter implements AutoCloseable {
             ARRAY = 3,
             OBJECT_EMPTY = 4,
             OBJECT = 5,
-            NAME = 6;
+            NAME = 6,
+            NAME_COLON = 7;
     private static final String HEX = "0123456789abcdef";
     private final Writer target;
     private final JsonCodecLimits limits;
@@ -33,6 +34,13 @@ public final class JsonTokenWriter implements AutoCloseable {
         return limits == expected;
     }
 
+    /** Resets writer state for reuse across roots sharing the same output stream. */
+    void reset() {
+        size = 1;
+        scopes[0] = DOCUMENT;
+        closed = false;
+    }
+
     private int top() {
         if (closed) throw new IllegalStateException("JSON writer is closed");
         return scopes[size - 1];
@@ -47,6 +55,7 @@ public final class JsonTokenWriter implements AutoCloseable {
                 target.write(':');
                 scopes[size - 1] = OBJECT;
             }
+            case NAME_COLON -> scopes[size - 1] = OBJECT;
             default -> throw new IOException("JSON value is not allowed in this scope");
         }
     }
@@ -108,6 +117,21 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (scope == OBJECT) target.write(',');
         target.write(prequoted);
         scopes[size - 1] = NAME;
+    }
+
+    /**
+     * Fused fast path for compile-time ASCII record fields emitting {@code "name":} or
+     * {@code ,"name":} in a single {@code Writer.write(String)} call.
+     */
+    public void trustedAsciiField(int rawNameLen, String firstFieldWithColon, String nextFieldWithColon)
+            throws IOException {
+        int scope = top();
+        if (scope != OBJECT_EMPTY && scope != OBJECT)
+            throw new IOException("JSON field name is not allowed in this scope");
+        if (rawNameLen > limits.maxDocumentChars())
+            throw new IOException("JSON string budget exceeded");
+        target.write(scope == OBJECT ? nextFieldWithColon : firstFieldWithColon);
+        scopes[size - 1] = NAME_COLON;
     }
 
     public void nullValue() throws IOException {

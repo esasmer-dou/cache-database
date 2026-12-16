@@ -122,6 +122,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
         }
         providers.add(pkg + "." + providerName);
         List<? extends RecordComponentElement> fields = record.getRecordComponents();
+        boolean supportsTokenReader = allNestedSupportTokenReader(fields);
         StringBuilder code = new StringBuilder("package " + pkg + ";\n\n");
         code.append("public final class ")
                 .append(name)
@@ -129,7 +130,11 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                 .append(type)
                 .append("> implements com.reactor.cachedb.json.GeneratedJsonWriter<")
                 .append(type)
-                .append("> {\n")
+                .append(">");
+        if (supportsTokenReader) {
+            code.append(", com.reactor.cachedb.json.GeneratedJsonReader<").append(type).append(">");
+        }
+        code.append(" {\n")
                 .append(" public static final ")
                 .append(name)
                 .append(" INSTANCE = new ")
@@ -194,6 +199,9 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
             code.append("v").append(i);
         }
         code.append(");\n }\n");
+        if (supportsTokenReader) {
+            appendTokenReader(code, record, type, fields);
+        }
         appendWriter(code, type, fields, "com.google.gson.stream.JsonWriter");
         appendWriter(code, type, fields, "com.reactor.cachedb.json.JsonTokenWriter");
         code.append("}\n");
@@ -229,11 +237,13 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                     .append(fieldName)
                     .append("();\n");
             if (tokenWriter && isPlainAsciiIdentifier(fieldName)) {
-                code.append(" writer.trustedAsciiName(\"")
+                code.append(" writer.trustedAsciiField(")
+                        .append(fieldName.length())
+                        .append(", \"\\\"")
                         .append(fieldName)
-                        .append("\", \"\\\"")
+                        .append("\\\":\", \",\\\"")
                         .append(fieldName)
-                        .append("\\\"\");\n ");
+                        .append("\\\":\");\n ");
             } else {
                 code.append(" writer.name(\"")
                         .append(fieldName)
@@ -243,6 +253,114 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                     .append(";\n");
         }
         code.append(" writer.endObject();\n }\n");
+    }
+
+    private boolean allNestedSupportTokenReader(List<? extends RecordComponentElement> fields) {
+        for (RecordComponentElement field : fields) {
+            if (!typeSupportsTokenReader(field.asType())) return false;
+        }
+        return true;
+    }
+
+    private boolean typeSupportsTokenReader(TypeMirror type) {
+        if (type.getKind().isPrimitive()) return true;
+        if (type instanceof DeclaredType declared) {
+            Element element = processingEnv.getTypeUtils().asElement(type);
+            if (element != null && element.getKind() == ElementKind.RECORD) {
+                if (element.getAnnotation(CacheJsonRecord.class) != null) return true;
+                String codec = codecName((TypeElement) element);
+                TypeElement existing = processingEnv.getElementUtils().getTypeElement(codec);
+                if (existing == null) return false;
+                for (TypeMirror iface : existing.getInterfaces()) {
+                    if (iface.toString().startsWith("com.reactor.cachedb.json.GeneratedJsonReader")) return true;
+                }
+                return false;
+            }
+            for (TypeMirror arg : declared.getTypeArguments()) {
+                if (!typeSupportsTokenReader(arg)) return false;
+            }
+        }
+        return true;
+    }
+
+    private void appendTokenReader(
+            StringBuilder code,
+            TypeElement record,
+            String type,
+            List<? extends RecordComponentElement> fields) {
+        boolean ignoreUnknown = record.getAnnotation(CacheJsonRecord.class).ignoreUnknown();
+        code.append(" public ")
+                .append(type)
+                .append(
+                        " readValue(com.reactor.cachedb.json.JsonTokenReader reader,"
+                                + " com.reactor.cachedb.json.JsonCodecLimits limits) throws"
+                                + " java.io.IOException {\n")
+                .append(" if (reader.isNull()) return null;\n");
+        for (int i = 0; i < fields.size(); i++) {
+            RecordComponentElement field = fields.get(i);
+            code.append(" ")
+                    .append(field.asType())
+                    .append(" v")
+                    .append(i)
+                    .append(" = ")
+                    .append(defaultValue(field.asType()))
+                    .append(";\n");
+        }
+        code.append(" reader.beginObject();\n"
+                + " while (reader.hasNextInObject()) {\n"
+                + " reader.readName();\n");
+        if (fields.isEmpty()) {
+            if (ignoreUnknown) code.append(" reader.skipValue();\n");
+            else code.append(" throw new java.io.IOException(\"Unknown JSON field: \" + reader.currentNameString());\n");
+        } else {
+            Map<Integer, List<Integer>> byLength = new TreeMap<>();
+            for (int i = 0; i < fields.size(); i++) {
+                int len = fields.get(i).getSimpleName().toString().length();
+                byLength.computeIfAbsent(len, ignored -> new ArrayList<>()).add(i);
+            }
+            code.append(" switch (reader.nameLength()) {\n");
+            for (Map.Entry<Integer, List<Integer>> group : byLength.entrySet()) {
+                code.append(" case ").append(group.getKey()).append(" -> {\n");
+                List<Integer> indices = group.getValue();
+                for (int j = 0; j < indices.size(); j++) {
+                    int fieldIdx = indices.get(j);
+                    RecordComponentElement field = fields.get(fieldIdx);
+                    String fieldName = field.getSimpleName().toString();
+                    code.append(j == 0 ? " if (" : " else if (")
+                            .append("reader.nameEquals(\"")
+                            .append(fieldName)
+                            .append("\")) { v")
+                            .append(fieldIdx)
+                            .append(" = ");
+                    if (field.asType().getKind().isPrimitive()) {
+                        code.append(readPrimitive(field.asType(), "reader", "limits"));
+                    } else {
+                        code.append(read(field.asType(), "reader", "limits", 0));
+                    }
+                    code.append("; }\n");
+                }
+                if (ignoreUnknown) {
+                    code.append(" else { reader.skipValue(); }\n");
+                } else {
+                    code.append(" else { throw new java.io.IOException(\"Unknown JSON field: \" + reader.currentNameString()); }\n");
+                }
+                code.append(" }\n");
+            }
+            if (ignoreUnknown) {
+                code.append(" default -> reader.skipValue();\n");
+            } else {
+                code.append(" default -> throw new java.io.IOException(\"Unknown JSON field: \" + reader.currentNameString());\n");
+            }
+            code.append(" }\n");
+        }
+        code.append(" reader.afterObjectValue();\n }\n reader.endObject();\n return new ")
+                .append(type)
+                .append("(");
+        for (int i = 0; i < fields.size(); i++) {
+            if (i > 0) code.append(", ");
+            code.append("v").append(i);
+        }
+        code.append(");\n }\n");
     }
 
     private static boolean isPlainAsciiIdentifier(String name) {

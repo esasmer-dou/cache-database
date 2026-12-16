@@ -17,6 +17,16 @@ final class CryptoSupport {
     private static final byte[] BLIND_PREFIX = "CacheDB:blind-index:v1|".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] BASE64URL_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] BASE64URL_DECODE_LUT = buildBase64UrlDecodeLut();
+
+    private static byte[] buildBase64UrlDecodeLut() {
+        byte[] lut = new byte[128];
+        java.util.Arrays.fill(lut, (byte) -1);
+        for (int i = 0; i < BASE64URL_ALPHABET.length; i++) {
+            lut[BASE64URL_ALPHABET[i]] = (byte) i;
+        }
+        return lut;
+    }
 
     private CryptoSupport() {}
 
@@ -225,12 +235,41 @@ final class CryptoSupport {
         return maxUsed;
     }
 
+    static int encodeUtf8(String value, byte[] dst) {
+        int pos = 0;
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (c < 0x80) {
+                dst[pos++] = (byte) c;
+            } else if (c < 0x800) {
+                dst[pos++] = (byte) (0xc0 | (c >>> 6));
+                dst[pos++] = (byte) (0x80 | (c & 0x3f));
+            } else if (Character.isHighSurrogate(c)) {
+                int cp = Character.toCodePoint(c, value.charAt(++i));
+                dst[pos++] = (byte) (0xf0 | (cp >>> 18));
+                dst[pos++] = (byte) (0x80 | ((cp >>> 12) & 0x3f));
+                dst[pos++] = (byte) (0x80 | ((cp >>> 6) & 0x3f));
+                dst[pos++] = (byte) (0x80 | (cp & 0x3f));
+            } else {
+                dst[pos++] = (byte) (0xe0 | (c >>> 12));
+                dst[pos++] = (byte) (0x80 | ((c >>> 6) & 0x3f));
+                dst[pos++] = (byte) (0x80 | (c & 0x3f));
+            }
+        }
+        return pos;
+    }
+
     static void encodeBase64Url(byte[] src, byte[] dst, int dstOffset) {
-        int len = src.length;
+        encodeBase64Url(src, 0, src.length, dst, dstOffset);
+    }
+
+    static void encodeBase64Url(byte[] src, int srcOffset, int len, byte[] dst, int dstOffset) {
         int full = (len / 3) * 3;
-        int s = 0;
+        int s = srcOffset;
+        int endFull = srcOffset + full;
         int d = dstOffset;
-        while (s < full) {
+        while (s < endFull) {
             int bits = ((src[s++] & 0xFF) << 16) | ((src[s++] & 0xFF) << 8) | (src[s++] & 0xFF);
             dst[d++] = BASE64URL_ALPHABET[(bits >>> 18) & 0x3F];
             dst[d++] = BASE64URL_ALPHABET[(bits >>> 12) & 0x3F];
@@ -252,20 +291,24 @@ final class CryptoSupport {
     }
 
     private static int base64UrlSextet(char c) {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '-') return 62;
-        if (c == '_') return 63;
+        if (c < 128) {
+            int v = BASE64URL_DECODE_LUT[c];
+            if (v >= 0) return v;
+        }
         throw new CacheEncryptionException(INVALID_ENVELOPE);
     }
 
-    static byte[] decodeCanonicalBase64Url(String value, int start, Base64.Decoder decoder) {
+    static int decodedBase64UrlLength(String value, int start) {
         int length = value.length() - start;
         // 12-byte nonce + 16-byte tag alone require 38 unpadded Base64url characters.
         if (length < 38 || length % 4 == 1) throw new CacheEncryptionException(INVALID_ENVELOPE);
+        return (length * 3) >>> 2;
+    }
+
+    static int decodeCanonicalBase64UrlInto(String value, int start, byte[] out) {
+        int length = value.length() - start;
+        if (length < 38 || length % 4 == 1) throw new CacheEncryptionException(INVALID_ENVELOPE);
         int outLen = (length * 3) >>> 2;
-        byte[] out = new byte[outLen];
         int quads = length & ~3;
         int s = start;
         int d = 0;
@@ -294,6 +337,13 @@ final class CryptoSupport {
             out[d++] = (byte) ((c0 << 2) | (c1 >>> 4));
             out[d] = (byte) ((c1 << 4) | (c2 >>> 2));
         }
+        return outLen;
+    }
+
+    static byte[] decodeCanonicalBase64Url(String value, int start, Base64.Decoder decoder) {
+        int outLen = decodedBase64UrlLength(value, start);
+        byte[] out = new byte[outLen];
+        decodeCanonicalBase64UrlInto(value, start, out);
         return out;
     }
 

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.8] - 2026-12-16
+
+End-to-end Redis read/write acceleration, compact default streams, SQL bulk flushes, lock-free Spring/Micrometer runtime, and zero-copy JSON/crypto/snapshot release on Java 21 ([EN Notes](docs/releases/v0.19.8.md) · [TR Notlar](tr/docs/releases/v0.19.8.md)).
+
+### Added
+- **Batched Redis upsert function (`entity_upsert_v019_batch`):** Collapses multi-entity Redis batch writes from **4 RTTs to 2 RTTs** alongside key-grouped secondary index updates (up to **9.5× fewer index commands** on 64-row batches).
+- **Zero-copy JSON reader & direct snapshot JDBC decoder:** Generated `@CacheJsonRecord` codecs bypass Gson on both read and write (**1.70× faster**, **-68.1% heap**), and `@CacheSourceRecord` hydration decodes JDBC rows without per-row map wrappers (**-29.2% heap**, **1.16× faster**).
+
+### Changed
+- **Off-heap L1 & binary read path:** Direct off-heap L1 decoding runs **2.14× faster** (**-36.9% heap**), decimal binary codecs run **3.16× faster** (**-59.5% heap**), secondary index reads collapse `SCARD` + `SMEMBERS` into **1 RTT** with raw binary `MGET`, and hot-set touches are debounced.
+- **Compact streams by default & O(1) coalescer:** Ordinal compact streams (`~SC2:`) become default (**-59.2% stream RAM** vs legacy hash, **-31.0% heap**, **1.35× faster**), and the write coalescer moves to an O(1) intrusive queue.
+- **SQL bulk flushes & Cluster write-behind:** Cold-fence `PATCH` preloads collapse **16 SQL queries into 1** (**8.80× faster**), Oracle write fences use a **1-RTT** `VARCHAR2(4000)` bit-vector (**0 CLOBs**), SQL Server bulk writes use **1-RTT `OPENJSON`**, PostgreSQL uses binary typed arrays and cached `COPY` SQL, adaptive bursts unlock up to **512 rows**, and Cluster workers pipeline reads and mark durability in **1 RTT**.
+- **Lock-free Spring Cache, Micrometer, async & jobs:** Zero-Jackson Spring Cache scalar codec (**-70.9% heap**) and trimmed Lua (**15–16 → 9–10 cmds**), lock-free `VarHandle` Micrometer scopes (**1.18× faster** at 8 threads), clean Virtual Thread async fast path (**-15.9% heap**, **1.12× faster**), single pooled cursor fingerprint reuse (**2.33× faster**, **-13.7% heap**), and pipelined distributed jobs (**13 → 4 RTTs**).
+- **Crypto, compression & snapshot I/O:** Reusable zeroized AES-GCM buffers with LUT Base64Url (**-35.9% heap**, **2× → 1× encrypt** on atomic writes), zero-copy slice compression (**-92.8% heap**), 64 KiB buffered snapshot spools, and batched `HMGET`/`MGET` snapshot lookups.
+
+### Upgrade Notes
+- Drop-in upgrade from `0.19.0`–`0.19.7`; `libraryVersion` advances automatically to `"0.19.8"` without `FUNCTION FLUSH`.
+
+---
+
 ## [0.19.7] - 2026-12-14
 
 Zero-copy codecs, multi-tenant coalescing, index efficiency, lock-free telemetry/Spring Cache, and Cluster/SQL pipeline release on Java 21 ([EN Notes](docs/releases/v0.19.7.md) · [TR Notlar](tr/docs/releases/v0.19.7.md)).

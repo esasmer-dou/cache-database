@@ -5,6 +5,11 @@ import java.util.Base64;
 
 public class RedisKeyStrategy {
     public String nearInvalidationChannel() { return keyPrefix + ":near-invalidation"; }
+
+    /** True when every entity/index/tombstone/stream key for one namespace maps to the same Cluster hash slot. */
+    public boolean sameSlotPerNamespace() {
+        return false;
+    }
     private final String keyPrefix;
     private final String entitySegment;
     private final String pageSegment;

@@ -37,6 +37,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private final WriteBehindConfig config;
     private final StoragePerformanceCollector performanceCollector;
     private final FlushExecutionPolicy defaultFlushPolicy;
+    private final int adaptiveBatchCeiling;
     private final java.util.concurrent.locks.ReentrantLock connectionCacheLock =
             new java.util.concurrent.locks.ReentrantLock();
     private final java.util.WeakHashMap<Connection, Boolean> realPostgresCache = new java.util.WeakHashMap<>();
@@ -65,10 +66,12 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             boolean supportsUnnest,
             String upsertSingleSql,
             String upsertUnnestSql,
+            String upsertCopySql,
             String upsertCopyMergeSql,
             String upsertCopyStagingTable,
             String deleteSingleSql,
             String deleteUnnestSql,
+            String deleteCopySql,
             String deleteCopyMergeSql,
             String deleteCopyStagingTable,
             JdbcWriteBehindSupport.ColumnKind idKind,
@@ -93,6 +96,9 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         this.dialect = new PostgresDatabaseDialect();
         this.config = config;
         this.performanceCollector = performanceCollector;
+        this.adaptiveBatchCeiling = Math.max(
+                config.maxFlushBatchSize(),
+                Math.max(config.adaptiveHighFlushBatchSize(), config.adaptiveCriticalFlushBatchSize()));
         this.defaultFlushPolicy = new FlushExecutionPolicy(
                 false,
                 PersistenceSemantics.EXACT_SEQUENCE,
@@ -123,10 +129,16 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     @Override
     public void flushBatch(List<QueuedWriteOperation> operations) throws SQLException {
+        flushBatch(operations, config.maxFlushBatchSize());
+    }
+
+    @Override
+    public void flushBatch(List<QueuedWriteOperation> operations, int targetBatchSize) throws SQLException {
         try {
             long startedAt = System.nanoTime();
             try {
-                flushBatchInternal(operations);
+                int effectiveMax = Math.max(1, Math.min(Math.max(targetBatchSize, config.maxFlushBatchSize()), adaptiveBatchCeiling));
+                flushBatchInternal(operations, effectiveMax);
             } finally {
                 if (!operations.isEmpty()) {
                     recordPostgresWrite(startedAt, dominantObservationTag(operations));
@@ -175,7 +187,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         }
     }
 
-    private void flushBatchInternal(List<QueuedWriteOperation> operations) throws SQLException {
+    private void flushBatchInternal(List<QueuedWriteOperation> operations, int effectiveMaxBatchSize) throws SQLException {
         if (operations.isEmpty()) return;
         boolean hasPatch = operations.stream().anyMatch(op -> op.type() == OperationType.PATCH);
         List<QueuedWriteOperation> batchOperations = hasPatch || config.entityFlushPolicies().isEmpty()
@@ -184,6 +196,16 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             flush(batchOperations.get(0));
             return;
         }
+        FlushExecutionPolicy batchDefaultPolicy = effectiveMaxBatchSize == defaultFlushPolicy.maxBatchSize()
+                ? defaultFlushPolicy
+                : new FlushExecutionPolicy(
+                        defaultFlushPolicy.stateCompactionEnabled(),
+                        defaultFlushPolicy.persistenceSemantics(),
+                        defaultFlushPolicy.preferCopy(),
+                        defaultFlushPolicy.preferMultiRow(),
+                        effectiveMaxBatchSize,
+                        defaultFlushPolicy.statementRowLimit(),
+                        defaultFlushPolicy.copyThreshold());
         var prepared = prepareWrites(batchOperations);
         initializeWriteFence(prepared);
         try (Connection connection = dataSource.getConnection()) {
@@ -197,9 +219,9 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                             continue;
                         }
                         int end = index + 1;
-                        var policy = resolveFlushExecutionPolicy(operation);
+                        var policy = resolveFlushExecutionPolicy(operation, batchDefaultPolicy);
                         while (end < accepted.size() && sameWriteShape(operation, accepted.get(end))
-                                && policy.equals(resolveFlushExecutionPolicy(accepted.get(end)))) end++;
+                                && policy.equals(resolveFlushExecutionPolicy(accepted.get(end), batchDefaultPolicy))) end++;
                         var group = accepted.subList(index, end);
                         if (operation.type() == OperationType.DELETE) flushDeleteBatch(connection, group, policy);
                         else flushUpsertBatch(connection, group, policy);
@@ -209,14 +231,13 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 }
                 if (config.entityFlushPolicies().isEmpty()) {
                     var groups = groupOperations(accepted, StatementKey::of);
-                    FlushExecutionPolicy policy = defaultFlushExecutionPolicy();
                     for (var group : groups.entrySet()) {
-                        if (group.getKey().delete()) flushDeleteBatch(connection, group.getValue(), policy);
-                        else flushUpsertBatch(connection, group.getValue(), policy);
+                        if (group.getKey().delete()) flushDeleteBatch(connection, group.getValue(), batchDefaultPolicy);
+                        else flushUpsertBatch(connection, group.getValue(), batchDefaultPolicy);
                     }
                 } else {
                     var groups = groupOperations(accepted,
-                            operation -> ExecutionKey.of(operation, resolveFlushExecutionPolicy(operation)));
+                            operation -> ExecutionKey.of(operation, resolveFlushExecutionPolicy(operation, batchDefaultPolicy)));
                     for (var group : groups.entrySet()) {
                         if (group.getKey().statementKey().delete()) {
                             flushDeleteBatch(connection, group.getValue(), group.getKey().flushPolicy());
@@ -432,16 +453,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             PgShapePlan plan,
             List<QueuedWriteOperation> chunk) throws SQLException {
         int n = chunk.size();
-        Object[] ids = new Object[n];
-        Long[] versions = new Long[n];
         JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
+        org.postgresql.PGConnection pgConn = unwrapPgConnection(connection);
+        java.sql.Array idArr = createPgTypedArray(connection, pgConn, plan.pgIdArrayType(), idKind, n, i -> chunk.get(i).id());
+        long[] primitiveVersions = new long[n];
         for (int i = 0; i < n; i++) {
-            QueuedWriteOperation op = chunk.get(i);
-            ids[i] = convertForPgArray(op.id(), idKind);
-            versions[i] = op.version();
+            primitiveVersions[i] = chunk.get(i).version();
         }
-        java.sql.Array idArr = connection.createArrayOf(plan.pgIdArrayType(), ids);
-        java.sql.Array verArr = connection.createArrayOf("int8", versions);
+        java.sql.Array verArr = createPgPrimitiveLongArray(connection, pgConn, primitiveVersions);
         try (PreparedStatement statement = prepareStatement(connection, plan.deleteUnnestSql())) {
             statement.setArray(1, idArr);
             statement.setArray(2, verArr);
@@ -503,16 +522,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         String[] pgTypes = plan.pgArrayTypes();
         int colCount = colNames.size();
         int rowCount = chunk.size();
+        org.postgresql.PGConnection pgConn = unwrapPgConnection(connection);
         java.sql.Array[] arrays = new java.sql.Array[colCount];
         try {
             for (int c = 0; c < colCount; c++) {
                 String col = colNames.get(c);
-                JdbcWriteBehindSupport.ColumnKind kind = kinds[c];
-                Object[] colValues = new Object[rowCount];
-                for (int r = 0; r < rowCount; r++) {
-                    colValues[r] = convertForPgArray(chunk.get(r).columns().get(col), kind);
-                }
-                arrays[c] = connection.createArrayOf(pgTypes[c], colValues);
+                arrays[c] = createPgTypedArray(
+                        connection, pgConn, pgTypes[c], kinds[c], rowCount,
+                        r -> chunk.get(r).columns().get(col));
             }
             try (PreparedStatement statement = prepareStatement(connection, plan.upsertUnnestSql())) {
                 for (int c = 0; c < colCount; c++) {
@@ -526,6 +543,227 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 freeArrayQuietly(arr);
             }
         }
+    }
+
+    private static org.postgresql.PGConnection unwrapPgConnection(Connection connection) {
+        try {
+            if (connection instanceof org.postgresql.PGConnection pg) return pg;
+            if (connection.isWrapperFor(org.postgresql.PGConnection.class)) {
+                return connection.unwrap(org.postgresql.PGConnection.class);
+            }
+        } catch (SQLException | RuntimeException ignored) { }
+        return null;
+    }
+
+    private static java.sql.Array createPgPrimitiveLongArray(
+            Connection connection, org.postgresql.PGConnection pgConn, long[] primitive) throws SQLException {
+        if (pgConn != null) {
+            return pgConn.createArrayOf("int8", primitive);
+        }
+        Long[] boxed = new Long[primitive.length];
+        for (int i = 0; i < primitive.length; i++) boxed[i] = primitive[i];
+        return connection.createArrayOf("int8", boxed);
+    }
+
+    /**
+     * Builds concrete typed primitive/reference arrays so pgjdbc's {@code ArrayEncoding} uses
+     * binary wire encoding instead of falling back to text-mode serialization on {@code Object[]}.
+     */
+    private static java.sql.Array createPgTypedArray(
+            Connection connection,
+            org.postgresql.PGConnection pgConn,
+            String pgType,
+            JdbcWriteBehindSupport.ColumnKind kind,
+            int n,
+            java.util.function.IntFunction<String> rawAt) throws SQLException {
+        return switch (kind) {
+            case STRING -> {
+                String[] arr = new String[n];
+                for (int i = 0; i < n; i++) arr[i] = rawAt.apply(i);
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case LONG -> {
+                if (pgConn != null) {
+                    long[] prim = new long[n];
+                    Long[] boxed = null;
+                    for (int i = 0; i < n; i++) {
+                        String raw = rawAt.apply(i);
+                        if (raw == null) {
+                            if (boxed == null) {
+                                boxed = new Long[n];
+                                for (int j = 0; j < i; j++) boxed[j] = prim[j];
+                            }
+                        } else {
+                            long v = Long.parseLong(raw);
+                            if (boxed != null) boxed[i] = v;
+                            else prim[i] = v;
+                        }
+                    }
+                    yield boxed != null ? pgConn.createArrayOf(pgType, boxed) : pgConn.createArrayOf(pgType, prim);
+                }
+                Long[] arr = new Long[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : Long.valueOf(raw);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case INT -> {
+                if (pgConn != null) {
+                    int[] prim = new int[n];
+                    Integer[] boxed = null;
+                    for (int i = 0; i < n; i++) {
+                        String raw = rawAt.apply(i);
+                        if (raw == null) {
+                            if (boxed == null) {
+                                boxed = new Integer[n];
+                                for (int j = 0; j < i; j++) boxed[j] = prim[j];
+                            }
+                        } else {
+                            int v = Integer.parseInt(raw);
+                            if (boxed != null) boxed[i] = v;
+                            else prim[i] = v;
+                        }
+                    }
+                    yield boxed != null ? pgConn.createArrayOf(pgType, boxed) : pgConn.createArrayOf(pgType, prim);
+                }
+                Integer[] arr = new Integer[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : Integer.valueOf(raw);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case SHORT, BYTE -> {
+                if (pgConn != null) {
+                    short[] prim = new short[n];
+                    Short[] boxed = null;
+                    for (int i = 0; i < n; i++) {
+                        String raw = rawAt.apply(i);
+                        if (raw == null) {
+                            if (boxed == null) {
+                                boxed = new Short[n];
+                                for (int j = 0; j < i; j++) boxed[j] = prim[j];
+                            }
+                        } else {
+                            short v = kind == JdbcWriteBehindSupport.ColumnKind.BYTE
+                                    ? (short) Byte.parseByte(raw) : Short.parseShort(raw);
+                            if (boxed != null) boxed[i] = v;
+                            else prim[i] = v;
+                        }
+                    }
+                    yield boxed != null ? pgConn.createArrayOf(pgType, boxed) : pgConn.createArrayOf(pgType, prim);
+                }
+                Short[] arr = new Short[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : (kind == JdbcWriteBehindSupport.ColumnKind.BYTE
+                            ? Short.valueOf(Byte.parseByte(raw)) : Short.valueOf(raw));
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case DOUBLE -> {
+                if (pgConn != null) {
+                    double[] prim = new double[n];
+                    Double[] boxed = null;
+                    for (int i = 0; i < n; i++) {
+                        String raw = rawAt.apply(i);
+                        if (raw == null) {
+                            if (boxed == null) {
+                                boxed = new Double[n];
+                                for (int j = 0; j < i; j++) boxed[j] = prim[j];
+                            }
+                        } else {
+                            double v = Double.parseDouble(raw);
+                            if (boxed != null) boxed[i] = v;
+                            else prim[i] = v;
+                        }
+                    }
+                    yield boxed != null ? pgConn.createArrayOf(pgType, boxed) : pgConn.createArrayOf(pgType, prim);
+                }
+                Double[] arr = new Double[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : Double.valueOf(raw);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case FLOAT -> {
+                if (pgConn != null) {
+                    float[] prim = new float[n];
+                    Float[] boxed = null;
+                    for (int i = 0; i < n; i++) {
+                        String raw = rawAt.apply(i);
+                        if (raw == null) {
+                            if (boxed == null) {
+                                boxed = new Float[n];
+                                for (int j = 0; j < i; j++) boxed[j] = prim[j];
+                            }
+                        } else {
+                            float v = Float.parseFloat(raw);
+                            if (boxed != null) boxed[i] = v;
+                            else prim[i] = v;
+                        }
+                    }
+                    yield boxed != null ? pgConn.createArrayOf(pgType, boxed) : pgConn.createArrayOf(pgType, prim);
+                }
+                Float[] arr = new Float[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : Float.valueOf(raw);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case BOOLEAN -> {
+                if (pgConn != null) {
+                    boolean[] prim = new boolean[n];
+                    Boolean[] boxed = null;
+                    for (int i = 0; i < n; i++) {
+                        String raw = rawAt.apply(i);
+                        if (raw == null) {
+                            if (boxed == null) {
+                                boxed = new Boolean[n];
+                                for (int j = 0; j < i; j++) boxed[j] = prim[j];
+                            }
+                        } else {
+                            boolean v = Boolean.parseBoolean(raw);
+                            if (boxed != null) boxed[i] = v;
+                            else prim[i] = v;
+                        }
+                    }
+                    yield boxed != null ? pgConn.createArrayOf(pgType, boxed) : pgConn.createArrayOf(pgType, prim);
+                }
+                Boolean[] arr = new Boolean[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : Boolean.valueOf(raw);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case BIG_DECIMAL -> {
+                java.math.BigDecimal[] arr = new java.math.BigDecimal[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : new java.math.BigDecimal(raw);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case LOCAL_DATE -> {
+                java.sql.Date[] arr = new java.sql.Date[n];
+                for (int i = 0; i < n; i++) {
+                    String raw = rawAt.apply(i);
+                    arr[i] = raw == null ? null : java.sql.Date.valueOf(java.time.LocalDate.parse(raw));
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+            case LOCAL_DATE_TIME, INSTANT, OFFSET_DATE_TIME -> {
+                java.sql.Timestamp[] arr = new java.sql.Timestamp[n];
+                for (int i = 0; i < n; i++) {
+                    arr[i] = (java.sql.Timestamp) convertForPgArray(rawAt.apply(i), kind);
+                }
+                yield connection.createArrayOf(pgType, arr);
+            }
+        };
     }
 
     private PgShapePlan cachedPgShapePlan(QueuedWriteOperation template) {
@@ -547,14 +785,16 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                             + "WHERE target." + template.idColumn() + " = staged.id_val "
                             + "AND (target." + template.versionColumn() + " IS NULL OR target."
                             + template.versionColumn() + " <= staged.ver_val)";
+            String deleteCopySql = "COPY " + stagingTable + " (" + String.join(", ", cols)
+                    + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
             String deleteCopyMergeSql = "DELETE FROM " + template.tableName() + " target USING " + stagingTable
                     + " staged WHERE target." + template.idColumn() + " = CAST(staged." + template.idColumn()
                     + " AS " + dialect.sqlCastType(idType) + ") AND (target." + template.versionColumn()
                     + " IS NULL OR target." + template.versionColumn() + " <= staged." + template.versionColumn() + ")";
             computed = new PgShapePlan(
                     cols, null, null, false,
-                    null, null, null, null,
-                    dialect.deleteSql(template), deleteUnnestSql, deleteCopyMergeSql, stagingTable,
+                    null, null, null, null, null,
+                    dialect.deleteSql(template), deleteUnnestSql, deleteCopySql, deleteCopyMergeSql, stagingTable,
                     idKind, pgIdArrayType);
         } else {
             List<Map.Entry<String, String>> entries = new ArrayList<>(template.columns().entrySet());
@@ -586,6 +826,8 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                             + " IS NULL OR EXCLUDED." + template.versionColumn() + " > "
                             + template.tableName() + "." + template.versionColumn();
             String stagingTable = sessionTempTableName("cachedb_us", template.tableName(), colNames);
+            String upsertCopySql = "COPY " + stagingTable + " (" + colList
+                    + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
             String upsertCopyMergeSql = "INSERT INTO " + template.tableName() + " (" + colList + ") SELECT "
                     + colList + " FROM " + stagingTable + " ON CONFLICT (" + template.idColumn()
                     + ") DO UPDATE SET " + updateSet + " WHERE " + template.tableName() + "."
@@ -593,8 +835,8 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                     + " > " + template.tableName() + "." + template.versionColumn();
             computed = new PgShapePlan(
                     colNames, kinds, pgTypes, supportsUnnest,
-                    upsertSql(template, entries), upsertUnnestSql, upsertCopyMergeSql, stagingTable,
-                    null, null, null, null,
+                    upsertSql(template, entries), upsertUnnestSql, upsertCopySql, upsertCopyMergeSql, stagingTable,
+                    null, null, null, null, null,
                     idKind, pgIdArrayType);
         }
         if (pgShapeCache.size() < 256) {
@@ -613,24 +855,18 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     }
 
     private boolean isRealPostgres(Connection connection) {
+        Connection physical = physicalConnection(connection);
         connectionCacheLock.lock();
         try {
-            Boolean cached = realPostgresCache.get(connection);
+            Boolean cached = realPostgresCache.get(physical);
             if (cached != null) return cached;
         } finally {
             connectionCacheLock.unlock();
         }
-        boolean result = false;
-        try {
-            var md = connection.getMetaData();
-            var physical = md == null ? null : md.getConnection();
-            result = physical != null && physical.getClass().getName().startsWith("org.postgresql.");
-        } catch (SQLException ignored) {
-            result = false;
-        }
+        boolean result = physical != null && physical.getClass().getName().startsWith("org.postgresql.");
         connectionCacheLock.lock();
         try {
-            realPostgresCache.put(connection, result);
+            realPostgresCache.put(physical, result);
         } finally {
             connectionCacheLock.unlock();
         }
@@ -734,7 +970,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             }
             markSessionTempTable(physical, stagingTable);
         }
-        streamDeleteCsv(connection, stagingTable, columns, operations);
+        streamDeleteCsv(connection, plan.deleteCopySql(), stagingTable, operations);
         try (PreparedStatement statement = prepareStatement(connection, plan.deleteCopyMergeSql())) {
             VersionGuardedWriteSupport.verifyAggregateOutcome(
                     connection,
@@ -765,7 +1001,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             }
             markSessionTempTable(physical, stagingTable);
         }
-        streamUpsertCsv(connection, stagingTable, columns, operations);
+        streamUpsertCsv(connection, plan.upsertCopySql(), stagingTable, columns, operations);
         try (PreparedStatement statement = prepareStatement(connection, plan.upsertCopyMergeSql())) {
             VersionGuardedWriteSupport.verifyAggregateOutcome(
                     connection,
@@ -820,13 +1056,11 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     private void streamDeleteCsv(
             Connection connection,
+            String copySql,
             String stagingTable,
-            List<String> columns,
             List<QueuedWriteOperation> operations) throws SQLException {
         if (operations.isEmpty()) return;
         CopyManager copyManager = new CopyManager(connection.unwrap(BaseConnection.class));
-        String copySql = "COPY " + stagingTable + " (" + String.join(", ", columns)
-                + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
         CopyIn copyIn = null;
         try {
             copyIn = copyManager.copyIn(copySql);
@@ -850,13 +1084,12 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     private void streamUpsertCsv(
             Connection connection,
+            String copySql,
             String stagingTable,
             List<String> columns,
             List<QueuedWriteOperation> operations) throws SQLException {
         if (operations.isEmpty()) return;
         CopyManager copyManager = new CopyManager(connection.unwrap(BaseConnection.class));
-        String copySql = "COPY " + stagingTable + " (" + String.join(", ", columns)
-                + ") FROM STDIN WITH (FORMAT csv, NULL '\\N')";
         int colCount = columns.size();
         CopyIn copyIn = null;
         try {
@@ -1005,13 +1238,18 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     }
 
     private FlushExecutionPolicy resolveFlushExecutionPolicy(QueuedWriteOperation operation) {
+        return resolveFlushExecutionPolicy(operation, defaultFlushPolicy);
+    }
+
+    private FlushExecutionPolicy resolveFlushExecutionPolicy(
+            QueuedWriteOperation operation, FlushExecutionPolicy fallbackDefault) {
         EntityFlushPolicy matchedPolicy =
                 config.entityFlushPolicies().stream()
                         .filter(policy -> policy.matches(operation))
                         .max(Comparator.comparingInt(EntityFlushPolicy::specificity))
                         .orElse(null);
         if (matchedPolicy == null) {
-            return defaultFlushExecutionPolicy();
+            return fallbackDefault;
         }
         return new FlushExecutionPolicy(
                 matchedPolicy.effectivePersistenceSemantics().stateCompactionEnabled(),
@@ -1020,7 +1258,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 matchedPolicy.preferMultiRow(),
                 matchedPolicy.maxBatchSize() > 0
                         ? matchedPolicy.maxBatchSize()
-                        : config.maxFlushBatchSize(),
+                        : fallbackDefault.maxBatchSize(),
                 matchedPolicy.statementRowLimit() > 0
                         ? matchedPolicy.statementRowLimit()
                         : config.postgresMultiRowStatementRowLimit(),

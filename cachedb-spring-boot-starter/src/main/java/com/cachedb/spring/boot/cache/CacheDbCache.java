@@ -186,17 +186,25 @@ public final class CacheDbCache implements Cache {
             // Captured before EVAL, never after the fetch: KEY/CLEAR/disconnect reject late fill.
             var ticket = manager.invalidationCoordinator().beforeFetch(near, scope.hash(), encoded);
             var result = store.execute(scope, encoded, carry == null ? ticket.hint() : carry, null, "READ", "");
-            near.observe(ticket, result.hint());
-            if (result.status() == 0) { carry = result.hint(); continue; }
-            if (result.status() != 2) throw new IllegalStateException("Invalid Spring Cache read status");
-            if (result.payload() == null) misses.increment();
-            else {
-                validateWire(result.payload());
-                long elapsed = (System.nanoTime() - started + 999999) / 1000000;
-                near.admit(ticket, result.state(), result.payload(), result.ttlMillis() - elapsed);
-                hits.increment();
+            if (result.status() == 0) {
+                near.observe(ticket, result.hint());
+                carry = result.hint();
+                continue;
             }
-            return new Lookup(result.state(), result.payload());
+            if (result.status() != 2) {
+                near.observe(ticket, result.hint());
+                throw new IllegalStateException("Invalid Spring Cache read status");
+            }
+            if (result.payload() == null) {
+                near.observe(ticket, result.hint());
+                misses.increment();
+                return new Lookup(result.state(), null);
+            }
+            validateWire(result.payload());
+            long elapsed = (System.nanoTime() - started + 999999) / 1000000;
+            var admitted = near.observeAndAdmit(ticket, result.state(), result.payload(), result.ttlMillis() - elapsed);
+            hits.increment();
+            return new Lookup(result.state(), result.payload(), admitted);
         }
         throw contention();
     }
@@ -268,7 +276,10 @@ public final class CacheDbCache implements Cache {
         }
         // L1 and single-flight wire values are immutable and were validated before admission/publication.
         try {
-            @SuppressWarnings("unchecked") T value = (T) Objects.requireNonNull(codec.decodeValue(wire.substring(1)),
+            Object raw = (codec instanceof CacheDbJsonCacheValueCodec jsonCodec)
+                    ? jsonCodec.decodeValue(wire, 1)
+                    : codec.decodeValue(wire.substring(1));
+            @SuppressWarnings("unchecked") T value = (T) Objects.requireNonNull(raw,
                     "Non-null cache wire decoded to null");
             if (nearEntry != null && isImmutableScalar(value)) {
                 nearEntry.cacheDecodedScalar(value);

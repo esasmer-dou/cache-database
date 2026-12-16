@@ -108,6 +108,14 @@ public record CachePolicy(
         return admissionEnabled() && hotPolicy.shouldAdmit(entity, codec, source);
     }
 
+    public <T> boolean shouldAdmit(
+            T entity,
+            com.reactor.cachedb.core.model.EntityMetadata<T, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<T> codec,
+            CacheAdmissionSource source) {
+        return admissionEnabled() && hotPolicy.shouldAdmit(entity, metadata, codec, source);
+    }
+
     public static Builder builder() {
         return new Builder();
     }

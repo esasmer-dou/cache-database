@@ -61,6 +61,22 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     private final java.util.Set<String> reorderLoggedEntities = new java.util.HashSet<>();
     private volatile int cachedMaxColumns = -1;
     private volatile ProtectedTargetsSnapshot cachedProtectedTargets;
+    private final java.util.concurrent.ConcurrentHashMap<PatchShapeKey, PatchShapePlan> patchShapeCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+
+    private record PatchShapeKey(
+            String entityName,
+            String tableName,
+            String idColumn,
+            String versionColumn,
+            String deletedColumn,
+            List<String> columnKeys) {}
+
+    private record PatchShapePlan(
+            String sql,
+            List<String> changeColumns,
+            String[] changeTypes,
+            String idType) {}
 
     private record ProtectedTargetsSnapshot(
             java.util.List<com.reactor.cachedb.core.registry.EntityBinding<?, ?>> bindings,
@@ -522,13 +538,24 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         return true;
     }
 
-    protected final void patchBatch(Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
-        if (operations.isEmpty()) return;
-        QueuedWriteOperation operation = operations.get(0);
-        ArrayList<String> changeColumns = new ArrayList<>(operation.columns().size());
-        for (String key : operation.columns().keySet()) {
-            if (!key.equals(operation.idColumn()) && !key.equals(operation.versionColumn())) {
-                changeColumns.add(key);
+    private PatchShapePlan resolvePatchShapePlan(QueuedWriteOperation operation) {
+        List<String> columnKeys = List.copyOf(operation.columns().keySet());
+        PatchShapeKey key = new PatchShapeKey(
+                operation.entityName(),
+                operation.tableName(),
+                operation.idColumn(),
+                operation.versionColumn(),
+                operation.deletedColumn(),
+                columnKeys);
+        PatchShapePlan cached = patchShapeCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        ArrayList<String> changeColumns = new ArrayList<>(columnKeys.size());
+        for (int i = 0; i < columnKeys.size(); i++) {
+            String col = columnKeys.get(i);
+            if (!col.equals(operation.idColumn()) && !col.equals(operation.versionColumn())) {
+                changeColumns.add(col);
             }
         }
         if (changeColumns.isEmpty()) throw new IllegalArgumentException("PATCH has no changed columns");
@@ -548,13 +575,28 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             changeTypes[i] = JdbcWriteBehindSupport.columnType(entityRegistry, operation, changeColumns.get(i));
         }
         String idType = JdbcWriteBehindSupport.columnType(entityRegistry, operation, operation.idColumn());
-        try (var statement = connection.prepareStatement(sql.toString())) {
+        PatchShapePlan plan = new PatchShapePlan(sql.toString(), List.copyOf(changeColumns), changeTypes, idType);
+        if (patchShapeCache.size() < 256) {
+            patchShapeCache.putIfAbsent(key, plan);
+        }
+        return plan;
+    }
+
+    protected final void patchBatch(Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
+        if (operations.isEmpty()) return;
+        QueuedWriteOperation operation = operations.get(0);
+        PatchShapePlan plan = resolvePatchShapePlan(operation);
+        List<String> changeColumns = plan.changeColumns();
+        String[] changeTypes = plan.changeTypes();
+        String idType = plan.idType();
+        try (var statement = connection.prepareStatement(plan.sql())) {
             statement.setQueryTimeout(statementTimeoutSeconds);
             for (QueuedWriteOperation member : operations) {
                 if (!sameWriteShape(operation, member)) throw new IllegalArgumentException("Mixed PATCH shapes");
                 int index = 1;
+                Map<String, String> cols = member.columns();
                 for (int i = 0; i < changeColumns.size(); i++) {
-                    bindPatchValue(statement, index++, member.columns().get(changeColumns.get(i)), changeTypes[i]);
+                    bindPatchValue(statement, index++, cols.get(changeColumns.get(i)), changeTypes[i]);
                 }
                 statement.setLong(index++, member.version());
                 bindPatchValue(statement, index++, member.id(), idType);

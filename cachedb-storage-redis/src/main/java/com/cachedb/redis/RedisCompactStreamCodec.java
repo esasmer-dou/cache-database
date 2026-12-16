@@ -9,9 +9,16 @@ import com.reactor.cachedb.core.queue.QueuedWriteOperation;
 import com.reactor.cachedb.core.registry.EntityBinding;
 import com.reactor.cachedb.core.registry.EntityRegistry;
 import java.time.Instant;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Compact binary-framed write-behind stream envelope ({@code _b} field).
@@ -35,6 +42,152 @@ final class RedisCompactStreamCodec {
     private static final byte[] PREFIX_ORDINAL_BYTES = {'~', 'S', 'C', '2', ':'};
 
     private static final int HEADER_FIELDS = 13;
+    private static final int MAX_CACHED_LAYOUTS = 1024;
+    private static final ConcurrentHashMap<List<String>, SchemaLayout> LAYOUT_CACHE = new ConcurrentHashMap<>();
+
+    private static final class SchemaLayout {
+        final String[] names;
+        final HashMap<String, Integer> indexByName;
+
+        SchemaLayout(List<String> columns) {
+            int n = columns.size();
+            this.names = columns.toArray(String[]::new);
+            this.indexByName = HashMap.newHashMap(n);
+            for (int i = 0; i < n; i++) {
+                this.indexByName.put(names[i], i);
+            }
+        }
+    }
+
+    private static SchemaLayout layoutFor(List<String> columns) {
+        SchemaLayout existing = LAYOUT_CACHE.get(columns);
+        if (existing != null) {
+            return existing;
+        }
+        SchemaLayout created = new SchemaLayout(columns);
+        if (LAYOUT_CACHE.size() < MAX_CACHED_LAYOUTS) {
+            SchemaLayout raced = LAYOUT_CACHE.putIfAbsent(List.copyOf(columns), created);
+            return raced != null ? raced : created;
+        }
+        return created;
+    }
+
+    /**
+     * Compact array-backed column map for schema-ordinal ({@code ~SC2:}) decoded stream rows.
+     * Avoids allocating a {@link LinkedHashMap} table + per-column {@code Node} wrappers per row.
+     */
+    static final class OrdinalColumnMap extends AbstractMap<String, String> {
+        private final SchemaLayout layout;
+        private final String[] values;
+        private Map<String, String> extra;
+
+        OrdinalColumnMap(SchemaLayout layout, String[] values) {
+            this.layout = layout;
+            this.values = values;
+        }
+
+        @Override
+        public int size() {
+            return values.length + (extra == null ? 0 : extra.size());
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return values.length == 0 && (extra == null || extra.isEmpty());
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            if (key instanceof String s) {
+                if (layout.indexByName.containsKey(s)) {
+                    return true;
+                }
+                return extra != null && extra.containsKey(s);
+            }
+            return false;
+        }
+
+        @Override
+        public String get(Object key) {
+            if (key instanceof String s) {
+                Integer idx = layout.indexByName.get(s);
+                if (idx != null) {
+                    return values[idx];
+                }
+                return extra != null ? extra.get(s) : null;
+            }
+            return null;
+        }
+
+        @Override
+        public String put(String key, String value) {
+            Integer idx = layout.indexByName.get(key);
+            if (idx != null) {
+                String prev = values[idx];
+                values[idx] = value;
+                return prev;
+            }
+            if (extra == null) {
+                extra = new LinkedHashMap<>(4);
+            }
+            return extra.put(key, value);
+        }
+
+        @Override
+        public Set<Entry<String, String>> entrySet() {
+            return new AbstractSet<>() {
+                @Override
+                public int size() {
+                    return OrdinalColumnMap.this.size();
+                }
+
+                @Override
+                public Iterator<Entry<String, String>> iterator() {
+                    return new Iterator<>() {
+                        private int cursor = 0;
+                        private Iterator<Entry<String, String>> extraIt;
+
+                        @Override
+                        public boolean hasNext() {
+                            if (cursor < values.length) {
+                                return true;
+                            }
+                            if (extra != null) {
+                                if (extraIt == null) {
+                                    extraIt = extra.entrySet().iterator();
+                                }
+                                return extraIt.hasNext();
+                            }
+                            return false;
+                        }
+
+                        @Override
+                        public Entry<String, String> next() {
+                            if (cursor < values.length) {
+                                int idx = cursor++;
+                                return new SimpleEntry<>(layout.names[idx], values[idx]) {
+                                    @Override
+                                    public String setValue(String value) {
+                                        String prev = values[idx];
+                                        values[idx] = value;
+                                        super.setValue(value);
+                                        return prev;
+                                    }
+                                };
+                            }
+                            if (extra != null) {
+                                if (extraIt == null) {
+                                    extraIt = extra.entrySet().iterator();
+                                }
+                                return extraIt.next();
+                            }
+                            throw new NoSuchElementException();
+                        }
+                    };
+                }
+            };
+        }
+    }
 
     private RedisCompactStreamCodec() {}
 
@@ -325,16 +478,16 @@ final class RedisCompactStreamCodec {
             EntityBinding<?, ?> binding = registry.find(entity).orElseThrow(() ->
                     new IllegalStateException("Unknown entity for compact stream payload: " + entity));
             List<String> schemaCols = binding.metadata().columns();
-            columns = LinkedHashMap.newLinkedHashMap(schemaCols.size() + 2);
-            for (int i = 0; i < schemaCols.size(); i++) {
-                String colName = schemaCols.get(i);
+            SchemaLayout layout = layoutFor(schemaCols);
+            int colCount = layout.names.length;
+            String[] values = new String[colCount];
+            for (int i = 0; i < colCount; i++) {
                 if (r.isPresent(HEADER_FIELDS + i)) {
                     String val = r.readString(HEADER_FIELDS + i);
-                    columns.put(colName, "__NULL__".equals(val) ? null : val);
-                } else {
-                    columns.put(colName, null);
+                    values[i] = "__NULL__".equals(val) ? null : val;
                 }
             }
+            columns = new OrdinalColumnMap(layout, values);
         } else {
             int colCount = r.readPrimitiveInt(HEADER_FIELDS);
             columns = LinkedHashMap.newLinkedHashMap(colCount + 2);

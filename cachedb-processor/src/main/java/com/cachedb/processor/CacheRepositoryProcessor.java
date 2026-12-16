@@ -1704,8 +1704,11 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         renderRouteConstants(out, model);
         out.append("    private final com.reactor.cachedb.core.api.CacheSession cacheDatabase;\n");
         out.append("    private final com.reactor.cachedb.core.model.EntityCodec<").append(entity.typeName()).append("> runtimeCodec;\n");
+        out.append("    private final java.util.function.BiFunction<").append(entity.typeName()).append(", String, Object> columnAccessor;\n");
         out.append("    private final com.reactor.cachedb.core.api.EntityRepository<")
                 .append(entity.typeName()).append(", ").append(entity.idField().typeName()).append("> hotRepository;\n");
+        out.append("    private final java.util.function.Function<com.reactor.cachedb.core.query.QuerySpec, java.util.List<")
+                .append(entity.typeName()).append(">> hotQueryFn;\n");
         out.append("    private final java.util.concurrent.locks.ReentrantLock sourceBindingLock = new java.util.concurrent.locks.ReentrantLock();\n");
         out.append("    private volatile com.reactor.cachedb.core.api.SourceRepository<")
                 .append(entity.typeName()).append(", ").append(entity.idField().typeName()).append("> sourceRepository;\n");
@@ -1720,6 +1723,10 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
             out.append("    private final com.reactor.cachedb.core.api.ProjectionRepository<")
                     .append(projection.typeName()).append(", ").append(entity.idField().typeName()).append("> ")
                     .append(projection.repositoryFieldName()).append(";\n");
+            out.append("    private final java.util.function.BiFunction<").append(projection.typeName()).append(", String, Object> ")
+                    .append(projection.fieldName()).append("ColumnAccessor;\n");
+            out.append("    private final java.util.function.Function<com.reactor.cachedb.core.query.QuerySpec, java.util.List<")
+                    .append(projection.typeName()).append(">> ").append(projection.repositoryFieldName()).append("QueryFn;\n");
         }
         out.append('\n');
         out.append("    public ").append(implementationName)
@@ -1732,7 +1739,9 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                 .append(".METADATA, ").append(entity.bindingTypeName()).append(".CODEC);\n");
         out.append("        this.runtimeCodec = resolvedCodec != null ? resolvedCodec : ")
                 .append(entity.bindingTypeName()).append(".CODEC;\n");
+        out.append("        this.columnAccessor = this.runtimeCodec::entityColumnValue;\n");
         out.append("        this.hotRepository = ").append(entity.bindingTypeName()).append(".repository(cacheDatabase);\n");
+        out.append("        this.hotQueryFn = this.hotRepository::query;\n");
         for (ProjectionModel projection : model.projections()) {
             out.append("        this.").append(projection.fieldName()).append(" = ")
                     .append(projection.generatedTypeName()).append(".PROJECTION;\n");
@@ -1740,6 +1749,10 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                     .append(projection.fieldName()).append(");\n");
             out.append("        this.").append(projection.repositoryFieldName()).append(" = hotRepository.projected(this.")
                     .append(projection.fieldName()).append(");\n");
+            out.append("        this.").append(projection.fieldName()).append("ColumnAccessor = this.")
+                    .append(projection.fieldName()).append("::columnValue;\n");
+            out.append("        this.").append(projection.repositoryFieldName()).append("QueryFn = this.")
+                    .append(projection.repositoryFieldName()).append("::query;\n");
         }
         out.append("    }\n\n");
 
@@ -2021,7 +2034,7 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
     private void renderRouteMethod(StringBuilder out, RepositoryModel model, RouteMethod route) {
         out.append("    @Override\n    public ").append(route.returnType()).append(' ').append(route.name()).append('(')
                 .append(renderParameters(route.parameters())).append(") {\n");
-        String window = windowExpression(route.query());
+        String window = windowExpression(route);
         out.append("        com.reactor.cachedb.core.repository.WindowRequest cachedb$window = ").append(window).append(";\n");
         int routeLimit = route.kind() == RouteKind.HOT ? route.pageSize() : route.maxRows();
         out.append("        if (cachedb$window.limit() > ").append(routeLimit).append(") {\n")
@@ -2050,19 +2063,22 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                     .append(afterId).append("));\n");
             out.append("        com.reactor.cachedb.core.route.RouteCoverage cachedb$coverage = cacheDatabase.routeCoverage(")
                     .append(quote(route.routeName())).append(", ").append(scopeExpression(route.coverageScopeParameter()))
-                    .append(", java.time.Duration.ofSeconds(").append(route.maxStalenessSeconds()).append("L));\n");
+                    .append(", ").append(stalenessConstant(route)).append(");\n");
             out.append("        return new com.reactor.cachedb.core.repository.HotWindow<>(cachedb$page.items(), ")
                     .append("cachedb$page.nextCursor(), cachedb$coverage)")
                     .append(route.pageReturn() ? ".completePage()" : "").append(";\n    }\n\n");
             return;
         }
         if (route.kind() == RouteKind.HOT) {
+            String queryFnField = route.projection() != null
+                    ? route.projection().repositoryFieldName() + "QueryFn"
+                    : "hotQueryFn";
             out.append("        java.util.List<").append(rawType).append("> cachedb$rows = ")
                     .append("com.reactor.cachedb.core.route.RouteCacheContext.supplyWithContract(")
-                    .append(contractConstant(route)).append(", () -> ").append(repository).append(".query(cachedb$query));\n");
+                    .append(contractConstant(route)).append(", ").append(queryFnField).append(", cachedb$query);\n");
             out.append("        com.reactor.cachedb.core.route.RouteCoverage cachedb$coverage = cacheDatabase.routeCoverage(")
                     .append(quote(route.routeName())).append(", ").append(scopeExpression(route.coverageScopeParameter()))
-                    .append(", java.time.Duration.ofSeconds(").append(route.maxStalenessSeconds()).append("L));\n");
+                    .append(", ").append(stalenessConstant(route)).append(");\n");
             out.append("        return com.reactor.cachedb.core.query.KeysetPagination.hotWindow(cachedb$rows, cachedb$window, sorts")
                     .append(capitalize(route.name())).append("(), ").append(extractor(model, route))
                     .append(", cachedb$coverage, ").append(quote(route.routeName())).append(", ")
@@ -2140,11 +2156,29 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                 out.append("    private static final com.reactor.cachedb.core.route.RouteCacheContract ")
                         .append(contractConstant(route)).append(" = ")
                         .append(renderContract(model, route)).append(";\n");
+                out.append("    private static final java.time.Duration ")
+                        .append(stalenessConstant(route)).append(" = java.time.Duration.ofSeconds(")
+                        .append(route.maxStalenessSeconds()).append("L);\n");
+            }
+            if (route.query().windowParameter().isEmpty() && route.query().limitParameter().isEmpty()) {
+                out.append("    private static final com.reactor.cachedb.core.repository.WindowRequest ")
+                        .append(windowConstant(route)).append(" = com.reactor.cachedb.core.repository.WindowRequest.first(")
+                        .append(route.query().fixedLimit()).append(");\n");
             }
         }
         if (!model.routes().isEmpty()) {
             out.append('\n');
         }
+    }
+
+    private String stalenessConstant(RouteMethod route) {
+        return "ROUTE_STALENESS_" + route.name().replaceAll("[^A-Za-z0-9]", "_")
+                .toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private String windowConstant(RouteMethod route) {
+        return "ROUTE_WINDOW_" + route.name().replaceAll("[^A-Za-z0-9]", "_")
+                .toUpperCase(java.util.Locale.ROOT);
     }
 
     private void appendSortDefinitions(StringBuilder out, RouteMethod route) {
@@ -2311,8 +2345,8 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
 
     private String extractor(RepositoryModel model, RouteMethod route) {
         return route.projection() == null
-                ? "this.runtimeCodec::entityColumnValue"
-                : route.projection().fieldName() + "::columnValue";
+                ? "this.columnAccessor"
+                : "this." + route.projection().fieldName() + "ColumnAccessor";
     }
 
     private String renderBuilderParameters(RouteMethod route) {
@@ -2346,12 +2380,13 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         return route.parameters().stream().filter(parameter -> names.contains(parameter.name())).toList();
     }
 
-    private String windowExpression(QueryModel query) {
+    private String windowExpression(RouteMethod route) {
+        QueryModel query = route.query();
         if (!query.windowParameter().isEmpty()) return query.windowParameter();
         if (!query.limitParameter().isEmpty()) {
             return "com.reactor.cachedb.core.repository.WindowRequest.first(" + query.limitParameter() + ")";
         }
-        return "com.reactor.cachedb.core.repository.WindowRequest.first(" + query.fixedLimit() + ")";
+        return windowConstant(route);
     }
 
     private String scopeExpression(String parameter) {

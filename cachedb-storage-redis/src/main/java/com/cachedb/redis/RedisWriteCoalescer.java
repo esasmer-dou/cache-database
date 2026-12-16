@@ -2,12 +2,11 @@ package com.reactor.cachedb.redis;
 
 import com.reactor.cachedb.core.config.RedisWriteCoalescingConfig;
 import com.reactor.cachedb.core.model.WriteReceipt;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
@@ -34,6 +33,13 @@ public final class RedisWriteCoalescer<T, ID> {
         volatile boolean promotedLeader;
         WriteReceipt<T, ID> receipt;
         Throwable failure;
+        // Intrusive global queue doubly-linked pointers (guarded by lock)
+        PendingWrite<T, ID> prev;
+        PendingWrite<T, ID> next;
+        boolean inQueue;
+        // Intrusive per-ID FIFO chain pointers (guarded by lock) for O(1) same-ID ordering checks
+        PendingWrite<T, ID> prevSameId;
+        PendingWrite<T, ID> nextSameId;
 
         PendingWrite(T entity, ID id, String tenant, Thread waiter) {
             this.entity = entity;
@@ -67,7 +73,12 @@ public final class RedisWriteCoalescer<T, ID> {
     private final Function<List<T>, List<WriteReceipt<T, ID>>> batchExecutor;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition lingerCond = lock.newCondition();
-    private final ArrayDeque<PendingWrite<T, ID>> queue = new ArrayDeque<>();
+    private PendingWrite<T, ID> head;
+    private PendingWrite<T, ID> tail;
+    private int queueSize;
+    private final HashMap<String, Integer> queuedCountByTenant = new HashMap<>();
+    private final HashMap<ID, PendingWrite<T, ID>> idHead = new HashMap<>();
+    private final HashMap<ID, PendingWrite<T, ID>> idTail = new HashMap<>();
     private final HashSet<ID> inFlightIds = new HashSet<>();
     private int activeLeaders;
     private int lingeringLeaders;
@@ -107,6 +118,66 @@ public final class RedisWriteCoalescer<T, ID> {
         bypassedWrites.increment();
     }
 
+    private void enqueueNodeLocked(PendingWrite<T, ID> node) {
+        node.prev = tail;
+        node.next = null;
+        if (tail != null) {
+            tail.next = node;
+        } else {
+            head = node;
+        }
+        tail = node;
+        node.inQueue = true;
+        queueSize++;
+
+        PendingWrite<T, ID> prevForId = idTail.put(node.id, node);
+        if (prevForId == null) {
+            idHead.put(node.id, node);
+            node.prevSameId = null;
+        } else {
+            prevForId.nextSameId = node;
+            node.prevSameId = prevForId;
+        }
+        node.nextSameId = null;
+
+        Integer prevTenantCount = queuedCountByTenant.get(node.tenant);
+        queuedCountByTenant.put(node.tenant, prevTenantCount == null ? 1 : prevTenantCount + 1);
+    }
+
+    private boolean unlinkNodeLocked(PendingWrite<T, ID> node) {
+        if (!node.inQueue) {
+            return false;
+        }
+        PendingWrite<T, ID> p = node.prev;
+        PendingWrite<T, ID> n = node.next;
+        if (p != null) p.next = n;
+        else head = n;
+        if (n != null) n.prev = p;
+        else tail = p;
+        node.prev = null;
+        node.next = null;
+        node.inQueue = false;
+        queueSize--;
+
+        PendingWrite<T, ID> pid = node.prevSameId;
+        PendingWrite<T, ID> nid = node.nextSameId;
+        if (pid != null) pid.nextSameId = nid;
+        else if (nid != null) idHead.put(node.id, nid);
+        else idHead.remove(node.id);
+        if (nid != null) nid.prevSameId = pid;
+        else if (pid != null) idTail.put(node.id, pid);
+        else idTail.remove(node.id);
+        node.prevSameId = null;
+        node.nextSameId = null;
+
+        Integer count = queuedCountByTenant.get(node.tenant);
+        if (count != null) {
+            if (count <= 1) queuedCountByTenant.remove(node.tenant);
+            else queuedCountByTenant.put(node.tenant, count - 1);
+        }
+        return true;
+    }
+
     WriteReceipt<T, ID> submit(T entity, String tenant) {
         ID id = idAccessor.apply(entity);
         if (id == null) {
@@ -120,11 +191,11 @@ public final class RedisWriteCoalescer<T, ID> {
 
         lock.lock();
         try {
-            if (queue.size() >= config.maxQueuedRequests()) {
+            if (queueSize >= config.maxQueuedRequests()) {
                 bypassedWrites.increment();
                 bypassDirect = true;
             } else {
-                queue.addLast(request);
+                enqueueNodeLocked(request);
                 if (activeLeaders == 0) {
                     activeLeaders = 1;
                     isLeader = true;
@@ -134,23 +205,23 @@ public final class RedisWriteCoalescer<T, ID> {
                     boolean sameAsLingering = lingeringLeaders > 0
                             && hasLingeringTenant
                             && Objects.equals(lingeringTenant, tenant);
-                    if (sameAsLingering && queue.size() < config.maxBatchSize()) {
+                    if (sameAsLingering && queueSize < config.maxBatchSize()) {
                         // Let this request fold into the active lingering batch for the same tenant.
                     } else if (sameAsLingering) {
                         lingerCond.signal();
                     } else if (activeLeaders < MAX_CONCURRENT_LEADERS
                             && !inFlightIds.contains(id)
-                            && !hasEarlierSameIdLocked(request)) {
+                            && request.prevSameId == null) {
                         // Disjoint tenant (or queue overflow beyond maxBatchSize): run up to 4 batches concurrently.
                         boolean disjointTenant = !hasLingeringTenant || !Objects.equals(lingeringTenant, tenant);
-                        if (disjointTenant || queue.size() >= config.maxBatchSize()) {
+                        if (disjointTenant || queueSize >= config.maxBatchSize()) {
                             activeLeaders++;
                             isLeader = true;
                             allowLinger = disjointTenant && config.maxBatchSize() > 1;
                             request.promotedLeader = true;
                         }
                     }
-                    if (!isLeader && queue.size() >= config.maxBatchSize()) {
+                    if (!isLeader && queueSize >= config.maxBatchSize()) {
                         lingerCond.signalAll();
                     }
                 }
@@ -214,7 +285,7 @@ public final class RedisWriteCoalescer<T, ID> {
             if (request.done) {
                 return null;
             }
-            queue.remove(request);
+            unlinkNodeLocked(request);
             if (request.promotedLeader) {
                 PendingWrite<T, ID> next = findEligibleNextLeaderLocked();
                 if (next != null) {
@@ -229,27 +300,11 @@ public final class RedisWriteCoalescer<T, ID> {
         }
     }
 
-    private boolean hasEarlierSameIdLocked(PendingWrite<T, ID> target) {
-        for (PendingWrite<T, ID> item : queue) {
-            if (item == target) {
-                return false;
-            }
-            if (item.id.equals(target.id)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private PendingWrite<T, ID> findEligibleNextLeaderLocked() {
-        Set<ID> seen = null;
-        for (PendingWrite<T, ID> candidate : queue) {
-            boolean firstForId = seen == null ? true : !seen.contains(candidate.id);
-            if (seen == null) {
-                seen = new HashSet<>();
-            }
-            seen.add(candidate.id);
-            if (firstForId && !candidate.promotedLeader && !inFlightIds.contains(candidate.id)) {
+        for (PendingWrite<T, ID> candidate = head; candidate != null; candidate = candidate.next) {
+            if (candidate.prevSameId == null
+                    && !candidate.promotedLeader
+                    && !inFlightIds.contains(candidate.id)) {
                 return candidate;
             }
         }
@@ -280,11 +335,11 @@ public final class RedisWriteCoalescer<T, ID> {
         try {
             lock.lock();
             try {
-                if (queue.isEmpty()) {
+                if (queueSize == 0) {
                     return;
                 }
                 if (lingerNanos > 0L && config.maxBatchSize() > 1) {
-                    String seedTenant = preferredSeed != null ? preferredSeed.tenant : queue.peekFirst().tenant;
+                    String seedTenant = preferredSeed != null ? preferredSeed.tenant : head.tenant;
                     if (countQueuedForTenantLocked(seedTenant) < config.maxBatchSize()) {
                         lingeringLeaders++;
                         if (lingeringLeaders == 1) {
@@ -318,46 +373,25 @@ public final class RedisWriteCoalescer<T, ID> {
                 if (first == null) {
                     return;
                 }
-                int maxBatch = Math.min(config.maxBatchSize(), queue.size() + 1);
+                int maxBatch = Math.min(config.maxBatchSize(), queueSize + 1);
                 batch = new ArrayList<>(maxBatch);
-                Set<ID> seenIds = maxBatch > 1 ? HashSet.newHashSet(maxBatch) : null;
                 batchTenant = first.tenant;
                 batch.add(first);
                 inFlightIds.add(first.id);
-                if (seenIds != null) {
-                    seenIds.add(first.id);
-                }
-                if (batch.size() < config.maxBatchSize() && !queue.isEmpty()) {
-                    // Drain compatible items for this tenant preserving strict per-ID order.
-                    // Never skip ahead of an earlier queued write for the same ID.
-                    Set<ID> blockedIds = null;
-                    var it = queue.iterator();
-                    while (batch.size() < config.maxBatchSize() && it.hasNext()) {
-                        PendingWrite<T, ID> candidate = it.next();
-                        if (candidate.promotedLeader) {
-                            if (blockedIds == null) blockedIds = new HashSet<>();
-                            blockedIds.add(candidate.id);
-                            continue;
+                if (batch.size() < config.maxBatchSize() && queueSize > 0) {
+                    // O(1) per-node drain preserving strict per-ID order via intrusive prevSameId + inFlightIds.
+                    PendingWrite<T, ID> cursor = head;
+                    while (cursor != null && batch.size() < config.maxBatchSize()) {
+                        PendingWrite<T, ID> next = cursor.next;
+                        if (!cursor.promotedLeader
+                                && cursor.prevSameId == null
+                                && Objects.equals(batchTenant, cursor.tenant)
+                                && !inFlightIds.contains(cursor.id)) {
+                            unlinkNodeLocked(cursor);
+                            batch.add(cursor);
+                            inFlightIds.add(cursor.id);
                         }
-                        if (!Objects.equals(batchTenant, candidate.tenant)) {
-                            // Preserve cross-tenant isolation and stop scanning if same ID appears across tenants.
-                            if (blockedIds == null) blockedIds = new HashSet<>();
-                            blockedIds.add(candidate.id);
-                            continue;
-                        }
-                        if (inFlightIds.contains(candidate.id)
-                                || (seenIds != null && seenIds.contains(candidate.id))
-                                || (blockedIds != null && blockedIds.contains(candidate.id))) {
-                            if (blockedIds == null) blockedIds = new HashSet<>();
-                            blockedIds.add(candidate.id);
-                            continue;
-                        }
-                        it.remove();
-                        batch.add(candidate);
-                        inFlightIds.add(candidate.id);
-                        if (seenIds != null) {
-                            seenIds.add(candidate.id);
-                        }
+                        cursor = next;
                     }
                 }
             } finally {
@@ -382,7 +416,7 @@ public final class RedisWriteCoalescer<T, ID> {
                         break;
                     }
                     // Only spawn multiple leaders on handoff if there is work for another tenant or >maxBatchSize.
-                    if (activeLeaders > 0 && queue.size() < config.maxBatchSize()
+                    if (activeLeaders > 0 && queueSize < config.maxBatchSize()
                             && !hasDistinctTenantInQueueLocked(candidate.tenant)) {
                         break;
                     }
@@ -405,44 +439,26 @@ public final class RedisWriteCoalescer<T, ID> {
     }
 
     private int countQueuedForTenantLocked(String tenant) {
-        int count = 0;
-        for (PendingWrite<T, ID> item : queue) {
-            if (Objects.equals(item.tenant, tenant)) {
-                count++;
-            }
-        }
-        return count;
+        Integer count = queuedCountByTenant.get(tenant);
+        return count == null ? 0 : count;
     }
 
     private boolean hasDistinctTenantInQueueLocked(String tenant) {
-        for (PendingWrite<T, ID> item : queue) {
-            if (!Objects.equals(item.tenant, tenant)) {
-                return true;
-            }
-        }
-        return false;
+        return queuedCountByTenant.size() > (queuedCountByTenant.containsKey(tenant) ? 1 : 0);
     }
 
     private PendingWrite<T, ID> pollFirstEligibleLocked(PendingWrite<T, ID> preferredSeed) {
-        if (preferredSeed != null && !preferredSeed.done
-                && !inFlightIds.contains(preferredSeed.id)
-                && !hasEarlierSameIdLocked(preferredSeed)) {
-            if (queue.remove(preferredSeed)) {
+        if (preferredSeed != null && preferredSeed.inQueue && !preferredSeed.done
+                && preferredSeed.prevSameId == null
+                && !inFlightIds.contains(preferredSeed.id)) {
+            if (unlinkNodeLocked(preferredSeed)) {
                 preferredSeed.promotedLeader = false;
                 return preferredSeed;
             }
         }
-        Set<ID> seen = null;
-        var it = queue.iterator();
-        while (it.hasNext()) {
-            PendingWrite<T, ID> candidate = it.next();
-            boolean firstForId = seen == null || !seen.contains(candidate.id);
-            if (seen == null) {
-                seen = new HashSet<>();
-            }
-            seen.add(candidate.id);
-            if (firstForId && !inFlightIds.contains(candidate.id)) {
-                it.remove();
+        for (PendingWrite<T, ID> candidate = head; candidate != null; candidate = candidate.next) {
+            if (candidate.prevSameId == null && !inFlightIds.contains(candidate.id)) {
+                unlinkNodeLocked(candidate);
                 candidate.promotedLeader = false;
                 return candidate;
             }

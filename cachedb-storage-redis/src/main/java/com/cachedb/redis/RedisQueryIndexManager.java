@@ -1140,6 +1140,106 @@ public final class RedisQueryIndexManager<T, ID> {
         }
     }
 
+    boolean canPrefetchPriorMeta() {
+        return projectionOwnerNamespace() == null && !hasCompositeSortIndexes();
+    }
+
+    /**
+     * Applies index updates using pre-fetched prior metadata (eliminating the HGETALL RTT) and
+     * optionally appends a hot-set tail command to the same write pipeline (eliminating the hot-set RTT).
+     *
+     * @return {@code true} if {@code fusedWriteTail} was executed inside the index write pipeline.
+     */
+    boolean reindexBatchWithPriorMeta(
+            Map<ID, T> entities,
+            Map<ID, Map<String, Object>> precomputedColumns,
+            Map<ID, Map<String, String>> priorMetas,
+            java.util.function.Consumer<AbstractPipeline> fusedWriteTail) {
+        if (entities == null || entities.isEmpty()) {
+            return false;
+        }
+        if (precomputedColumns == null || !precomputedColumns.keySet().containsAll(entities.keySet())) {
+            throw new IllegalArgumentException("Precomputed columns must cover every indexed entity");
+        }
+        if (entities.size() > 10_000) {
+            throw new IllegalArgumentException("At most 10000 index rows per batch");
+        }
+        for (Map<String, Object> columns : precomputedColumns.values()) {
+            if (columns == null || !columns.keySet().containsAll(indexedColumns)) {
+                throw new IllegalArgumentException("Precomputed columns omit an indexed column");
+            }
+        }
+        try {
+            return reindexEntitiesWithPriorMeta(entities, precomputedColumns, priorMetas, fusedWriteTail);
+        } catch (RuntimeException exception) {
+            markIndexFeaturesDegradedSafely();
+            return false;
+        }
+    }
+
+    private boolean reindexEntitiesWithPriorMeta(
+            Map<ID, T> unique,
+            Map<ID, Map<String, Object>> precomputedColumns,
+            Map<ID, Map<String, String>> priorMetas,
+            java.util.function.Consumer<AbstractPipeline> fusedWriteTail) {
+        if (unique.isEmpty()) return false;
+        if (shouldShedIndexWrites()) {
+            for (ID id : unique.keySet()) removeById(id);
+            markIndexFeaturesDegraded();
+            return false;
+        }
+        String namespace = metadata.redisNamespace();
+        List<ID> ids = new ArrayList<>(unique.size());
+        List<String> idStrings = new ArrayList<>(unique.size());
+        List<Map<String, Object>> columns = new ArrayList<>(unique.size());
+        boolean protectedEntity = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata);
+        for (Map.Entry<ID, T> entry : unique.entrySet()) {
+            ID id = entry.getKey();
+            ids.add(id);
+            idStrings.add(String.valueOf(id));
+            Map<String, Object> values = protectedEntity
+                    ? codec.toIndexColumns(entry.getValue()) : precomputedColumns.get(id);
+            attestLong53(values);
+            columns.add(values);
+        }
+        List<RedisIndexMutationPlanner.Plan> plans = new ArrayList<>(ids.size());
+        boolean changed = false;
+        for (int i = 0; i < ids.size(); i++) {
+            ID id = ids.get(i);
+            Map<String, String> next = LinkedHashMap.newLinkedHashMap(indexedColumns.size() + 2);
+            Map<String, Object> rowCols = columns.get(i);
+            for (String column : indexedColumns) next.put(column, serializeValue(rowCols.get(column)));
+            RedisCompositeIndexes.append(keyStrategy, metadata, rowCols, next);
+            Map<String, String> prior = priorMetas != null ? priorMetas.get(id) : null;
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateIndexColumns(metadata, next);
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateIndexColumns(metadata, prior);
+            var plan = RedisIndexMutationPlanner.plan(prior, next, false);
+            plans.add(plan);
+            changed |= !plan.unchanged();
+        }
+        if (!changed) {
+            return false;
+        }
+        cardinalityCache.clear();
+        histogramCache.clear();
+        learnedStatsCache.clear();
+        Map<String, List<String>> partitions = cachedPartitionedSorts;
+        boolean tailApplied = false;
+        try (AbstractPipeline write = jedis.pipeline()) {
+            RedisIndexMutationPlanner.applyBatch(
+                    write, keyStrategy, metadata, config, idStrings, columns, plans, partitions);
+            if (config.plannerStatisticsPersisted()) {
+                write.incr(keyStrategy.indexPlannerEpochKey(namespace));
+            }
+            if (fusedWriteTail != null) {
+                fusedWriteTail.accept(write);
+                tailApplied = true;
+            }
+            write.sync();
+        }
+        return tailApplied;
+    }
+
     public void reindexBatchWithColumns(Map<ID, T> entities, Map<ID, Map<String, Object>> precomputedColumns) {
         if (!hasCompositeSortIndexes()) { reindexBatchWithColumnsUnfenced(entities, precomputedColumns); return; }
         withCompositeMutation(() -> { reindexBatchWithColumnsUnfenced(entities, precomputedColumns); return null; });
@@ -1341,13 +1441,13 @@ public final class RedisQueryIndexManager<T, ID> {
         histogramCache.clear();
         learnedStatsCache.clear();
         Map<String, List<String>> partitions = cachedPartitionedSorts;
+        List<String> idStrings = new ArrayList<>(ids.size());
+        for (int i = 0; i < ids.size(); i++) {
+            idStrings.add(String.valueOf(ids.get(i)));
+        }
         try (AbstractPipeline write = jedis.pipeline()) {
-            for (int i = 0; i < ids.size(); i++) {
-                var plan = plans.get(i);
-                if (plan.unchanged()) continue;
-                RedisIndexMutationPlanner.apply(write,keyStrategy,metadata,config,
-                        String.valueOf(ids.get(i)),columns.get(i),plan,partitions);
-            }
+            RedisIndexMutationPlanner.applyBatch(
+                    write, keyStrategy, metadata, config, idStrings, columns, plans, partitions);
             if (config.plannerStatisticsPersisted()) write.incr(keyStrategy.indexPlannerEpochKey(namespace));
             write.sync();
         }
@@ -1622,6 +1722,34 @@ public final class RedisQueryIndexManager<T, ID> {
     public List<String> resolveCandidateIds(QuerySpec querySpec) {
         try (var ignored = openQueryScope()) {
             validateProtectedQuery(querySpec);
+            // Single-RTT atomic degraded-check + SMEMBERS fusion for direct exact/all membership queries.
+            if (metadata.compositeExactIndexes().isEmpty() && metadata.compositeSortColumns().isEmpty()
+                    && !com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata)) {
+                QueryNode root = querySpec.rootGroup();
+                while (root instanceof QueryGroup group && group.operator() != null && group.nodes().size() == 1)
+                    root = group.nodes().getFirst();
+                boolean emptyRoot = root instanceof QueryGroup group
+                        && group.operator() == QueryGroupOperator.AND && group.nodes().isEmpty();
+                String membershipKey = emptyRoot ? keyStrategy.indexAllKey(metadata.redisNamespace()) : exactKey(root);
+                if (membershipKey != null && (producerGuard == null
+                        || !producerGuard.shouldShedQueryIndexReads(metadata.redisNamespace(), classifyQueryClasses(querySpec)))) {
+                    var fetched = jedis.guardedSetMembers(keyStrategy.indexDegradedKey(metadata.redisNamespace()),
+                            membershipKey, config.maxMaterializedCandidateIds());
+                    if (fetched.isPresent()) {
+                        IndexQueryScope<T> scope = activeQueryScope.get();
+                        if (!fetched.get().degraded()) {
+                            List<String> members = fetched.get().members();
+                            enforceCandidateLimit(members, "guarded candidate set");
+                            if (scope != null) {
+                                scope.degraded = Boolean.FALSE;
+                                scope.resolvedCandidatesQuery = querySpec;
+                                scope.resolvedCandidates = members;
+                            }
+                            return members;
+                        }
+                    }
+                }
+            }
             maybeRecoverDegradedIndexes(classifyQueryClasses(querySpec));
             if (shouldBypassIndexes(querySpec)) {
                 rejectStrictRouteFullScan("query indexes are degraded or reads are being shed");
@@ -3266,28 +3394,52 @@ public final class RedisQueryIndexManager<T, ID> {
         if (count == 0) {
             return new LinkedHashSet<>();
         }
-        String[] keys = new String[count * 2];
         String ns = metadata.redisNamespace();
-        for (int i = 0; i < count; i++) {
-            String id = orderedIds.get(i);
-            keys[i] = keyStrategy.entityKey(ns, id);
-            keys[count + i] = keyStrategy.tombstoneKey(ns, id);
-        }
-        List<String> payloads = jedis.mget(keys);
         LinkedHashSet<String> matches = new LinkedHashSet<>();
         IndexQueryScope<T> scope = activeQueryScope.get();
         LinkedHashMap<String, T> preloaded = scope != null ? LinkedHashMap.newLinkedHashMap(count) : null;
-        for (int index = 0; index < count; index++) {
-            String payload = payloads.get(index);
-            if (payload == null || payloads.get(count + index) != null) {
-                continue;
+        if (jedis.supportsBinaryTransport() && codec.binaryWireCodec() && !codec.encryptedMapping()) {
+            byte[][] rawKeys = new byte[count * 2][];
+            for (int i = 0; i < count; i++) {
+                String id = orderedIds.get(i);
+                rawKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(ns, id));
+                rawKeys[count + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(ns, id));
             }
-            T entity = codec.fromRedisValue(payload);
-            if (queryEvaluator.matches(entity, codec, residualNode)) {
-                String id = orderedIds.get(index);
-                matches.add(id);
-                if (preloaded != null) {
-                    preloaded.put(id, entity);
+            List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
+            for (int index = 0; index < count; index++) {
+                byte[] payload = rawPayloads.get(index);
+                if (payload == null || rawPayloads.get(count + index) != null) {
+                    continue;
+                }
+                T entity = codec.fromWireBytes(payload);
+                if (queryEvaluator.matches(entity, codec, residualNode)) {
+                    String id = orderedIds.get(index);
+                    matches.add(id);
+                    if (preloaded != null) {
+                        preloaded.put(id, entity);
+                    }
+                }
+            }
+        } else {
+            String[] keys = new String[count * 2];
+            for (int i = 0; i < count; i++) {
+                String id = orderedIds.get(i);
+                keys[i] = keyStrategy.entityKey(ns, id);
+                keys[count + i] = keyStrategy.tombstoneKey(ns, id);
+            }
+            List<String> payloads = jedis.mget(keys);
+            for (int index = 0; index < count; index++) {
+                String payload = payloads.get(index);
+                if (payload == null || payloads.get(count + index) != null) {
+                    continue;
+                }
+                T entity = codec.fromRedisValue(payload);
+                if (queryEvaluator.matches(entity, codec, residualNode)) {
+                    String id = orderedIds.get(index);
+                    matches.add(id);
+                    if (preloaded != null) {
+                        preloaded.put(id, entity);
+                    }
                 }
             }
         }
@@ -3694,21 +3846,39 @@ public final class RedisQueryIndexManager<T, ID> {
             RelationDefinition relation,
             Collection<String> targetIds) {
         EntityBinding rawBinding = targetBinding;
-        List<String> keys =
-                targetIds.stream()
-                        .map(
-                                id ->
-                                        keyStrategy.entityKey(
-                                                rawBinding.metadata().redisNamespace(), id))
-                        .toList();
-        List<String> payloads = jedis.mget(keys.toArray(String[]::new));
         LinkedHashSet<String> mappedIds = new LinkedHashSet<>();
         String mappedByColumn = relationMappedByColumn(targetBinding, relation);
-        if (mappedByColumn == null) {
+        if (mappedByColumn == null || targetIds.isEmpty()) {
             return mappedIds;
         }
-
+        String targetNs = rawBinding.metadata().redisNamespace();
         boolean directAccess = rawBinding.codec().directColumnAccess();
+        if (jedis.supportsBinaryTransport()
+                && rawBinding.codec().binaryWireCodec()
+                && !rawBinding.codec().encryptedMapping()) {
+            byte[][] rawKeys = new byte[targetIds.size()][];
+            int idx = 0;
+            for (String id : targetIds) {
+                rawKeys[idx++] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(targetNs, id));
+            }
+            List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
+            for (byte[] payload : rawPayloads) {
+                if (payload == null) continue;
+                Object targetEntity = rawBinding.codec().fromWireBytes(payload);
+                Object ownerId = directAccess
+                        ? rawBinding.codec().entityColumnValue(targetEntity, mappedByColumn)
+                        : rawBinding.codec().toColumns(targetEntity).get(mappedByColumn);
+                if (ownerId != null) {
+                    mappedIds.add(String.valueOf(ownerId));
+                }
+            }
+            return mappedIds;
+        }
+        List<String> keys =
+                targetIds.stream()
+                        .map(id -> keyStrategy.entityKey(targetNs, id))
+                        .toList();
+        List<String> payloads = jedis.mget(keys.toArray(String[]::new));
         for (String payload : payloads) {
             if (payload == null) {
                 continue;

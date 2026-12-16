@@ -199,7 +199,7 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
                 T entity=codec.fromRedisValue(payload);
                 if (!String.valueOf(metadata.idAccessor().apply(entity)).equals(c.id())) throw new RetentionException(UNSUPPORTED_LAYOUT);
                 if (metadata.tenantFieldName()!=null && !owner.equals(metadata.extractTenantId(entity))) throw new RetentionException(UNSUPPORTED_LAYOUT);
-                Double actual=RedisScoreSupport.toScore(metadata.columnTypes(),policy.field(),codec.toColumns(entity).get(policy.field()));
+                Double actual=RedisScoreSupport.toScore(metadata.columnTypes(),policy.field(),codec.entityColumnValue(entity,policy.field()));
                 if (actual==null || !Double.isFinite(actual) || actual>cutoff) continue;
             } else if (policy.action()==RetentionPolicy.Action.DELETE) continue;
             List<?> encoded=list(row.get(4)); if (encoded.size()!=fields.size()) throw new RetentionException(STORAGE_FAILURE);

@@ -112,6 +112,59 @@ public final class MssqlDatabaseDialect implements JdbcDatabaseDialect {
                 + " ON target." + operation.idColumn() + " = source.entity_id";
     }
 
+    /** 1-RTT set-based OPENJSON bulk delete preserving version-guarded idempotency. */
+    String deleteOpenJsonSql(QueuedWriteOperation operation, String sqlIdType) {
+        return "DELETE target FROM " + operation.tableName() + " AS target WITH (UPDLOCK, HOLDLOCK)"
+                + " INNER JOIN OPENJSON(?) WITH (id " + sqlIdType + " '$.id', v BIGINT '$.v') AS source"
+                + " ON target." + operation.idColumn() + " = source.id"
+                + " WHERE target." + operation.versionColumn() + " IS NULL"
+                + " OR target." + operation.versionColumn() + " <= source.v";
+    }
+
+    /** 1-RTT set-based OPENJSON bulk upsert (UPDATE + INSERT WHERE NOT EXISTS) with version guard. */
+    String upsertOpenJsonSql(QueuedWriteOperation operation, List<String> colNames, String[] sqlTypes) {
+        String idCol = operation.idColumn();
+        String verCol = operation.versionColumn();
+        StringJoiner tableCols = new StringJoiner(", ");
+        StringJoiner jsonCols = new StringJoiner(", ");
+        StringJoiner updateSet = new StringJoiner(", ");
+        StringJoiner insertCols = new StringJoiner(", ");
+        StringJoiner insertSelect = new StringJoiner(", ");
+        String idAlias = null;
+        String verAlias = null;
+        for (int i = 0; i < colNames.size(); i++) {
+            String col = colNames.get(i);
+            String alias = "c" + i;
+            String sqlType = sqlTypes[i];
+            tableCols.add(alias + " " + sqlType);
+            jsonCols.add(alias + " " + sqlType + " '$." + alias + "'");
+            insertCols.add(col);
+            insertSelect.add("s." + alias);
+            if (col.equals(idCol)) {
+                idAlias = alias;
+            } else {
+                updateSet.add("t." + col + " = s." + alias);
+            }
+            if (col.equals(verCol)) {
+                verAlias = alias;
+            }
+        }
+        if (idAlias == null || verAlias == null || updateSet.length() == 0) {
+            return null;
+        }
+        return "DECLARE @src TABLE (" + tableCols + "); "
+                + "INSERT INTO @src SELECT * FROM OPENJSON(?) WITH (" + jsonCols + "); "
+                + "UPDATE t SET " + updateSet
+                + " FROM " + operation.tableName() + " AS t WITH (UPDLOCK, HOLDLOCK)"
+                + " INNER JOIN @src AS s ON t." + idCol + " = s." + idAlias
+                + " WHERE t." + verCol + " IS NULL OR t." + verCol + " <= s." + verAlias + "; "
+                + "INSERT INTO " + operation.tableName() + " (" + insertCols + ")"
+                + " SELECT " + insertSelect + " FROM @src AS s"
+                + " WHERE NOT EXISTS ("
+                + "SELECT 1 FROM " + operation.tableName() + " AS t WITH (UPDLOCK, HOLDLOCK)"
+                + " WHERE t." + idCol + " = s." + idAlias + ");";
+    }
+
     @Override
     public String sqlCastType(String javaTypeName) {
         return switch (javaTypeName) {

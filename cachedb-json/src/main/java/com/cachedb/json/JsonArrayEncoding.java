@@ -161,6 +161,7 @@ final class JsonArrayEncoding {
             private boolean closed, failed;
             private long chars;
             private int visitedValues;
+            private JsonTokenWriter reusableTokenWriter;
             private final Writer bounded =
                     new Writer() {
                         private void account(int length) throws IOException {
@@ -213,7 +214,13 @@ final class JsonArrayEncoding {
                     if (codec instanceof GeneratedJsonWriter<?> direct) {
                         @SuppressWarnings("unchecked")
                         GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
-                        var writer = new JsonTokenWriter(bounded, limits);
+                        JsonTokenWriter writer = reusableTokenWriter;
+                        if (writer == null) {
+                            writer = new JsonTokenWriter(bounded, limits);
+                            reusableTokenWriter = writer;
+                        } else {
+                            writer.reset();
+                        }
                         writer.beginArray();
                         int count = 0;
                         for (V value : values) {

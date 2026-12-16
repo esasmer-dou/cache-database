@@ -9,24 +9,55 @@ import java.util.Base64;
 /** Structural, typed operand hashing. No entity reflection, serialization proxy or generic toString. */
 final class SpringDataQueryFingerprint {
     private static final long MAX_BYTES = 16L * 1024 * 1024;
+    private static final int MAX_POOLED_SLOTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
-    private static final MessageDigest SHA_256_PROTOTYPE = initSha256();
+    private static final java.util.concurrent.atomic.AtomicReference<DigestSlot> SLOT_POOL =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicInteger SLOT_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
     private final MessageDigest digest;
-    private final byte[] scratch = new byte[256];
+    private final byte[] scratch;
     private long bytes;
+
+    private static final class DigestSlot {
+        final MessageDigest digest = initSha256();
+        final byte[] scratch = new byte[256];
+        DigestSlot next;
+    }
 
     private static MessageDigest initSha256() {
         try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
     }
 
-    private static MessageDigest newSha256() {
-        try { return (MessageDigest) SHA_256_PROTOTYPE.clone(); }
-        catch (CloneNotSupportedException fallback) { return initSha256(); }
+    private static DigestSlot borrowSlot() {
+        while (true) {
+            DigestSlot head = SLOT_POOL.get();
+            if (head == null) return new DigestSlot();
+            if (SLOT_POOL.compareAndSet(head, head.next)) {
+                SLOT_COUNT.decrementAndGet();
+                head.next = null;
+                return head;
+            }
+        }
     }
 
-    private SpringDataQueryFingerprint() {
-        this.digest = newSha256();
+    private static void releaseSlot(DigestSlot slot) {
+        slot.digest.reset();
+        if (SLOT_COUNT.incrementAndGet() <= MAX_POOLED_SLOTS) {
+            while (true) {
+                DigestSlot head = SLOT_POOL.get();
+                slot.next = head;
+                if (SLOT_POOL.compareAndSet(head, slot)) return;
+            }
+        } else {
+            SLOT_COUNT.decrementAndGet();
+        }
+    }
+
+    private SpringDataQueryFingerprint(DigestSlot slot) {
+        this.digest = slot.digest;
+        this.scratch = slot.scratch;
     }
 
     static String of(QuerySpec query) {
@@ -35,30 +66,35 @@ final class SpringDataQueryFingerprint {
     }
 
     static String ofChecked(QuerySpec query) {
-        var fingerprint = new SpringDataQueryFingerprint();
-        var pending = new ArrayDeque<QueryNode>();
-        pending.add(query.rootGroup());
-        int nodes = 0;
-        while (!pending.isEmpty()) {
-            if (++nodes > 4096) throw new IllegalArgumentException("Fingerprint node budget exceeded");
-            QueryNode node = pending.removeLast();
-            if (node instanceof QueryGroup group) {
-                fingerprint.field("group");
-                fingerprint.field(group.operator().name());
-                fingerprint.field(Integer.toString(group.nodes().size()));
-                if (pending.size() + group.nodes().size() > 4096)
-                    throw new IllegalArgumentException("Fingerprint pending-node budget exceeded");
-                for (int i = group.nodes().size() - 1; i >= 0; i--) pending.addLast(group.nodes().get(i));
-            } else if (node instanceof QueryFilter filter) {
-                fingerprint.field("filter");
-                fingerprint.field(filter.column());
-                fingerprint.field(filter.operator().name());
-                fingerprint.field(SpringDataQueries.scalar(filter.value()));
-                fingerprint.field(Integer.toString(filter.values().size()));
-                for (Object value : filter.values()) fingerprint.field(SpringDataQueries.scalar(value));
-            } else throw new IllegalArgumentException("Unsupported query node");
+        DigestSlot slot = borrowSlot();
+        try {
+            var fingerprint = new SpringDataQueryFingerprint(slot);
+            var pending = new ArrayDeque<QueryNode>();
+            pending.add(query.rootGroup());
+            int nodes = 0;
+            while (!pending.isEmpty()) {
+                if (++nodes > 4096) throw new IllegalArgumentException("Fingerprint node budget exceeded");
+                QueryNode node = pending.removeLast();
+                if (node instanceof QueryGroup group) {
+                    fingerprint.field("group");
+                    fingerprint.field(group.operator().name());
+                    fingerprint.field(Integer.toString(group.nodes().size()));
+                    if (pending.size() + group.nodes().size() > 4096)
+                        throw new IllegalArgumentException("Fingerprint pending-node budget exceeded");
+                    for (int i = group.nodes().size() - 1; i >= 0; i--) pending.addLast(group.nodes().get(i));
+                } else if (node instanceof QueryFilter filter) {
+                    fingerprint.field("filter");
+                    fingerprint.field(filter.column());
+                    fingerprint.field(filter.operator().name());
+                    fingerprint.field(SpringDataQueries.scalar(filter.value()));
+                    fingerprint.field(Integer.toString(filter.values().size()));
+                    for (Object value : filter.values()) fingerprint.field(SpringDataQueries.scalar(value));
+                } else throw new IllegalArgumentException("Unsupported query node");
+            }
+            return URL_ENCODER.encodeToString(fingerprint.digest.digest());
+        } finally {
+            releaseSlot(slot);
         }
-        return URL_ENCODER.encodeToString(fingerprint.digest.digest());
     }
 
     static String contract(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts) {
@@ -67,17 +103,23 @@ final class SpringDataQueryFingerprint {
     }
 
     static String contractChecked(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts) {
-        var fingerprint = new SpringDataQueryFingerprint();
-        fingerprint.field("window-contract-v1");
-        fingerprint.field(route);
-        fingerprint.field(scope);
-        fingerprint.field(Integer.toString(sorts.size()));
-        for (var sort : sorts) {
-            fingerprint.field(sort.column());
-            fingerprint.field(sort.direction().name());
+        String queryHash = ofChecked(query);
+        DigestSlot slot = borrowSlot();
+        try {
+            var fingerprint = new SpringDataQueryFingerprint(slot);
+            fingerprint.field("window-contract-v1");
+            fingerprint.field(route);
+            fingerprint.field(scope);
+            fingerprint.field(Integer.toString(sorts.size()));
+            for (var sort : sorts) {
+                fingerprint.field(sort.column());
+                fingerprint.field(sort.direction().name());
+            }
+            fingerprint.field(queryHash);
+            return URL_ENCODER.encodeToString(fingerprint.digest.digest());
+        } finally {
+            releaseSlot(slot);
         }
-        fingerprint.field(ofChecked(query));
-        return URL_ENCODER.encodeToString(fingerprint.digest.digest());
     }
 
     /** The protected branch must never invoke of(query), which hashes raw logical operands. */

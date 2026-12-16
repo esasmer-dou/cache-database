@@ -37,6 +37,15 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
         this.client = Objects.requireNonNull(client, "client");
     }
 
+    @Override public Optional<GuardedSetMembers> guardedSetMembers(
+            String degradedKey, String membershipKey, int maxMembers) {
+        if (redis.clients.jedis.util.JedisClusterCRC16.getSlot(degradedKey)
+                != redis.clients.jedis.util.JedisClusterCRC16.getSlot(membershipKey)) {
+            return Optional.empty();
+        }
+        return JedisPooledOperations.guardedSetMembers(this, degradedKey, membershipKey, maxMembers);
+    }
+
     @Override public int physicalPoolCapacity() {
         var pools = client.getClusterNodes().values();
         if (pools.isEmpty()) return 2;
@@ -73,6 +82,14 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
     }
 
     @Override public boolean supportsBinaryTransport() {
+        return true;
+    }
+
+    @Override public boolean supportsDirectHotSetZadd() {
+        return true;
+    }
+
+    @Override public boolean supportsBatchUpsertPipeline() {
         return true;
     }
 

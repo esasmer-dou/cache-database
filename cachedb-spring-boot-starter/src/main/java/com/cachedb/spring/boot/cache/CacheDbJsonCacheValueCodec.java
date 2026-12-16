@@ -1,37 +1,33 @@
 package com.reactor.cachedb.spring.boot.cache;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.reactor.cachedb.core.codec.CacheValueCodec;
 import java.io.IOException;
-import java.io.StringWriter;
-import java.io.Writer;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.UUID;
 
-/** Existing Jackson token API only: no databinding, default typing, Class.forName or POJO discovery. */
+/**
+ * Strict RFC-8259 2-element string-array scalar JSON codec with zero Jackson allocation overhead:
+ * no databinding, default typing, Class.forName, POJO discovery, synchronized StringWriter, or
+ * 4 KiB Jackson TextBuffer allocations.
+ */
 public final class CacheDbJsonCacheValueCodec implements CacheValueCodec<Object> {
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
     private final int maxChars;
-    private final JsonFactory factory;
 
     public CacheDbJsonCacheValueCodec(int maxValueBytes) {
         if (maxValueBytes < 1 || maxValueBytes > CacheDbCacheConfiguration.MAX_VALUE_BYTES)
             throw new IllegalArgumentException("Invalid JSON budget");
         maxChars = maxValueBytes;
-        factory = JsonFactory.builder().streamReadConstraints(StreamReadConstraints.builder()
-                .maxNestingDepth(4).maxStringLength(maxChars).maxNumberLength(2048).build()).build();
     }
 
-    @Override public String encodeValue(Object value) throws IOException {
+    @Override
+    public String encodeValue(Object value) throws IOException {
         String type;
         String text;
         if (value instanceof String v) { type = "string"; text = v; }
         else if (value instanceof Character v) { type = "char"; text = v.toString(); }
-        else if (value instanceof Boolean v) { type = "boolean"; text = v.toString(); }
+        else if (value instanceof Boolean v) { type = "boolean"; text = v ? "true" : "false"; }
         else if (value instanceof Byte v) { type = "byte"; text = v.toString(); }
         else if (value instanceof Short v) { type = "short"; text = v.toString(); }
         else if (value instanceof Integer v) { type = "int"; text = v.toString(); }
@@ -46,30 +42,53 @@ public final class CacheDbJsonCacheValueCodec implements CacheValueCodec<Object>
         else throw new IOException("Default JSON cache codec accepts finite scalar values only; register CacheDbCacheCodec for this cache");
         if (text.length() > maxChars) throw new IOException("JSON cache value exceeds character budget");
         CacheDbCacheKeys.unicode(text);
-        StringWriter result = new StringWriter(Math.min(maxChars, Math.max(32, text.length() + type.length() + 8)));
-        try (JsonGenerator json = factory.createGenerator(new LimitedWriter(result, maxChars))) {
-            json.writeStartArray();
-            json.writeString(type);
-            json.writeString(text);
-            json.writeEndArray();
-        }
-        return result.toString();
+        int estimated = Math.min(maxChars, Math.max(32, text.length() + type.length() + 8));
+        StringBuilder sb = new StringBuilder(estimated);
+        sb.append("[\"").append(type).append("\",\"");
+        appendEscaped(sb, text, maxChars);
+        sb.append("\"]");
+        if (sb.length() > maxChars) throw new IOException("JSON cache value exceeds character budget");
+        return sb.toString();
     }
 
-    @Override public Object decodeValue(String encoded) throws IOException {
-        if (encoded.length() > maxChars) throw new IOException("JSON cache value exceeds character budget");
-        try (JsonParser parser = factory.createParser(encoded)) {
-            expect(parser, JsonToken.START_ARRAY);
-            expect(parser, JsonToken.VALUE_STRING);
-            String type = parser.getText();
-            if (type.length() > 16) throw new IOException("Invalid JSON cache value tag length");
-            expect(parser, JsonToken.VALUE_STRING);
-            String text = parser.getText();
+    @Override
+    public Object decodeValue(String encoded) throws IOException {
+        if (encoded == null) throw new IOException("Invalid JSON cache value shape");
+        return decodeValue(encoded, 0);
+    }
+
+    /** Zero-substring offset decoder for {@code "1" + json} Spring Cache wire frames. */
+    Object decodeValue(String wire, int offset) throws IOException {
+        int len = wire.length();
+        int available = len - offset;
+        if (available < 0 || available > maxChars) {
+            throw new IOException("JSON cache value exceeds character budget");
+        }
+        try {
+            int[] pos = {skipWs(wire, offset, len)};
+            if (pos[0] >= len || wire.charAt(pos[0]) != '[') {
+                throw new IOException("Invalid JSON cache value shape");
+            }
+            pos[0] = skipWs(wire, pos[0] + 1, len);
+            String type = readJsonString(wire, pos, len, 16, true);
+            pos[0] = skipWs(wire, pos[0], len);
+            if (pos[0] >= len || wire.charAt(pos[0]) != ',') {
+                throw new IOException("Invalid JSON cache value shape");
+            }
+            pos[0] = skipWs(wire, pos[0] + 1, len);
+            String text = readJsonString(wire, pos, len, maxChars, false);
             CacheDbCacheKeys.unicode(text);
-            if (!type.equals("string") && text.length() > 2048)
+            if (!type.equals("string") && text.length() > 2048) {
                 throw new IOException("Scalar cache value exceeds numeric/identity budget");
-            expect(parser, JsonToken.END_ARRAY);
-            if (parser.nextToken() != null) throw new IOException("Trailing JSON cache content");
+            }
+            pos[0] = skipWs(wire, pos[0], len);
+            if (pos[0] >= len || wire.charAt(pos[0]) != ']') {
+                throw new IOException("Invalid JSON cache value shape");
+            }
+            pos[0] = skipWs(wire, pos[0] + 1, len);
+            if (pos[0] != len) {
+                throw new IOException("Trailing JSON cache content");
+            }
             return switch (type) {
                 case "string" -> text;
                 case "char" -> {
@@ -107,27 +126,141 @@ public final class CacheDbJsonCacheValueCodec implements CacheValueCodec<Object>
                 case "uuid" -> UUID.fromString(text);
                 default -> throw new IOException("Unknown JSON cache value tag");
             };
-        } catch (IllegalArgumentException invalid) { throw new IOException("Invalid scalar JSON cache value", invalid); }
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid scalar JSON cache value", invalid);
+        }
+    }
+
+    private static void appendEscaped(StringBuilder sb, String text, int maxChars) throws IOException {
+        int len = text.length();
+        int runStart = 0;
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c >= 0x20 && c != '"' && c != '\\') {
+                continue;
+            }
+            if (i > runStart) {
+                sb.append(text, runStart, i);
+            }
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    sb.append("\\u00");
+                    sb.append(HEX[(c >>> 4) & 0xF]);
+                    sb.append(HEX[c & 0xF]);
+                }
+            }
+            if (sb.length() > maxChars - 2) {
+                throw new IOException("JSON cache value exceeds character budget");
+            }
+            runStart = i + 1;
+        }
+        if (runStart < len) {
+            if (sb.length() + (len - runStart) > maxChars - 2) {
+                throw new IOException("JSON cache value exceeds character budget");
+            }
+            sb.append(text, runStart, len);
+        }
+    }
+
+    private static int skipWs(String s, int i, int len) {
+        while (i < len) {
+            char c = s.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') i++;
+            else break;
+        }
+        return i;
+    }
+
+    private static String readJsonString(String s, int[] posRef, int len, int maxDecoded, boolean isTag) throws IOException {
+        int i = posRef[0];
+        if (i >= len || s.charAt(i) != '"') {
+            throw new IOException("Invalid JSON cache value shape");
+        }
+        int start = ++i;
+        // Fast path: no backslash escapes — zero StringBuilder allocation.
+        while (i < len) {
+            char c = s.charAt(i);
+            if (c == '"') {
+                int decodedLen = i - start;
+                if (decodedLen > maxDecoded) {
+                    throw new IOException(isTag ? "Invalid JSON cache value tag length" : "JSON cache value exceeds character budget");
+                }
+                posRef[0] = i + 1;
+                return s.substring(start, i);
+            }
+            if (c == '\\') {
+                break;
+            }
+            if (c < 0x20) {
+                throw new IOException("Unescaped control character in JSON string");
+            }
+            i++;
+        }
+        if (i >= len) {
+            throw new IOException("Unterminated JSON string");
+        }
+        StringBuilder sb = new StringBuilder(Math.min(maxDecoded, Math.max(32, (i - start) + 16)));
+        sb.append(s, start, i);
+        while (i < len) {
+            char c = s.charAt(i++);
+            if (c == '"') {
+                if (sb.length() > maxDecoded) {
+                    throw new IOException(isTag ? "Invalid JSON cache value tag length" : "JSON cache value exceeds character budget");
+                }
+                posRef[0] = i;
+                return sb.toString();
+            }
+            if (c == '\\') {
+                if (i >= len) throw new IOException("Unterminated JSON escape");
+                char esc = s.charAt(i++);
+                switch (esc) {
+                    case '"' -> sb.append('"');
+                    case '\\' -> sb.append('\\');
+                    case '/' -> sb.append('/');
+                    case 'b' -> sb.append('\b');
+                    case 'f' -> sb.append('\f');
+                    case 'n' -> sb.append('\n');
+                    case 'r' -> sb.append('\r');
+                    case 't' -> sb.append('\t');
+                    case 'u' -> {
+                        if (i + 4 > len) throw new IOException("Truncated unicode escape in JSON string");
+                        int cp = (hexDigit(s.charAt(i)) << 12)
+                                | (hexDigit(s.charAt(i + 1)) << 8)
+                                | (hexDigit(s.charAt(i + 2)) << 4)
+                                | hexDigit(s.charAt(i + 3));
+                        i += 4;
+                        sb.append((char) cp);
+                    }
+                    default -> throw new IOException("Invalid JSON escape sequence");
+                }
+            } else if (c < 0x20) {
+                throw new IOException("Unescaped control character in JSON string");
+            } else {
+                sb.append(c);
+            }
+            if (sb.length() > maxDecoded) {
+                throw new IOException(isTag ? "Invalid JSON cache value tag length" : "JSON cache value exceeds character budget");
+            }
+        }
+        throw new IOException("Unterminated JSON string");
+    }
+
+    private static int hexDigit(char c) throws IOException {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        throw new IOException("Invalid hex digit in JSON unicode escape");
     }
 
     private static String numeric(String value) throws IOException {
         if (value.length() > 2048) throw new IOException("Numeric cache value exceeds budget");
         return value;
-    }
-    private static void expect(JsonParser parser, JsonToken token) throws IOException {
-        if (parser.nextToken() != token) throw new IOException("Invalid JSON cache value shape");
-    }
-    private static final class LimitedWriter extends Writer {
-        private final StringWriter delegate;
-        private final int limit;
-        private int count;
-        LimitedWriter(StringWriter delegate, int limit) { this.delegate = delegate; this.limit = limit; }
-        @Override public void write(char[] chars, int offset, int length) throws IOException {
-            if (length > limit - count) throw new IOException("JSON cache value exceeds character budget");
-            count += length;
-            delegate.write(chars, offset, length);
-        }
-        @Override public void flush() {}
-        @Override public void close() {}
     }
 }

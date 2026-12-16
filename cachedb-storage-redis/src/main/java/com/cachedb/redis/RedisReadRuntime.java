@@ -22,16 +22,28 @@ public final class RedisReadRuntime implements AutoCloseable {
         return coalescer.readSync(entityKey, tombstoneKey, needTtl);
     }
 
+    RedisBoundedPointRead.RawRead readSyncRaw(String entityKey, String tombstoneKey, boolean needTtl) {
+        return coalescer.readSyncRaw(entityKey, tombstoneKey, needTtl);
+    }
+
     public CompletableFuture<RedisPointRead> readAsync(String entityKey, String tombstoneKey, boolean needTtl) {
         return coalescer.readAsync(entityKey, tombstoneKey, needTtl);
+    }
+
+    CompletableFuture<RedisBoundedPointRead.RawRead> readAsyncRaw(String entityKey, String tombstoneKey, boolean needTtl) {
+        return coalescer.readAsyncRaw(entityKey, tombstoneKey, needTtl);
     }
 
     RedisReadCoalescer.AsyncBatchRead tryReadBatchAsync(java.util.List<RedisBoundedPointRead.KeyPair> keys) {
         return coalescer.tryReadBatchAsync(keys);
     }
 
+    RedisReadCoalescer.AsyncRawBatchRead tryReadBatchAsyncRaw(java.util.List<RedisBoundedPointRead.KeyPair> keys) {
+        return coalescer.tryReadBatchAsyncRaw(keys);
+    }
+
     /** Redis adapter: cancellation of delivery is not physical I/O completion. */
-    CompletableFuture<Void> physicalCompletion(CompletableFuture<RedisPointRead> read) {
+    CompletableFuture<Void> physicalCompletion(CompletableFuture<?> read) {
         return coalescer.physicalCompletion(read);
     }
 

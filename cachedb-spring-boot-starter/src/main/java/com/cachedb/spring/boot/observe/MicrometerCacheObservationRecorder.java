@@ -3,16 +3,20 @@ package com.reactor.cachedb.spring.boot.observe;
 import com.reactor.cachedb.core.observe.*;
 import io.micrometer.common.KeyValue;
 import io.micrometer.observation.*;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.*;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.concurrent.locks.ReentrantLock;
 
-/** Optional adapter using only the starter's existing Micrometer Observation dependency. */
+/**
+ * Optional adapter using only the starter's existing Micrometer Observation dependency.
+ * Uses a lock-free VarHandle state machine (NEW -> STARTING -> STARTED -> CLOSING -> CLOSED)
+ * so concurrent virtual threads never contend on striped locks or hold locks across user
+ * ObservationHandler callbacks.
+ */
 public final class MicrometerCacheObservationRecorder implements CacheObservationRecorder {
     private static final RuntimeException SANITIZED_FAILURE =
             new ObservationFailure();
-    private static final int LOCK_STRIPES = 128;
-    private static final int LOCK_MASK = LOCK_STRIPES - 1;
     private static final KeyValue DB_SYSTEM_REDIS = KeyValue.of("db.system", "redis");
     private static final KeyValue DB_SYSTEM_POSTGRESQL = KeyValue.of("db.system", "postgresql");
     private static final KeyValue DB_SYSTEM_MSSQL = KeyValue.of("db.system", "mssql");
@@ -64,17 +68,8 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
     private final ObservationRegistry registry;
     private final CacheObservationTagPolicy tags;
     private final LongAdder instrumentationFailures = new LongAdder();
-    private final ReentrantLock[] scopeLocks = buildScopeLocks();
     private final Map<String, KeyValue> entityTagMap;
     private final Map<String, KeyValue> routeTagMap;
-
-    private static ReentrantLock[] buildScopeLocks() {
-        ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
-        for (int i = 0; i < LOCK_STRIPES; i++) {
-            locks[i] = new ReentrantLock();
-        }
-        return locks;
-    }
 
     private KeyValue entityKeyValue(String entity) {
         if (entity == null || entity.length() > 128) return ENTITY_UNKNOWN;
@@ -157,87 +152,132 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
     }
 
     private final class MicrometerScope implements Scope {
-        private final ReentrantLock lock;
+        private static final int STATE_NEW = 0;
+        private static final int STATE_STARTING = 1;
+        private static final int STATE_STARTED = 2;
+        private static final int STATE_CLOSING = 3;
+        private static final int STATE_CLOSED = 4;
+
+        private static final VarHandle STATE_VH;
+        private static final VarHandle DEEPEST_TIER_VH;
+        private static final VarHandle OUTCOME_VH;
+        private static final VarHandle ERROR_REPORTED_VH;
+
+        static {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                STATE_VH = lookup.findVarHandle(MicrometerScope.class, "state", int.class);
+                DEEPEST_TIER_VH = lookup.findVarHandle(MicrometerScope.class, "deepestTier", Tier.class);
+                OUTCOME_VH = lookup.findVarHandle(MicrometerScope.class, "outcome", Outcome.class);
+                ERROR_REPORTED_VH = lookup.findVarHandle(MicrometerScope.class, "errorReported", boolean.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
         private final CacheMicrometerObservationContext context;
-        private Observation observation;
-        private boolean started, closed;
-        private KeyValue dbSystemTag = DB_SYSTEM_REDIS;
-        private KeyValue entityTag = ENTITY_UNKNOWN;
-        private KeyValue routeTag;
-        private Outcome outcome;
-        private Tier deepestTier;
+        private volatile Observation observation;
+        private volatile int state = STATE_NEW;
+        private volatile KeyValue dbSystemTag = DB_SYSTEM_REDIS;
+        private volatile KeyValue entityTag = ENTITY_UNKNOWN;
+        private volatile KeyValue routeTag;
+        private volatile Outcome outcome;
+        private volatile Tier deepestTier;
+        private volatile boolean errorReported;
 
         MicrometerScope(CacheOperation operation) {
-            this.lock = scopeLocks[System.identityHashCode(this) & LOCK_MASK];
             this.context = new CacheMicrometerObservationContext(operation);
         }
+
         @Override public void entity(String entity) {
-            lock.lock(); try { if (!closed && !started) entityTag = entityKeyValue(entity); } finally { lock.unlock(); }
+            if (state == STATE_NEW) {
+                entityTag = entityKeyValue(entity);
+            }
         }
+
         @Override public void route(String route) {
-            lock.lock();
-            try {
-                if (!closed && !started) {
-                    KeyValue kv = routeKeyValue(route);
-                    if (kv != null) routeTag = kv;
-                }
-            } finally { lock.unlock(); }
+            if (state == STATE_NEW) {
+                KeyValue kv = routeKeyValue(route);
+                if (kv != null) routeTag = kv;
+            }
         }
+
         @Override public void databaseSystem(String system) {
-            lock.lock();
-            try {
-                if (!closed) {
-                    String normalized = CacheObservationTagPolicy.databaseSystem(system);
-                    dbSystemTag = dbSystemKeyValue(normalized);
-                    if (started) context.addLowCardinalityKeyValue(dbSystemTag);
-                }
-            } finally { lock.unlock(); }
+            if (state >= STATE_CLOSING) return;
+            String normalized = CacheObservationTagPolicy.databaseSystem(system);
+            KeyValue kv = dbSystemKeyValue(normalized);
+            dbSystemTag = kv;
+            if (state == STATE_STARTED) {
+                context.addLowCardinalityKeyValue(kv);
+            }
         }
+
         @Override public void tier(Tier tier) {
             Objects.requireNonNull(tier, "tier");
-            lock.lock();
-            try {
-                if (!closed && (deepestTier == null || tier.ordinal() > deepestTier.ordinal())) {
-                    deepestTier = tier;
-                    if (started) context.addLowCardinalityKeyValue(TIER_TAGS[tier.ordinal()]);
+            while (state < STATE_CLOSING) {
+                Tier current = deepestTier;
+                if (current != null && tier.ordinal() <= current.ordinal()) {
+                    return;
                 }
-            } finally { lock.unlock(); }
+                if (DEEPEST_TIER_VH.compareAndSet(this, current, tier)) {
+                    if (state == STATE_STARTED) {
+                        context.addLowCardinalityKeyValue(TIER_TAGS[tier.ordinal()]);
+                    }
+                    return;
+                }
+            }
         }
+
         @Override public void outcome(Outcome value) {
             Objects.requireNonNull(value, "outcome");
-            lock.lock();
-            try {
-                if (!closed && outcome != Outcome.ERROR) {
-                    outcome = value;
-                    if (started) context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
+            while (state < STATE_CLOSING) {
+                Outcome current = outcome;
+                if (current == Outcome.ERROR) return;
+                if (OUTCOME_VH.compareAndSet(this, current, value)) {
+                    if (state == STATE_STARTED) {
+                        context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
+                    }
+                    return;
                 }
-            } finally { lock.unlock(); }
+            }
         }
+
         @Override public void outcomeIfAbsent(Outcome value) {
             Objects.requireNonNull(value, "outcome");
-            lock.lock();
-            try {
-                if (!closed && outcome == null) {
-                    outcome = value;
-                    if (started) context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
+            if (state < STATE_CLOSING && OUTCOME_VH.compareAndSet(this, null, value)) {
+                if (state == STATE_STARTED) {
+                    context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
                 }
-            } finally { lock.unlock(); }
+            }
         }
+
         @Override public void error(Throwable failure) {
             Objects.requireNonNull(failure, "failure");
-            lock.lock();
             try {
-                if (closed || outcome == Outcome.ERROR) return;
-                outcome = Outcome.ERROR;
-                if (started) {
-                    context.addLowCardinalityKeyValue(OUTCOME_TAGS[Outcome.ERROR.ordinal()]);
-                    observation.error(SANITIZED_FAILURE);
-                } else {
-                    context.setError(SANITIZED_FAILURE);
+                while (state < STATE_CLOSING) {
+                    Outcome current = outcome;
+                    if (current == Outcome.ERROR) return;
+                    if (OUTCOME_VH.compareAndSet(this, current, Outcome.ERROR)) {
+                        if (state == STATE_STARTED) {
+                            context.addLowCardinalityKeyValue(OUTCOME_TAGS[Outcome.ERROR.ordinal()]);
+                            reportErrorOnce(observation);
+                        } else {
+                            context.setError(SANITIZED_FAILURE);
+                        }
+                        return;
+                    }
                 }
-            } catch (RuntimeException instrumentationFailure) { instrumentationFailures.increment(); }
-            finally { lock.unlock(); }
+            } catch (RuntimeException instrumentationFailure) {
+                instrumentationFailures.increment();
+            }
         }
+
+        private void reportErrorOnce(Observation obs) {
+            if (obs != null && ERROR_REPORTED_VH.compareAndSet(this, false, true)) {
+                obs.error(SANITIZED_FAILURE);
+            }
+        }
+
         @Override public void originLinks(List<CacheSpanLink> links) {
             Objects.requireNonNull(links, "links");
             if (links.size() > CacheTraceparent.MAX_LINKS) throw new IllegalArgumentException("At most 32 origin links");
@@ -246,68 +286,118 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                 if (bounded.size() == CacheTraceparent.MAX_LINKS) throw new IllegalArgumentException("At most 32 origin links");
                 bounded.add(Objects.requireNonNull(link, "link"));
             }
-            lock.lock();
-            try {
-                if (closed || started) throw new IllegalStateException("Set origins before binding the operation");
-                if (context.operation() != CacheOperation.FLUSH_BATCH && !links.isEmpty())
-                    throw new IllegalArgumentException("Origin links belong to a flush-batch observation");
-                context.originLinks(bounded);
-            } finally { lock.unlock(); }
+            if (state != STATE_NEW) throw new IllegalStateException("Set origins before binding the operation");
+            if (context.operation() != CacheOperation.FLUSH_BATCH && !links.isEmpty())
+                throw new IllegalArgumentException("Origin links belong to a flush-batch observation");
+            context.originLinks(bounded);
+            if (state != STATE_NEW) throw new IllegalStateException("Set origins before binding the operation");
         }
+
         private void flushInitialTags() {
             context.addLowCardinalityKeyValue(dbSystemTag);
             context.addLowCardinalityKeyValue(entityTag);
             context.addLowCardinalityKeyValue(OPERATION_TAGS[context.operation().ordinal()]);
-            if (routeTag != null) context.addLowCardinalityKeyValue(routeTag);
-            if (deepestTier != null) context.addLowCardinalityKeyValue(TIER_TAGS[deepestTier.ordinal()]);
-            if (outcome != null) context.addLowCardinalityKeyValue(OUTCOME_TAGS[outcome.ordinal()]);
+            KeyValue route = routeTag;
+            if (route != null) context.addLowCardinalityKeyValue(route);
+            Tier tier = deepestTier;
+            if (tier != null) context.addLowCardinalityKeyValue(TIER_TAGS[tier.ordinal()]);
+            Outcome out = outcome;
+            if (out != null) context.addLowCardinalityKeyValue(OUTCOME_TAGS[out.ordinal()]);
         }
-        private void ensureStarted() {
-            if (started || closed) return;
-            flushInitialTags();
-            observation = Observation.createNotStarted("cachedb.operation", () -> context, registry);
-            if (context.operation() == CacheOperation.FLUSH_BATCH) observation.parentObservation(null);
-            started = true;
-            try {
-                observation.start();
-                if (context.getError() != null) observation.error(SANITIZED_FAILURE);
-            } catch (RuntimeException failure) {
-                closed = true;
-                try { observation.stop(); } catch (RuntimeException ignored) { instrumentationFailures.increment(); }
-                throw failure;
+
+        private boolean ensureStarted() {
+            while (true) {
+                int s = state;
+                if (s == STATE_STARTED) return true;
+                if (s >= STATE_CLOSING) return false;
+                if (s == STATE_STARTING) {
+                    Thread.onSpinWait();
+                    continue;
+                }
+                if (STATE_VH.compareAndSet(this, STATE_NEW, STATE_STARTING)) {
+                    flushInitialTags();
+                    Observation created = Observation.createNotStarted("cachedb.operation", () -> context, registry);
+                    if (context.operation() == CacheOperation.FLUSH_BATCH) created.parentObservation(null);
+                    this.observation = created;
+                    try {
+                        created.start();
+                        if (context.getError() != null || outcome == Outcome.ERROR) {
+                            reportErrorOnce(created);
+                        }
+                    } catch (RuntimeException failure) {
+                        state = STATE_CLOSED;
+                        try { created.stop(); } catch (RuntimeException ignored) { instrumentationFailures.increment(); }
+                        throw failure;
+                    }
+                    state = STATE_STARTED;
+                    // Re-sync any tags updated concurrently while in STATE_STARTING.
+                    context.addLowCardinalityKeyValue(dbSystemTag);
+                    Tier t = deepestTier;
+                    if (t != null) context.addLowCardinalityKeyValue(TIER_TAGS[t.ordinal()]);
+                    Outcome o = outcome;
+                    if (o != null) {
+                        context.addLowCardinalityKeyValue(OUTCOME_TAGS[o.ordinal()]);
+                        if (o == Outcome.ERROR) reportErrorOnce(created);
+                    }
+                    return true;
+                }
             }
         }
+
         @Override public Binding makeCurrent() {
-            lock.lock();
             Observation.Scope previous = registry.getCurrentObservationScope();
             try {
-                if (closed) return NoOpCacheObservationRecorder.BINDING;
-                ensureStarted();
-                Observation.Scope nativeScope = observation.openScope();
+                if (!ensureStarted()) return NoOpCacheObservationRecorder.BINDING;
+                Observation obs = this.observation;
+                if (obs == null || state >= STATE_CLOSING) return NoOpCacheObservationRecorder.BINDING;
+                Observation.Scope nativeScope = obs.openScope();
                 return new ScopeBinding(registry, instrumentationFailures, previous, nativeScope, Thread.currentThread());
             } catch (RuntimeException instrumentationFailure) {
                 instrumentationFailures.increment();
                 registry.setCurrentObservationScope(previous);
-                boolean stop = !closed && observation != null;
-                closed = true;
-                if (stop) {
-                    try { observation.stop(); } catch (RuntimeException ignored) { instrumentationFailures.increment(); }
+                Observation obs = this.observation;
+                if (obs != null && STATE_VH.compareAndSet(this, STATE_STARTED, STATE_CLOSING)) {
+                    try { obs.stop(); } catch (RuntimeException ignored) { instrumentationFailures.increment(); }
+                    finally { state = STATE_CLOSED; }
                 }
                 return NoOpCacheObservationRecorder.BINDING;
-            } finally { lock.unlock(); }
+            }
         }
+
         @Override public void close() {
-            lock.lock();
             try {
-                if (closed) return;
-                if (outcome == null) {
-                    outcome = Outcome.HIT;
-                    if (started) context.addLowCardinalityKeyValue(OUTCOME_TAGS[Outcome.HIT.ordinal()]);
+                if (state >= STATE_CLOSING) return;
+                OUTCOME_VH.compareAndSet(this, null, Outcome.HIT);
+                if (!ensureStarted()) return;
+                while (true) {
+                    int s = state;
+                    if (s >= STATE_CLOSING) return;
+                    if (s == STATE_STARTING) {
+                        Thread.onSpinWait();
+                        continue;
+                    }
+                    if (STATE_VH.compareAndSet(this, STATE_STARTED, STATE_CLOSING)) {
+                        try {
+                            Observation obs = this.observation;
+                            // Flush final tags before stopping so any late tier/outcome/dbSystem update is captured.
+                            context.addLowCardinalityKeyValue(dbSystemTag);
+                            Tier t = deepestTier;
+                            if (t != null) context.addLowCardinalityKeyValue(TIER_TAGS[t.ordinal()]);
+                            Outcome o = outcome;
+                            if (o != null) {
+                                context.addLowCardinalityKeyValue(OUTCOME_TAGS[o.ordinal()]);
+                                if (o == Outcome.ERROR) reportErrorOnce(obs);
+                            }
+                            if (obs != null) obs.stop();
+                        } finally {
+                            state = STATE_CLOSED;
+                        }
+                        return;
+                    }
                 }
-                try { ensureStarted(); } finally { closed = true; }
-                observation.stop();
-            } catch (RuntimeException instrumentationFailure) { instrumentationFailures.increment(); }
-            finally { lock.unlock(); }
+            } catch (RuntimeException instrumentationFailure) {
+                instrumentationFailures.increment();
+            }
         }
     }
 }

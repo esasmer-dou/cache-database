@@ -17,23 +17,69 @@ local active=redis.call('GET',KEYS[1])
 if not active then return {} end
 local gen,at=string.match(active,'^([^:]+):(%d+)$')
 if not gen then return redis.error_reply('Invalid snapshot marker') end
+local dataKey=ARGV[1]..':data:'..gen
+local timesKey=ARGV[1]..':times:'..gen
 local content=redis.call('GET',ARGV[1]..':format:'..gen) == 'content'
+local contentPrefix=ARGV[1]..':content:'
+local maxBytes=tonumber(ARGV[2])
 local result={gen,at}
 local bytes=0
-for i=3,#ARGV do
-  local value=redis.call('HGET',ARGV[1]..':data:'..gen,ARGV[i])
+if #ARGV == 3 then
+  local id=ARGV[3]
+  local value=redis.call('HGET',dataKey,id)
   local state='ABSENT_IN_GENERATION'
   if value then
-    if content then value=redis.call('GET',ARGV[1]..':content:'..value) end
+    if content then value=redis.call('GET',contentPrefix..value) end
     if not value then return redis.error_reply('Snapshot content expired') end
     state='FOUND'
-    bytes=bytes+string.len(value)
-    if bytes > tonumber(ARGV[2]) then return redis.error_reply('Snapshot page byte budget exceeded; use fewer IDs') end
+    bytes=string.len(value)
+    if bytes > maxBytes then return redis.error_reply('Snapshot page byte budget exceeded; use fewer IDs') end
   end
-  table.insert(result,ARGV[i])
-  table.insert(result,state)
-  table.insert(result,redis.call('HGET',ARGV[1]..':times:'..gen,ARGV[i]) or at)
-  table.insert(result,value or '')
+  result[3]=id
+  result[4]=state
+  result[5]=redis.call('HGET',timesKey,id) or at
+  result[6]=value or ''
+  return result
+end
+local out=3
+local total=#ARGV
+for chunkStart=3,total,64 do
+  local chunkEnd=math.min(total,chunkStart+63)
+  local rawVals=redis.call('HMGET',dataKey,unpack(ARGV,chunkStart,chunkEnd))
+  local rawTimes=redis.call('HMGET',timesKey,unpack(ARGV,chunkStart,chunkEnd))
+  local resolvedVals=rawVals
+  if content then
+    local cKeys={}
+    local cPos={}
+    for j=1,#rawVals do
+      if rawVals[j] then
+        cKeys[#cKeys+1]=contentPrefix..rawVals[j]
+        cPos[#cPos+1]=j
+      end
+    end
+    if #cKeys > 0 then
+      local fetched=redis.call('MGET',unpack(cKeys))
+      for k=1,#cPos do
+        if not fetched[k] then return redis.error_reply('Snapshot content expired') end
+        resolvedVals[cPos[k]]=fetched[k]
+      end
+    end
+  end
+  for j=1,(chunkEnd-chunkStart+1) do
+    local id=ARGV[chunkStart+j-1]
+    local value=resolvedVals[j]
+    local state='ABSENT_IN_GENERATION'
+    if value then
+      state='FOUND'
+      bytes=bytes+string.len(value)
+      if bytes > maxBytes then return redis.error_reply('Snapshot page byte budget exceeded; use fewer IDs') end
+    end
+    result[out]=id
+    result[out+1]=state
+    result[out+2]=rawTimes[j] or at
+    result[out+3]=value or ''
+    out=out+4
+  end
 end
 return result
 """;
@@ -57,36 +103,75 @@ if ARGV[3] ~= '' then
     return redis.error_reply('Snapshot cursor score changed') end
   start=rank+1
 end
-local ids=redis.call('ZRANGE',key,start,start+tonumber(ARGV[6]))
+local limit=tonumber(ARGV[6])
+local maxBytes=tonumber(ARGV[7])
+local maxScore=(ARGV[10] and ARGV[10] ~= '+inf') and tonumber(ARGV[10]) or nil
+local raw=redis.call('ZRANGE',key,start,start+limit,'WITHSCORES')
 local result={gen,at,revision}
-local content=nil
-  local bytes=0
-  for i,id in ipairs(ids) do
-    local rowScore=redis.call('ZSCORE',key,id)
-    if ARGV[10] and ARGV[10] ~= '+inf' and tonumber(rowScore) > tonumber(ARGV[10]) then break end
-    if i > tonumber(ARGV[6]) then
-      table.insert(result,id)
-      table.insert(result,at)
-      table.insert(result,'')
-      table.insert(result,'0')
-    else
-  local value=redis.call('HGET',ARGV[1]..':data:'..gen,id)
-  if not value then return redis.error_reply('Snapshot index/payload mismatch') end
-  if content == nil then content=redis.call('GET',ARGV[1]..':format:'..gen) == 'content' end
-  if content then
-    value=redis.call('GET',ARGV[1]..':content:'..value)
-    if not value then return redis.error_reply('Snapshot content expired') end
+if #raw == 0 then return result end
+local pageIds={}
+local pageScores={}
+local lookaheadId=nil
+local idx=0
+for r=1,#raw,2 do
+  local id=raw[r]
+  local rowScore=raw[r+1]
+  if maxScore and tonumber(rowScore) > maxScore then break end
+  idx=idx+1
+  if idx > limit then
+    lookaheadId=id
+    break
   end
-  table.insert(result,id)
-    bytes=bytes+string.len(value)
-    if bytes > tonumber(ARGV[7]) then return redis.error_reply('Snapshot page byte budget exceeded; use a smaller window') end
-  table.insert(result,redis.call('HGET',ARGV[1]..':times:'..gen,id) or at)
-  table.insert(result,value)
-  table.insert(result,rowScore)
+  pageIds[idx]=id
+  pageScores[idx]=rowScore
+end
+local count=#pageIds
+local out=4
+if count > 0 then
+  local dataKey=ARGV[1]..':data:'..gen
+  local timesKey=ARGV[1]..':times:'..gen
+  local content=redis.call('GET',ARGV[1]..':format:'..gen) == 'content'
+  local contentPrefix=ARGV[1]..':content:'
+  local bytes=0
+  for cStart=1,count,64 do
+    local cEnd=math.min(count,cStart+63)
+    local rawVals=redis.call('HMGET',dataKey,unpack(pageIds,cStart,cEnd))
+    local rawTimes=redis.call('HMGET',timesKey,unpack(pageIds,cStart,cEnd))
+    local resolvedVals=rawVals
+    for j=1,#rawVals do
+      if not rawVals[j] then return redis.error_reply('Snapshot index/payload mismatch') end
     end
+    if content then
+      local cKeys={}
+      for j=1,#rawVals do cKeys[j]=contentPrefix..rawVals[j] end
+      local fetched=redis.call('MGET',unpack(cKeys))
+      for j=1,#fetched do
+        if not fetched[j] then return redis.error_reply('Snapshot content expired') end
+        resolvedVals[j]=fetched[j]
+      end
+    end
+    for j=1,(cEnd-cStart+1) do
+      local value=resolvedVals[j]
+      bytes=bytes+string.len(value)
+      if bytes > maxBytes then return redis.error_reply('Snapshot page byte budget exceeded; use a smaller window') end
+      local pos=cStart+j-1
+      result[out]=pageIds[pos]
+      result[out+1]=rawTimes[j] or at
+      result[out+2]=value
+      result[out+3]=pageScores[pos]
+      out=out+4
+    end
+  end
+end
+if lookaheadId then
+  result[out]=lookaheadId
+  result[out+1]=at
+  result[out+2]=''
+  result[out+3]='0'
 end
 return result
 """;
+    private static final String SINGLE_POINT_MAX_BUDGET = Long.toString(Integer.MAX_VALUE - 8L);
     private final RedisClientOperations redis;
     private final String prefix;
     private final boolean indexed;
@@ -165,9 +250,25 @@ return result
 
     @Override
     public SnapshotLookup<String> lookupRaw(String id) {
-        // 0.13 point reads can return a single large root; the 4 MiB cap is for windows/multi-ID
-        // reads.
-        return lookupRawAll(List.of(id), Integer.MAX_VALUE - 8L).get(id);
+        if (id == null || id.isBlank() || id.length() > 512 || id.indexOf('\n') >= 0) {
+            throw new IllegalArgumentException("Invalid snapshot root id");
+        }
+        // Zero-collection single-ID fast path (0.13 point reads allow one large root).
+        List<?> reply = (List<?>) redis.eval(
+                MULTI_POINT, List.of(prefix + ":active"), List.of(prefix, SINGLE_POINT_MAX_BUDGET, id));
+        if (reply.isEmpty()) {
+            return new SnapshotLookup<>(
+                    id, SnapshotStatus.SNAPSHOT_UNAVAILABLE, List.of(), null, 0, 0, null);
+        }
+        String generation = (String) reply.get(0);
+        if (!validGeneration(generation) || reply.size() != 6) {
+            throw new IllegalArgumentException("Invalid snapshot generation marker");
+        }
+        long at = Long.parseLong((String) reply.get(4));
+        return "FOUND".equals(reply.get(3))
+                ? describe(new SnapshotValue(id, (String) reply.get(5), at, generation))
+                : new SnapshotLookup<>(
+                        id, SnapshotStatus.ABSENT_IN_GENERATION, List.of(), null, at, age(at), generation);
     }
 
     @Override

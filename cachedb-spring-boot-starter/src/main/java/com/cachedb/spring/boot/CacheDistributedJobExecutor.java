@@ -84,6 +84,11 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     private final ExecutorService streamWorkers;
     private volatile ScheduledExecutorService heartbeatExecutor;
     private final Map<String, CacheDistributedJobHandler<?>> handlers;
+    private final XReadGroupParams readGroupParams;
+    private final XAutoClaimParams autoClaimParams = XAutoClaimParams.xAutoClaimParams().count(8);
+    private final redis.clients.jedis.params.XClaimParams heartbeatClaimParams = redis.clients.jedis.params.XClaimParams.xClaimParams();
+    private final Map<String, StreamEntryID> pollStreamMap;
+    private final long claimIntervalNanos;
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     public CacheDistributedJobExecutor(
@@ -149,6 +154,9 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         this.claimIdleMillis = Math.max(1_000L, properties.getClaimIdleMillis());
         this.pollBlockMillis = Math.max(100, properties.getPollBlockMillis());
         this.retryBackoffMillis = Math.max(0L, properties.getRetryBackoffMillis());
+        this.readGroupParams = XReadGroupParams.xReadGroupParams().count(1).block(pollBlockMillis);
+        this.pollStreamMap = Map.of(streamKey, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY);
+        this.claimIntervalNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(500L, claimIdleMillis / 3L));
         int workers = Math.max(1, properties.getWorkerThreads());
         this.workerCount = workers;
         this.handlers = handlerMap(handlers);
@@ -316,22 +324,27 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     }
 
     private void workerLoop() {
+        long nextClaimAtNanos = 0L;
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
-                List<StreamEntry> claimed = claimAbandoned();
-                if (!claimed.isEmpty()) {
-                    claimed.forEach(this::processEntry);
-                    continue;
+                long now = System.nanoTime();
+                if (now >= nextClaimAtNanos) {
+                    List<StreamEntry> claimed = claimAbandoned();
+                    if (!claimed.isEmpty()) {
+                        claimed.forEach(this::processEntry);
+                        // Re-check immediately only if a full claim page was returned.
+                        nextClaimAtNanos = claimed.size() >= 8 ? 0L : System.nanoTime() + claimIntervalNanos;
+                        continue;
+                    }
+                    nextClaimAtNanos = now + claimIntervalNanos;
                 }
                 var streams =
                         jedis.commands()
                                 .xreadGroup(
                                         consumerGroup,
                                         ownerInstanceId,
-                                        XReadGroupParams.xReadGroupParams()
-                                                .count(1)
-                                                .block(pollBlockMillis),
-                                        Map.of(streamKey, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY));
+                                        readGroupParams,
+                                        pollStreamMap);
                 if (streams == null) {
                     continue;
                 }
@@ -355,7 +368,7 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                                 ownerInstanceId,
                                 claimIdleMillis,
                                 StreamEntryID.MINIMUM_ID,
-                                XAutoClaimParams.xAutoClaimParams().count(8));
+                                autoClaimParams);
         return claimed == null || claimed.getValue() == null ? List.of() : claimed.getValue();
     }
 
@@ -374,8 +387,13 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                     1);
             return;
         }
-        Optional<CacheDistributedJobSnapshot> existing = find(jobId);
-        if (existing.isPresent() && isTerminal(existing.get().status())) {
+        // Single HGETALL replaces duplicate find(jobId) + hgetAll(key(jobId)) and skips JsonNode parsing.
+        Map<String, String> storedFields = jedis.commands().hgetAll(key(jobId));
+        if (storedFields == null) {
+            storedFields = Map.of();
+        }
+        String existingStatus = storedFields.get("status");
+        if (existingStatus != null && isTerminalStatusName(existingStatus)) {
             acknowledge(entry);
             return;
         }
@@ -387,10 +405,10 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                     route,
                     "MissingHandler",
                     "No handler is registered for route=" + route,
-                    1);
+                    1,
+                    storedFields);
             return;
         }
-        Map<String, String> storedFields = jedis.commands().hgetAll(key(jobId));
         int attempt = parseInt(storedFields.get("attempt"), 0) + 1;
         long submittedAt =
                 parseLong(storedFields.get("submittedAtEpochMillis"), Instant.now().toEpochMilli());
@@ -414,6 +432,8 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                     execute(handler, payloadJson, new RedisJobContext(jobId, route, attempt));
             String resultJson = writeJson(result);
             requireResultSize(resultJson);
+            // Existing checkpointJson field is preserved in Redis without an extra HGET RTT,
+            // and store() never reads snapshot.result(), so skip dead objectMapper.readTree().
             store(
                     new CacheDistributedJobSnapshot(
                             jobId,
@@ -423,12 +443,12 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                             submittedAt,
                             startedAt,
                             Instant.now().toEpochMilli(),
-                            objectMapper.readTree(resultJson),
+                            null,
                             null),
                     resultJson,
                     payloadJson,
                     attempt,
-                    currentCheckpoint(jobId));
+                    null);
             acknowledge(entry);
         } catch (RuntimeException | JsonProcessingException exception) {
             if (attempt < defaultMaxAttempts && running.get()) {
@@ -455,7 +475,7 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                         null,
                         payloadJson,
                         attempt,
-                        currentCheckpoint(jobId));
+                        null);
                 sleep(retryBackoffMillis);
             } else {
                 terminalFailure(
@@ -479,21 +499,35 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         return heartbeatExecutor().scheduleAtFixedRate(
                 () -> {
                     try {
-                        jedis.commands()
-                                .xclaimJustId(
+                        String jobKey = key(jobId);
+                        String nowStr = Long.toString(Instant.now().toEpochMilli());
+                        var pipe = tryPipeline();
+                        if (pipe != null) {
+                            try (pipe) {
+                                pipe.xclaimJustId(
                                         streamKey,
                                         consumerGroup,
                                         ownerInstanceId,
                                         0L,
-                                        redis.clients.jedis.params.XClaimParams.xClaimParams(),
+                                        heartbeatClaimParams,
                                         entry.getID());
-                        jedis.commands()
-                                .hset(
-                                        key(jobId),
-                                        Map.of(
-                                                "heartbeatAtEpochMillis",
-                                                Long.toString(Instant.now().toEpochMilli())));
-                        jedis.commands().expire(key(jobId), statusTtlSeconds);
+                                pipe.hset(jobKey, "heartbeatAtEpochMillis", nowStr);
+                                pipe.expire(jobKey, statusTtlSeconds);
+                                pipe.sync();
+                            }
+                        } else {
+                            jedis.commands()
+                                    .xclaimJustId(
+                                            streamKey,
+                                            consumerGroup,
+                                            ownerInstanceId,
+                                            0L,
+                                            heartbeatClaimParams,
+                                            entry.getID());
+                            jedis.commands()
+                                    .hset(jobKey, Map.of("heartbeatAtEpochMillis", nowStr));
+                            jedis.commands().expire(jobKey, statusTtlSeconds);
+                        }
                     } catch (RuntimeException exception) {
                         LOGGER.warn(
                                 "Could not renew distributed job heartbeat for jobId={}",
@@ -514,8 +548,20 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
             String message,
             int attempt) {
         String safeJobId = jobId == null ? "unknown-" + entry.getID() : jobId;
-        String safeRoute = route == null ? "unknown" : route;
         Map<String, String> stored = jedis.commands().hgetAll(key(safeJobId));
+        terminalFailure(entry, jobId, route, errorType, message, attempt, stored == null ? Map.of() : stored);
+    }
+
+    private void terminalFailure(
+            StreamEntry entry,
+            String jobId,
+            String route,
+            String errorType,
+            String message,
+            int attempt,
+            Map<String, String> stored) {
+        String safeJobId = jobId == null ? "unknown-" + entry.getID() : jobId;
+        String safeRoute = route == null ? "unknown" : route;
         long submittedAt =
                 parseLong(stored.get("submittedAtEpochMillis"), Instant.now().toEpochMilli());
         store(
@@ -537,8 +583,25 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     }
 
     private void acknowledge(StreamEntry entry) {
+        var pipe = tryPipeline();
+        if (pipe != null) {
+            try (pipe) {
+                pipe.xack(streamKey, consumerGroup, entry.getID());
+                pipe.xdel(streamKey, entry.getID());
+                pipe.sync();
+                return;
+            }
+        }
         jedis.commands().xack(streamKey, consumerGroup, entry.getID());
         jedis.commands().xdel(streamKey, entry.getID());
+    }
+
+    private redis.clients.jedis.AbstractPipeline tryPipeline() {
+        try {
+            return jedis.pipeline();
+        } catch (UnsupportedOperationException fallback) {
+            return null;
+        }
     }
 
     private void runLocal(CacheDistributedJobSnapshot queued, Supplier<?> operation) {
@@ -570,13 +633,13 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                             queued.submittedAtEpochMillis(),
                             startedAt,
                             Instant.now().toEpochMilli(),
-                            objectMapper.readTree(resultJson),
+                            null,
                             null),
                     resultJson,
                     null,
                     1,
                     null);
-        } catch (RuntimeException | JsonProcessingException exception) {
+        } catch (RuntimeException exception) {
             LOGGER.error(
                     "Node-local job {} failed for route {}",
                     queued.jobId(),
@@ -626,6 +689,16 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
             fields.put("errorMessage", snapshot.error().message());
         }
         String redisKey = key(snapshot.jobId());
+        var pipe = tryPipeline();
+        if (pipe != null) {
+            try (pipe) {
+                pipe.hdel(redisKey, "resultJson", "errorType", "errorMessage");
+                pipe.hset(redisKey, fields);
+                pipe.expire(redisKey, statusTtlSeconds);
+                pipe.sync();
+                return;
+            }
+        }
         jedis.commands().hdel(redisKey, "resultJson", "errorType", "errorMessage");
         jedis.commands().hset(redisKey, fields);
         jedis.commands().expire(redisKey, statusTtlSeconds);
@@ -729,7 +802,7 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     }
 
     private void requireResultSize(String resultJson) {
-        if (resultJson.getBytes(StandardCharsets.UTF_8).length > maxResultBytes) {
+        if (com.reactor.cachedb.core.codec.Utf8Length.of(resultJson) > maxResultBytes) {
             throw new IllegalStateException(
                     "Job result exceeds configured maxResultBytes=" + maxResultBytes);
         }
@@ -787,6 +860,10 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
 
     private String key(String jobId) {
         return keyPrefix + ":job:" + jobId;
+    }
+
+    private static boolean isTerminalStatusName(String status) {
+        return "COMPLETED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status);
     }
 
     private static boolean isTerminal(CacheDistributedJobState state) {
@@ -882,8 +959,18 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         @Override
         public void checkpoint(Object value) {
             String json = writeJson(value);
-            jedis.commands().hset(key(jobId), Map.of("checkpointJson", json));
-            jedis.commands().expire(key(jobId), statusTtlSeconds);
+            String jobKey = key(jobId);
+            var pipe = tryPipeline();
+            if (pipe != null) {
+                try (pipe) {
+                    pipe.hset(jobKey, "checkpointJson", json);
+                    pipe.expire(jobKey, statusTtlSeconds);
+                    pipe.sync();
+                    return;
+                }
+            }
+            jedis.commands().hset(jobKey, Map.of("checkpointJson", json));
+            jedis.commands().expire(jobKey, statusTtlSeconds);
         }
     }
 }

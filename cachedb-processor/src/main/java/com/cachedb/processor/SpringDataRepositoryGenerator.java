@@ -83,6 +83,7 @@ final class SpringDataRepositoryGenerator {
         String impl = repository.getSimpleName() + "CacheDbImplementation";
         String config = repository.getSimpleName() + "CacheDbConfiguration";
         var methods = new ArrayList<Method>();
+        var constants = new StringBuilder();
         var seen = new HashSet<String>();
         var crud = new HashSet<String>();
         for (var member : env.getElementUtils().getAllMembers((TypeElement) declared.asElement())) {
@@ -98,7 +99,7 @@ final class SpringDataRepositoryGenerator {
             if (!seen.add(signature) || crud.contains(signature)) continue;
             require(method, methods.size() < 256, "At most 256 derived methods per repository");
             methods.add(new Method(method, type, derive(method, type, entityType, fields, prefixes, usesPrefix,
-                    repository.getQualifiedName() + "#" + signature)));
+                    repository.getQualifiedName() + "#" + signature, methods.size(), constants)));
         }
         var annotation = repository.getAnnotation(CacheRepository.class);
         String bean = annotation.springBeanName().isBlank() ? repository.getQualifiedName().toString() : annotation.springBeanName();
@@ -112,18 +113,19 @@ final class SpringDataRepositoryGenerator {
         var out = new StringBuilder("package " + pkg + ";\n\npublic final class " + impl
                 + " extends com.reactor.cachedb.spring.data.AbstractCacheDbSpringDataRepository<" + entityType + ", " + idType
                 + "> implements " + repository.getQualifiedName() + " {\n");
-        out.append("  public ").append(impl).append("(com.reactor.cachedb.core.api.CacheSession session) { this(session, false); }\n")
-                .append("  public ").append(impl).append("(com.reactor.cachedb.core.api.CacheSession session, boolean prefixIndexesEnabled) {\n")
-                .append("    super(").append(usesPrefix[0] ? "requirePrefixIndexes(session, prefixIndexesEnabled)" : "session")
-                .append(", ").append(binding).append(".METADATA, ").append(binding).append(".CODEC, java.util.Map.ofEntries(\n");
+        out.append("  private static final java.util.Map<String, String> PROPERTIES = java.util.Map.ofEntries(\n");
         var sortable = fields.stream().filter(this::queryable).toList();
         for (int i = 0; i < sortable.size(); i++) {
             var field = sortable.get(i);
             out.append("      java.util.Map.entry(").append(quote(field.property())).append(", ").append(quote(field.column())).append(")")
                     .append(i == sortable.size() - 1 ? "\n" : ",\n");
         }
-        out.append("    ));\n");
-        out.append("  }\n");
+        out.append("  );\n").append(constants);
+        out.append("  public ").append(impl).append("(com.reactor.cachedb.core.api.CacheSession session) { this(session, false); }\n")
+                .append("  public ").append(impl).append("(com.reactor.cachedb.core.api.CacheSession session, boolean prefixIndexesEnabled) {\n")
+                .append("    super(").append(usesPrefix[0] ? "requirePrefixIndexes(session, prefixIndexesEnabled)" : "session")
+                .append(", ").append(binding).append(".METADATA, ").append(binding).append(".CODEC, PROPERTIES);\n")
+                .append("  }\n");
         generatedId(out, id.get(0), entityType.toString(), binding, entityElement);
         for (var method : methods) {
             out.append("  @Override public ").append(method.type().getReturnType()).append(" ").append(method.element().getSimpleName()).append("(");
@@ -144,7 +146,7 @@ final class SpringDataRepositoryGenerator {
     }
 
     private String derive(ExecutableElement method, ExecutableType type, TypeMirror entity, List<Field> fields,
-            Set<String> prefixes, boolean[] usesPrefix, String route) {
+            Set<String> prefixes, boolean[] usesPrefix, String route, int methodIdx, StringBuilder constants) {
         require(method, method.getTypeParameters().isEmpty() && method.getThrownTypes().isEmpty(),
                 "Derived methods cannot declare generic method parameters or checked throws");
         String name = method.getSimpleName().toString();
@@ -236,6 +238,12 @@ final class SpringDataRepositoryGenerator {
                 case "in" -> QUERY + "QueryFilter.in(" + column + ", " + ASSEMBLY + "values(" + args.get(0) + "))";
                 default -> QUERY + "QueryFilter." + op + "(" + column + ", " + args.get(0) + ")";
             };
+            if (arity == 0) {
+                String constName = "F_" + methodIdx + "_" + nodes.size();
+                constants.append("  private static final ").append(QUERY).append("QueryFilter ").append(constName)
+                        .append(" = ").append(expression).append(";\n");
+                expression = constName;
+            }
             nodes.add(expression);
             predicate = rest.isEmpty() ? "" : rest.substring(3);
             require(method, rest.isEmpty() || !predicate.isEmpty(), "And requires a following property");
@@ -270,8 +278,22 @@ final class SpringDataRepositoryGenerator {
         require(method, shape != Shape.PAGE && shape != Shape.SLICE || specials.containsKey("pageable"), "Page/Slice requires Pageable");
         require(method, shape != Shape.ENTITY && shape != Shape.OPTIONAL || !specials.containsKey("pageable") && !specials.containsKey("limit") && (top == 0 || top == 1),
                 "Single results support Sort and Top/First1, not Pageable/Limit/TopN>1");
-        String query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ")";
-        if (!sorts.isEmpty()) query += ".orderBy(" + String.join(", ", sorts) + ")";
+        String query;
+        if (parameters.isEmpty()) {
+            String specConst = "Q_" + methodIdx;
+            String init = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ")";
+            if (!sorts.isEmpty()) init += ".orderBy(" + String.join(", ", sorts) + ")";
+            constants.append("  private static final ").append(QUERY).append("QuerySpec ").append(specConst)
+                    .append(" = ").append(init).append(";\n");
+            query = specConst;
+        } else if (!sorts.isEmpty()) {
+            String sortConst = "S_" + methodIdx;
+            constants.append("  private static final java.util.List<").append(QUERY).append("QuerySort> ")
+                    .append(sortConst).append(" = java.util.List.of(").append(String.join(", ", sorts)).append(");\n");
+            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ").orderBy(" + sortConst + ")";
+        } else {
+            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ")";
+        }
         StringBuilder body = new StringBuilder(nullChecks).append("    var query = ").append(query).append(";\n");
         if (action.equals("count")) return body + "    return countMatching(query);\n";
         if (action.equals("exists")) return body + "    return existsMatching(query);\n";

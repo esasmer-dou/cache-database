@@ -51,11 +51,10 @@ public final class KeysetPagination {
             Map<String, Object> decodedCursor
     ) {
         QuerySpec normalized = base == null ? DEFAULT_BASE : base;
-        WindowRequest window = WindowRequest.of(limit, null);
+        int queryLimit = WindowRequest.of(limit, null).queryLimit();
         requireStableSorts(stableSorts);
-        QuerySpec result = normalized.orderBy(stableSorts).limitTo(window.queryLimit());
         if (decodedCursor == null) {
-            return result;
+            return normalized.withKeysetContinuation(stableSorts, queryLimit, null, null);
         }
         ArrayList<Object> orderedValues = new ArrayList<>(stableSorts.size());
         for (QuerySort sort : stableSorts) {
@@ -76,8 +75,11 @@ public final class KeysetPagination {
             alternatives.add(QueryGroup.and(conjunction.toArray(QueryNode[]::new)));
         }
         QueryGroup syntheticOr = QueryGroup.or(alternatives.toArray(QueryNode[]::new));
-        return result.and(syntheticOr)
-                .withKeysetSeek(new QuerySpec.KeysetSeek(stableSorts, orderedValues, syntheticOr));
+        return normalized.withKeysetContinuation(
+                stableSorts,
+                queryLimit,
+                syntheticOr,
+                new QuerySpec.KeysetSeek(stableSorts, orderedValues, syntheticOr));
     }
 
     public static <T> HotWindow<T> hotWindow(
@@ -87,7 +89,7 @@ public final class KeysetPagination {
             Function<T, Map<String, Object>> columns,
             RouteCoverage coverage
     ) {
-        Slice<T> slice = slice(rawItems, request, stableSorts, columns, null);
+        Slice<T> slice = slice(rawItems, request, stableSorts, columns, null, null);
         return new HotWindow<>(slice.items(), slice.nextCursor(), coverage);
     }
 
@@ -100,13 +102,8 @@ public final class KeysetPagination {
             String routeName,
             String scope
     ) {
-        Slice<T> slice = slice(
-                rawItems,
-                request,
-                stableSorts,
-                columns,
-                cursorContract(routeName, scope, stableSorts)
-        );
+        requireRouteName(routeName);
+        Slice<T> slice = slice(rawItems, request, stableSorts, columns, routeName, scope);
         return new HotWindow<>(slice.items(), slice.nextCursor(), coverage);
     }
 
@@ -119,13 +116,8 @@ public final class KeysetPagination {
             String routeName,
             String scope
     ) {
-        Slice<T> slice = sliceDirect(
-                rawItems,
-                request,
-                stableSorts,
-                columnAccessor,
-                routeName == null ? null : cursorContract(routeName, scope, stableSorts)
-        );
+        if (routeName != null) requireRouteName(routeName);
+        Slice<T> slice = sliceDirect(rawItems, request, stableSorts, columnAccessor, routeName, scope);
         return new HotWindow<>(slice.items(), slice.nextCursor(), coverage);
     }
 
@@ -147,7 +139,7 @@ public final class KeysetPagination {
             List<QuerySort> stableSorts,
             Function<T, Map<String, Object>> columns
     ) {
-        Slice<T> slice = slice(rawItems, request, stableSorts, columns, null);
+        Slice<T> slice = slice(rawItems, request, stableSorts, columns, null, null);
         return new SourceWindow<>(slice.items(), slice.nextCursor());
     }
 
@@ -159,13 +151,8 @@ public final class KeysetPagination {
             String routeName,
             String scope
     ) {
-        Slice<T> slice = slice(
-                rawItems,
-                request,
-                stableSorts,
-                columns,
-                cursorContract(routeName, scope, stableSorts)
-        );
+        requireRouteName(routeName);
+        Slice<T> slice = slice(rawItems, request, stableSorts, columns, routeName, scope);
         return new SourceWindow<>(slice.items(), nextCursorOf(slice));
     }
 
@@ -177,13 +164,8 @@ public final class KeysetPagination {
             String routeName,
             String scope
     ) {
-        Slice<T> slice = sliceDirect(
-                rawItems,
-                request,
-                stableSorts,
-                columnAccessor,
-                routeName == null ? null : cursorContract(routeName, scope, stableSorts)
-        );
+        if (routeName != null) requireRouteName(routeName);
+        Slice<T> slice = sliceDirect(rawItems, request, stableSorts, columnAccessor, routeName, scope);
         return new SourceWindow<>(slice.items(), slice.nextCursor());
     }
 
@@ -207,7 +189,8 @@ public final class KeysetPagination {
             WindowRequest request,
             List<QuerySort> stableSorts,
             Function<T, Map<String, Object>> columns,
-            String cursorContract
+            String routeName,
+            String scope
     ) {
         WindowRequest window = request == null ? WindowRequest.first(100) : request;
         requireStableSorts(stableSorts);
@@ -225,9 +208,9 @@ public final class KeysetPagination {
             }
             cursorValues.put(sort.column(), values.get(sort.column()));
         }
-        String nextCursor = cursorContract == null
+        String nextCursor = routeName == null
                 ? WindowCursor.encode(cursorValues)
-                : WindowCursor.encode(cursorValues, cursorContract);
+                : WindowCursor.encode(cursorValues, cursorContract(routeName, scope, stableSorts));
         return new Slice<>(items, nextCursor);
     }
 
@@ -236,7 +219,8 @@ public final class KeysetPagination {
             WindowRequest request,
             List<QuerySort> stableSorts,
             BiFunction<T, String, Object> columnAccessor,
-            String cursorContract
+            String routeName,
+            String scope
     ) {
         WindowRequest window = request == null ? WindowRequest.first(100) : request;
         requireStableSorts(stableSorts);
@@ -255,9 +239,9 @@ public final class KeysetPagination {
             }
             cursorValues.put(sort.column(), extracted);
         }
-        String nextCursor = cursorContract == null
+        String nextCursor = routeName == null
                 ? WindowCursor.encode(cursorValues)
-                : WindowCursor.encode(cursorValues, cursorContract);
+                : WindowCursor.encode(cursorValues, cursorContract(routeName, scope, stableSorts));
         return new Slice<>(items, nextCursor);
     }
 
@@ -278,10 +262,14 @@ public final class KeysetPagination {
         }
     }
 
-    private static String cursorContract(String routeName, String scope, List<QuerySort> stableSorts) {
+    private static void requireRouteName(String routeName) {
         if (routeName == null || routeName.isBlank()) {
             throw new IllegalArgumentException("routeName must not be blank for a contract-aware cursor");
         }
+    }
+
+    private static String cursorContract(String routeName, String scope, List<QuerySort> stableSorts) {
+        requireRouteName(routeName);
         String normalizedScope = scope == null || scope.isBlank() ? "global" : scope;
         StringBuilder contract = new StringBuilder(routeName.length() + normalizedScope.length() + 64);
         appendPart(contract, routeName);

@@ -15,6 +15,13 @@ public final class CacheTenantContext {
     public static Optional<String> currentTenant() {
         Scope scope = CURRENT.get(); return scope == null ? Optional.empty() : Optional.ofNullable(scope.tenant);
     }
+    public static String currentTenantOrNull() {
+        Scope scope = CURRENT.get(); return scope == null ? null : scope.tenant;
+    }
+    public static boolean isEmpty() {
+        Scope scope = CURRENT.get();
+        return scope == null || (scope.tenant == null && !scope.administrative);
+    }
     public static boolean isAdministrative() { Scope scope = CURRENT.get(); return scope != null && scope.administrative; }
     private static String checked(String tenant) {
         if (tenant == null || tenant.isBlank() || tenant.length() > 256) throw new IllegalArgumentException("Invalid tenant identity");

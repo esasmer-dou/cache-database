@@ -77,9 +77,11 @@ public final class CacheSourceRecordProcessor extends AbstractProcessor {
         String name = record.getSimpleName().toString();
         List<String> columns = new ArrayList<>();
         List<String> values = new ArrayList<>();
+        List<String> directValues = new ArrayList<>();
         StringBuilder fields =
                 new StringBuilder(
                         "package " + pkg + ";\n\npublic final class " + name + "Fields {\n");
+        int colIdx = 0;
         for (RecordComponentElement field : record.getRecordComponents()) {
             CacheColumn annotation = field.getAnnotation(CacheColumn.class);
             String column =
@@ -100,21 +102,47 @@ public final class CacheSourceRecordProcessor extends AbstractProcessor {
                             + "\", "
                             + boxed
                             + ".class)";
-            if (enumType)
+            String directRead =
+                    "com.reactor.cachedb.core.model.SourceValues.convert(values[ordinals["
+                            + colIdx
+                            + "]], \""
+                            + column
+                            + "\", "
+                            + boxed
+                            + ".class)";
+            if (enumType) {
                 read =
                         "com.reactor.cachedb.core.model.SourceValues.readEnum(row, \""
                                 + column
                                 + "\", "
                                 + type
                                 + "::valueOf)";
-            if (field.asType().getKind().isPrimitive())
+                directRead =
+                        "com.reactor.cachedb.core.model.SourceValues.convertEnum(values[ordinals["
+                                + colIdx
+                                + "]], \""
+                                + column
+                                + "\", "
+                                + type
+                                + "::valueOf)";
+            }
+            if (field.asType().getKind().isPrimitive()) {
                 read =
                         "java.util.Objects.requireNonNull("
                                 + read
                                 + ", \"Null source column: "
                                 + column
                                 + "\")";
+                directRead =
+                        "java.util.Objects.requireNonNull("
+                                + directRead
+                                + ", \"Null source column: "
+                                + column
+                                + "\")";
+            }
             values.add(read);
+            directValues.add(directRead);
+            colIdx++;
             fields.append("    public static final com.reactor.cachedb.core.query.CacheField<")
                     .append(name)
                     .append(", ")
@@ -135,6 +163,15 @@ public final class CacheSourceRecordProcessor extends AbstractProcessor {
                 columns.stream()
                         .map(c -> "\"" + c + "\"")
                         .collect(java.util.stream.Collectors.joining(", "));
+        StringBuilder ordinalCases = new StringBuilder();
+        StringBuilder missingChecks = new StringBuilder();
+        for (int i = 0; i < columns.size(); i++) {
+            ordinalCases.append("                case \"").append(columns.get(i))
+                    .append("\" -> { if (ordinals[").append(i).append("] < 0) ordinals[").append(i).append("] = i; }\n");
+            missingChecks.append("            if (ordinals[").append(i)
+                    .append("] < 0) throw new IllegalArgumentException(\"Missing source column: ")
+                    .append(columns.get(i)).append("\");\n");
+        }
         String binding =
                 "package "
                         + pkg
@@ -144,6 +181,34 @@ public final class CacheSourceRecordProcessor extends AbstractProcessor {
                         + "    private "
                         + name
                         + "SourceBinding() {}\n"
+                        + "    private static final class DirectDecoder implements com.reactor.cachedb.core.model.SourceMapping.DirectRowDecoder<"
+                        + name
+                        + "> {\n"
+                        + "        @Override public " + name + " apply(java.util.Map<String, Object> row) {\n"
+                        + "            return new " + name + "(\n                    "
+                        + String.join(",\n                    ", values)
+                        + ");\n"
+                        + "        }\n"
+                        + "        @Override public int[] resolveOrdinals(String[] columnLabels) {\n"
+                        + "            int[] ordinals = new int[" + columns.size() + "];\n"
+                        + "            java.util.Arrays.fill(ordinals, -1);\n"
+                        + "            for (int i = 0; i < columnLabels.length; i++) {\n"
+                        + "                String label = columnLabels[i];\n"
+                        + "                if (label == null) continue;\n"
+                        + "                switch (label) {\n"
+                        + ordinalCases
+                        + "                    default -> { }\n"
+                        + "                }\n"
+                        + "            }\n"
+                        + missingChecks
+                        + "            return ordinals;\n"
+                        + "        }\n"
+                        + "        @Override public " + name + " decodeRow(Object[] values, int[] ordinals) {\n"
+                        + "            return new " + name + "(\n                    "
+                        + String.join(",\n                    ", directValues)
+                        + ");\n"
+                        + "        }\n"
+                        + "    }\n"
                         + "    public static final com.reactor.cachedb.core.model.SourceMapping<"
                         + name
                         + "> SOURCE =\n"
@@ -151,11 +216,7 @@ public final class CacheSourceRecordProcessor extends AbstractProcessor {
                         + table
                         + "\", java.util.List.of("
                         + literals
-                        + "), row -> new "
-                        + name
-                        + "(\n                    "
-                        + String.join(",\n                    ", values)
-                        + "));\n}\n";
+                        + "), new DirectDecoder());\n}\n";
         write(pkg + "." + name + "SourceBinding", record, binding);
         write(
                 pkg + "." + name + "Fields",
