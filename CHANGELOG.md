@@ -8,58 +8,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.19.8] - 2026-12-16
 
-End-to-end Redis read/write acceleration, compact default streams, SQL bulk flushes, lock-free Spring/Micrometer runtime, and zero-copy JSON/crypto/snapshot release on Java 21 ([EN Notes](docs/releases/v0.19.8.md) · [TR Notlar](tr/docs/releases/v0.19.8.md)).
+Faster Redis reads and batch writes, smaller streams, faster SQL write-behind, lock-free Spring/Micrometer runtime, and faster JSON/encryption/snapshots ([EN Notes](docs/releases/v0.19.8.md) · [TR Notlar](tr/docs/releases/v0.19.8.md)).
 
-### Added
-- **Batched Redis upsert function (`entity_upsert_v019_batch`):** Collapses multi-entity Redis batch writes from **4 RTTs to 2 RTTs** alongside key-grouped secondary index updates (up to **9.5× fewer index commands** on 64-row batches).
-- **Zero-copy JSON reader & direct snapshot JDBC decoder:** Generated `@CacheJsonRecord` codecs bypass Gson on both read and write (**1.70× faster**, **-68.1% heap**), and `@CacheSourceRecord` hydration decodes JDBC rows without per-row map wrappers (**-29.2% heap**, **1.16× faster**).
-
-### Changed
-- **Off-heap L1 & binary read path:** Direct off-heap L1 decoding runs **2.14× faster** (**-36.9% heap**), decimal binary codecs run **3.16× faster** (**-59.5% heap**), secondary index reads collapse `SCARD` + `SMEMBERS` into **1 RTT** with raw binary `MGET`, and hot-set touches are debounced.
-- **Compact streams by default & O(1) coalescer:** Ordinal compact streams (`~SC2:`) become default (**-59.2% stream RAM** vs legacy hash, **-31.0% heap**, **1.35× faster**), and the write coalescer moves to an O(1) intrusive queue.
-- **SQL bulk flushes & Cluster write-behind:** Cold-fence `PATCH` preloads collapse **16 SQL queries into 1** (**8.80× faster**), Oracle write fences use a **1-RTT** `VARCHAR2(4000)` bit-vector (**0 CLOBs**), SQL Server bulk writes use **1-RTT `OPENJSON`**, PostgreSQL uses binary typed arrays and cached `COPY` SQL, adaptive bursts unlock up to **512 rows**, and Cluster workers pipeline reads and mark durability in **1 RTT**.
-- **Lock-free Spring Cache, Micrometer, async & jobs:** Zero-Jackson Spring Cache scalar codec (**-70.9% heap**) and trimmed Lua (**15–16 → 9–10 cmds**), lock-free `VarHandle` Micrometer scopes (**1.18× faster** at 8 threads), clean Virtual Thread async fast path (**-15.9% heap**, **1.12× faster**), single pooled cursor fingerprint reuse (**2.33× faster**, **-13.7% heap**), and pipelined distributed jobs (**13 → 4 RTTs**).
-- **Crypto, compression & snapshot I/O:** Reusable zeroized AES-GCM buffers with LUT Base64Url (**-35.9% heap**, **2× → 1× encrypt** on atomic writes), zero-copy slice compression (**-92.8% heap**), 64 KiB buffered snapshot spools, and batched `HMGET`/`MGET` snapshot lookups.
+### Highlights
+- **Faster Redis reads & off-heap cache:** Direct off-heap L1 decoding (**2.1× faster**, **-37% heap**) and faster decimal binary codecs (**3.2× faster**, **-60% heap**).
+- **Faster batch writes & smaller streams:** Batch upserts drop from **4 to 2 RTTs**, grouped index updates send far fewer commands, and compact streams are now default (**-59% stream RAM**).
+- **Faster SQL write-behind:** Batched cold-start partial updates (**8.8× faster**), 1-RTT Oracle and SQL Server bulk writes, and adaptive SQL flushes up to 512 rows.
+- **Smoother Spring, JSON, encryption & snapshots:** Lower Spring Cache memory (**-71% heap**), lock-free Micrometer metrics, faster JSON codecs (**1.7×**, **-68% heap**), lower-allocation encryption (**-36% heap**), and faster snapshot loading (**-29% heap**).
 
 ### Upgrade Notes
-- Drop-in upgrade from `0.19.0`–`0.19.7`; `libraryVersion` advances automatically to `"0.19.8"` without `FUNCTION FLUSH`.
+- Direct upgrade from `0.19.0`–`0.19.7`; Redis Functions upgrade automatically to `0.19.8`.
 
 ---
 
 ## [0.19.7] - 2026-12-14
 
-Zero-copy codecs, multi-tenant coalescing, index efficiency, lock-free telemetry/Spring Cache, and Cluster/SQL pipeline release on Java 21 ([EN Notes](docs/releases/v0.19.7.md) · [TR Notlar](tr/docs/releases/v0.19.7.md)).
+Lower heap allocation, higher multi-thread throughput, faster projections/crypto/compression, smarter indexing, and faster Cluster/SQL flushes ([EN Notes](docs/releases/v0.19.7.md) · [TR Notlar](tr/docs/releases/v0.19.7.md)).
 
-### Added
-- **Zero-copy typed projection codecs (`~B3:` / `0xCB 0x04`):** Generated `@CacheProjectionRecord` codecs skip string conversion and row-map allocation (**-32.9% payload size**, **-86.9% heap**, **6.7× faster**).
-- **4-leader multi-tenant write coalescing & batched protected point reads:** Disjoint tenants execute up to **4 concurrent batches** (**2.02× wall-time gain**), and protected bulk lookups batch up to 64 IDs per Lua round-trip.
-
-### Changed
-- **Pooled compression, field crypto & compact write-behind:** Pooled raw binary DEFLATE (**-24.3% wire**, **-80.7% heap**, **2.0× faster**), pooled AES-GCM/HMAC crypto (**-82.5% heap**, **3.1× faster**), and zero-string-copy compact `_b` frames (**-49.2% heap**).
-- **Zero-thrash indexes, off-heap ASCII lookups & instant L1 tracking:** Prefix/token diffing cuts update commands by **83.3%** (**2.15× faster**, **-56.4% heap**), ASCII off-heap L1 lookups allocate **0 key bytes (-31.1% total)**, page-cache RTTs drop **66.7%–98.5%**, and RESP3 L1 invalidation converges in **5–25 ms**.
-- **Cluster write-behind & SQL provider pipelining:** Cluster durability batches **50 scripts into 1 (-98% RTTs)**, compaction enqueues pipeline **6 → 2 RTTs**, Cluster workers pipeline `HGETALL`/`XACK`/`XDEL` (**128 → 1 RTT**) and deduplicate dependency keys (**-90%**), Oracle fences drop **3 → 1 SQL RTT**, SQL Server `OPENJSON` collapses **1,045 plans into 1**, and PostgreSQL `COPY` caches temp tables per connection.
-- **Lock-free telemetry, query engine & Spring Cache:** 8-thread latency recording (**1.73× faster**), zero-box numeric filtering (**2.9× faster**, **0 B/op**), cached cursor fingerprints (**26.2× faster**, **0 B/op**), zero-regex Spring Cache keys (**4.72× faster**, **0 B/op**) with pooled hashing (**1.37×**), 0 background threads for non-near Spring Caches, and zero-alloc empty tenant/MDC scopes.
+### Highlights
+- **Faster projections, compression & encryption:** Compact binary projections (**6.7× faster**, **-87% heap**), pooled compression (**2.0×**, **-81% heap**), and faster field encryption (**3.1×**, **-83% heap**).
+- **Smarter indexing & faster L1 sync:** Diff-based string index updates (**-83% commands**), concurrent multi-tenant batching (**2.0× faster**), and **5–25 ms** L1 invalidation.
+- **Faster Cluster, SQL & Spring runtime:** Batched Cluster workers and durability updates, 1-RTT Oracle/SQL Server improvements, faster concurrent telemetry (**1.7×**), and lighter Spring Cache key checks.
 
 ### Upgrade Notes
-- Drop-in upgrade from `0.19.0`–`0.19.6`; `libraryVersion` stays `"0.19.6"` (no Redis Function reload needed from `0.19.6`).
+- Direct upgrade from `0.19.0`–`0.19.6`; no Redis Function reload needed from `0.19.6`.
 
 ---
 
 ## [0.19.6] - 2026-12-13
 
-Round-trip, write-behind memory, query-engine, and SQL provider efficiency release on Java 21 ([EN Notes](docs/releases/v0.19.6.md) · [TR Notlar](tr/docs/releases/v0.19.6.md)).
+Lower Redis round-trips, smaller write-behind memory footprint, faster range scans, and lighter SQL overhead ([EN Notes](docs/releases/v0.19.6.md) · [TR Notlar](tr/docs/releases/v0.19.6.md)).
 
-### Added
-- **End-to-end compact write-behind & batched Cluster compaction:** Compact `_b` FCALL framing (**-76% hash fields**, **-38% to -53% hash bytes**), cross-shard worker SQL batch merging, and 1-RTT batched compaction completion (**128 → 1 RTT**, **-99.2%**) on both Standalone and Redis Cluster.
-- **Batched async bulk reads:** Collapses up to 128 async bulk misses into **1 round-trip and 1 virtual thread (-99.2%)**.
-
-### Changed
-- **Zero-write query planner & score-bounded ZSET scans:** Async debounced planner learning (**0 sync Redis writes**), score-bounded `ZRANGEBYSCORE` scans (**-99.3% elements scanned**), 1-MGET residual filter preload reuse, and strictly bounded planner caches.
-- **SQL provider & warm-runner tuning:** 512-row PostgreSQL `UNNEST` with reusable temp tables and streaming `COPY`, HikariCP-safe SQL Server lock timeouts, fixed-SQL Oracle write fences, 1-RTT multi-tenant write authorization (**32 → 1 SQL RTT**), pooled protection hashing (**1.6× faster**, **-65.8% heap**), and cursor-streaming zero-Map PostgreSQL warm hydration.
-- **Hot-set eviction, guardrails & L1 parity:** Pipelined eviction batches (**385 → 3 RTTs**, **-99.2%**), non-blocking foreground guardrails (**0 sync I/O**, **0 B/op**), fused page-cache reads (**52 → 2 RTTs**, **-96.2%**), 1-RTT bulk `MGET+PTTL`, binary/off-heap `findHotById`, and zero-waste single-flight reloads.
+### Highlights
+- **Smaller queues & batched Cluster completion:** Compact write-behind payloads (**-38% to -53% Redis memory**) and **128 → 1 RTT** Cluster batch completions.
+- **Faster queries & bulk reads:** Non-blocking async query stats, score-bounded range scans (**-99% elements scanned**), and batched async bulk/page reads (**-96% to -99% RTTs**).
+- **SQL, eviction & guardrails:** Faster batched SQL writes, streaming warm-up loads, batched capacity eviction, and non-blocking guardrails.
 
 ### Upgrade Notes
-- Drop-in upgrade from `0.19.0`–`0.19.5`; `libraryVersion` advances automatically to `"0.19.6"` without `FUNCTION FLUSH`.
+- Direct upgrade from `0.19.0`–`0.19.5`; Redis Functions upgrade automatically to `0.19.6`.
 
 ---
 
