@@ -16,6 +16,10 @@ public final class JsonStrings {
         return true;
     }
 
+    public static boolean isNull(JsonTokenReader reader) throws IOException {
+        return reader.isNull();
+    }
+
     public static String read(JsonReader reader, JsonCodecLimits limits) throws IOException {
         if (isNull(reader)) return null;
         if (reader.peek() != JsonToken.STRING)
@@ -23,6 +27,10 @@ public final class JsonStrings {
         String value = reader.nextString();
         validate(value, limits);
         return value;
+    }
+
+    public static String read(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextStringOrNull();
     }
 
     public static void write(JsonWriter writer, String value, JsonCodecLimits limits)

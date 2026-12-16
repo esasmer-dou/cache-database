@@ -25,6 +25,12 @@ public final class SourceValues {
                 throw new IllegalArgumentException("Missing source column: " + column);
             return null;
         }
+        return convert(value, column, type);
+    }
+
+    /** Direct value conversion avoiding Map lookups when column ordinals are pre-resolved. */
+    public static <V> V convert(Object value, String column, Class<V> type) {
+        if (value == null) return null;
         if (type.isInstance(value) && type != Float.class) return type.cast(value);
         Object converted;
         if (type == String.class) converted = value.toString();
@@ -172,7 +178,13 @@ public final class SourceValues {
         Objects.requireNonNull(enumResolver, "enumResolver");
         if (!row.containsKey(column))
             throw new IllegalArgumentException("Missing source column: " + column);
-        Object value = row.get(column);
+        return convertEnum(row.get(column), column, enumResolver);
+    }
+
+    /** Direct enum conversion avoiding Map lookups when column ordinals are pre-resolved. */
+    public static <E> E convertEnum(
+            Object value, String column, Function<String, E> enumResolver) {
+        Objects.requireNonNull(enumResolver, "enumResolver");
         if (value == null) return null;
         return enumResolver.apply(value instanceof Enum<?> e ? e.name() : value.toString());
     }

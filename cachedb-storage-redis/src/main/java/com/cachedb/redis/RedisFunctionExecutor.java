@@ -22,6 +22,8 @@ public final class RedisFunctionExecutor {
     private final WriteBehindConfig writeBehindConfig;
     private final RedisFunctionArgsMapper argsMapper;
     private final byte[] upsertFunctionNameBytes;
+    private final String upsertBatchFunctionName;
+    private final byte[] upsertBatchFunctionNameBytes;
     private final java.util.concurrent.locks.ReentrantLock reloadLock =
             new java.util.concurrent.locks.ReentrantLock();
     private volatile long reloadEpoch;
@@ -137,7 +139,25 @@ public final class RedisFunctionExecutor {
         this.upsertFunctionNameBytes = config == null || config.upsertFunctionName() == null
                 ? null
                 : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(config.upsertFunctionName());
+        this.upsertBatchFunctionName = config == null || config.upsertFunctionName() == null
+                ? null
+                : config.upsertFunctionName() + "_batch";
+        this.upsertBatchFunctionNameBytes = upsertBatchFunctionName == null
+                ? null
+                : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(upsertBatchFunctionName);
     }
+
+    boolean supportsBatchUpsert() {
+        return enabled()
+                && upsertBatchFunctionName != null
+                && jedis.supportsBatchUpsertPipeline()
+                && "/functions/cachedb-functions.lua".equals(config.templateResourcePath())
+                && (config.sourceOverride() == null || config.sourceOverride().isBlank());
+    }
+
+    record SingleUpsertWithMeta(long version, java.util.Map<String, String> priorMeta, boolean metaLoaded) {}
+
+    record BatchUpsertWithMeta(List<Long> versions, List<java.util.Map<String, String>> priorMetas, boolean metaLoaded) {}
 
     public boolean enabled() {
         return config.enabled();
@@ -232,6 +252,155 @@ public final class RedisFunctionExecutor {
                     -(version + 1L));
         }
         return version;
+    }
+
+    <T, ID> SingleUpsertWithMeta upsertWithMeta(
+            String entityKey,
+            String versionKey,
+            String tombstoneKey,
+            String streamKey,
+            String compactionPayloadKey,
+            String compactionPendingKey,
+            String compactionStreamKey,
+            String compactionStatsKey,
+            WriteOperation<T, ID> operation,
+            CachePolicy cachePolicy,
+            boolean cacheEntity,
+            long expectedVersion,
+            String indexMetaKey) {
+        if (indexMetaKey == null || !jedis.supportsBatchUpsertPipeline()) {
+            long version = upsert(entityKey, versionKey, tombstoneKey, streamKey,
+                    compactionPayloadKey, compactionPendingKey, compactionStreamKey, compactionStatsKey,
+                    operation, cachePolicy, cacheEntity, expectedVersion);
+            return new SingleUpsertWithMeta(version, null, false);
+        }
+        var request = prepareOperation(
+                List.of(entityKey, versionKey, tombstoneKey, streamKey,
+                        compactionPayloadKey, compactionPendingKey, compactionStreamKey, compactionStatsKey),
+                argsMapper.upsertArgs(operation, cachePolicy, guardrailConfig, writeBehindConfig,
+                        cacheEntity, expectedVersion),
+                operation, false);
+        AbstractPipeline pipeline = openPipelineQuietly();
+        if (pipeline == null) {
+            long version = toLong(call(config.upsertFunctionName(), request.keys(), request.args()));
+            if (version < 0L) {
+                throw new OptimisticWriteConflictException(
+                        operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+            }
+            return new SingleUpsertWithMeta(version, null, false);
+        }
+        Response<Object> upsertResp;
+        Response<java.util.Map<String, String>> metaResp;
+        try (pipeline) {
+            upsertResp = pipeline.fcall(config.upsertFunctionName(), request.keys(), request.args());
+            metaResp = pipeline.hgetAll(indexMetaKey);
+            if (upsertResp == null || metaResp == null) {
+                long version = toLong(call(config.upsertFunctionName(), request.keys(), request.args()));
+                if (version < 0L) {
+                    throw new OptimisticWriteConflictException(
+                            operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+                }
+                return new SingleUpsertWithMeta(version, null, false);
+            }
+            pipeline.sync();
+        } catch (UnsupportedOperationException unsupported) {
+            long version = toLong(call(config.upsertFunctionName(), request.keys(), request.args()));
+            if (version < 0L) {
+                throw new OptimisticWriteConflictException(
+                        operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+            }
+            return new SingleUpsertWithMeta(version, null, false);
+        } catch (RuntimeException failure) {
+            RedisTenantProducer.transportFailure(failure);
+            throw failure;
+        }
+        Object result;
+        try {
+            result = upsertResp.get();
+        } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+            if (failure.getMessage() != null && failure.getMessage().contains("CacheDB tenant access denied")) {
+                throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException("atomic write");
+            }
+            if (!missingFunction(failure) || !config.autoLoadLibrary()) throw failure;
+            result = call(config.upsertFunctionName(), request.keys(), request.args());
+        }
+        long version = toLong(result);
+        if (version < 0L) {
+            throw new OptimisticWriteConflictException(
+                    operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+        }
+        return new SingleUpsertWithMeta(version, metaResp.get(), true);
+    }
+
+    private AbstractPipeline openPipelineQuietly() {
+        try {
+            return jedis.pipeline();
+        } catch (RuntimeException unsupported) {
+            return null;
+        }
+    }
+
+    private boolean canUseSingleBatchFcallStrings(List<RedisProtectedFunctionCall.Frame> prepared) {
+        if (prepared.size() <= 1 || !supportsBatchUpsert()) {
+            return false;
+        }
+        int totalKeys = 0;
+        int totalArgs = 1;
+        int slot = -1;
+        boolean clustered = jedis.clustered();
+        for (int i = 0; i < prepared.size(); i++) {
+            var frame = prepared.get(i);
+            int kc = frame.keys().size();
+            int ac = frame.args().size();
+            if (kc < 8 || kc > 16 || ac < 20 || ac > 1024) {
+                return false;
+            }
+            totalKeys += kc;
+            totalArgs += 2 + ac;
+            if (totalKeys > 16384 || totalArgs > 65536) {
+                return false;
+            }
+            if (clustered) {
+                for (int j = 0; j < kc; j++) {
+                    int s = redis.clients.jedis.util.JedisClusterCRC16.getSlot(frame.keys().get(j));
+                    if (slot < 0) slot = s;
+                    else if (s != slot) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean canUseSingleBatchFcallBytes(List<List<byte[]>> framedKeys, List<List<byte[]>> framedArgs) {
+        if (framedKeys.size() <= 1 || !supportsBatchUpsert()) {
+            return false;
+        }
+        int totalKeys = 0;
+        int totalArgs = 1;
+        int slot = -1;
+        boolean clustered = jedis.clustered();
+        for (int i = 0; i < framedKeys.size(); i++) {
+            List<byte[]> rk = framedKeys.get(i);
+            List<byte[]> ra = framedArgs.get(i);
+            int kc = rk.size();
+            int ac = ra.size();
+            if (kc < 8 || kc > 16 || ac < 20 || ac > 1024) {
+                return false;
+            }
+            totalKeys += kc;
+            totalArgs += 2 + ac;
+            if (totalKeys > 16384 || totalArgs > 65536) {
+                return false;
+            }
+            if (clustered) {
+                for (int j = 0; j < kc; j++) {
+                    int s = redis.clients.jedis.util.JedisClusterCRC16.getSlot(rk.get(j));
+                    if (slot < 0) slot = s;
+                    else if (s != slot) return false;
+                }
+            }
+        }
+        return true;
     }
 
     public <T, ID> long delete(
@@ -343,8 +512,12 @@ public final class RedisFunctionExecutor {
     }
 
     public List<Long> upsertBatch(List<UpsertRequest> requests) {
+        return upsertBatchWithMeta(requests, null).versions();
+    }
+
+    BatchUpsertWithMeta upsertBatchWithMeta(List<UpsertRequest> requests, List<String> indexMetaKeys) {
         if (requests == null || requests.isEmpty()) {
-            return List.of();
+            return new BatchUpsertWithMeta(List.of(), List.of(), indexMetaKeys != null);
         }
         if (requests.size() > 128) throw new IllegalArgumentException("Upsert chunks contain at most 128 rows");
         var prepared = new ArrayList<RedisProtectedFunctionCall.Frame>(requests.size());
@@ -361,10 +534,74 @@ public final class RedisFunctionExecutor {
             }
             prepared.add(framed);
         }
+        boolean wantMeta = jedis.supportsBatchUpsertPipeline()
+                && indexMetaKeys != null && indexMetaKeys.size() == requests.size();
+        boolean useSingleBatch = canUseSingleBatchFcallStrings(prepared);
+        ArrayList<Response<java.util.Map<String, String>>> metaResps = wantMeta ? new ArrayList<>(requests.size()) : null;
+        if (useSingleBatch) {
+            int n = prepared.size();
+            ArrayList<String> flatKeys = new ArrayList<>(n * 9);
+            ArrayList<String> flatArgs = new ArrayList<>(1 + n * 32);
+            flatArgs.add(Integer.toString(n));
+            for (int i = 0; i < n; i++) {
+                var frame = prepared.get(i);
+                flatKeys.addAll(frame.keys());
+                flatArgs.add(Integer.toString(frame.keys().size()));
+                flatArgs.add(Integer.toString(frame.args().size()));
+                flatArgs.addAll(frame.args());
+            }
+            long epoch = reloadEpoch;
+            Response<Object> batchResp;
+            boolean metaCaptured = false;
+            try (AbstractPipeline pipeline = jedis.pipeline()) {
+                batchResp = pipeline.fcall(upsertBatchFunctionName, flatKeys, flatArgs);
+                if (wantMeta) {
+                    for (int i = 0; i < n; i++) {
+                        String mk = indexMetaKeys.get(i);
+                        metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                    }
+                    metaCaptured = true;
+                }
+                pipeline.sync();
+            }
+            Object raw = null;
+            boolean fallbackPerRow = false;
+            try {
+                raw = batchResp.get();
+            } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+                if (failure.getMessage() != null && failure.getMessage().contains("CacheDB tenant access denied"))
+                    throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException("atomic batch write");
+                if (!missingFunction(failure)) throw failure;
+                if (config.autoLoadLibrary()) {
+                    reload(epoch);
+                    try {
+                        raw = send(upsertBatchFunctionName, flatKeys, flatArgs);
+                    } catch (redis.clients.jedis.exceptions.JedisDataException stillMissing) {
+                        if (!missingFunction(stillMissing)) throw stillMissing;
+                        fallbackPerRow = true;
+                    }
+                } else {
+                    fallbackPerRow = true;
+                }
+            }
+            if (!fallbackPerRow) {
+                List<Long> versions = parseBatchVersions(raw, n);
+                List<java.util.Map<String, String>> metas = extractMetas(metaResps, metaCaptured);
+                return new BatchUpsertWithMeta(versions, metas, metaCaptured);
+            }
+            if (metaResps != null) metaResps.clear();
+        }
+
         ArrayList<Response<Object>> responses = new ArrayList<>(requests.size());
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (var request : prepared)
                 responses.add(pipeline.fcall(config.upsertFunctionName(), request.keys(), request.args()));
+            if (wantMeta) {
+                for (int i = 0; i < requests.size(); i++) {
+                    String mk = indexMetaKeys.get(i);
+                    metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                }
+            }
             pipeline.sync();
         }
         ArrayList<Long> versions = new ArrayList<>(responses.size());
@@ -386,7 +623,35 @@ public final class RedisFunctionExecutor {
             }
             versions.add(version);
         }
+        return new BatchUpsertWithMeta(List.copyOf(versions), extractMetas(metaResps, wantMeta), wantMeta);
+    }
+
+    private List<Long> parseBatchVersions(Object raw, int expectedSize) {
+        if (!(raw instanceof List<?> list) || list.size() != expectedSize) {
+            throw new IllegalStateException("Malformed batched upsert version reply");
+        }
+        ArrayList<Long> versions = new ArrayList<>(expectedSize);
+        for (int i = 0; i < expectedSize; i++) {
+            long version = toLong(list.get(i));
+            if (version <= 0L) {
+                throw new IllegalStateException("Bulk upsert returned a non-positive Redis version: " + version);
+            }
+            versions.add(version);
+        }
         return List.copyOf(versions);
+    }
+
+    private static List<java.util.Map<String, String>> extractMetas(
+            ArrayList<Response<java.util.Map<String, String>>> resps, boolean captured) {
+        if (!captured || resps == null) {
+            return List.of();
+        }
+        ArrayList<java.util.Map<String, String>> metas = new ArrayList<>(resps.size());
+        for (int i = 0; i < resps.size(); i++) {
+            Response<java.util.Map<String, String>> r = resps.get(i);
+            metas.add(r == null ? null : r.get());
+        }
+        return metas;
     }
 
     public <T, ID> long upsertBinary(
@@ -428,6 +693,84 @@ public final class RedisFunctionExecutor {
         return version;
     }
 
+    <T, ID> SingleUpsertWithMeta upsertBinaryWithMeta(
+            List<byte[]> keys,
+            byte[] rawPayload,
+            WriteOperation<T, ID> operation,
+            CachePolicy cachePolicy,
+            boolean cacheEntity,
+            long expectedVersion,
+            String indexMetaKey) {
+        if (indexMetaKey == null || !jedis.supportsBatchUpsertPipeline()) {
+            long version = upsertBinary(keys, rawPayload, operation, cachePolicy, cacheEntity, expectedVersion);
+            return new SingleUpsertWithMeta(version, null, false);
+        }
+        List<byte[]> routedKeys = keys;
+        if (RedisTenantWriteGuard.tenant(operation) != null) {
+            ArrayList<byte[]> withTenant = new ArrayList<>(keys.size() + 1);
+            withTenant.addAll(keys);
+            byte[] verKey = keys.get(1);
+            byte[] tenantKey = new byte[verKey.length + RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES.length];
+            System.arraycopy(verKey, 0, tenantKey, 0, verKey.length);
+            System.arraycopy(RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES, 0, tenantKey, verKey.length,
+                    RedisBinaryKeyPrefixes.TENANT_SUFFIX_BYTES.length);
+            withTenant.add(tenantKey);
+            routedKeys = withTenant;
+        }
+        List<byte[]> args = argsMapper.upsertBinaryArgs(
+                rawPayload, operation, cachePolicy, guardrailConfig, writeBehindConfig, cacheEntity, expectedVersion);
+        AbstractPipeline pipeline = openPipelineQuietly();
+        if (pipeline == null) {
+            long version = toLong(callBinary(upsertFunctionNameBytes, routedKeys, args));
+            if (version < 0L) {
+                throw new OptimisticWriteConflictException(
+                        operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+            }
+            return new SingleUpsertWithMeta(version, null, false);
+        }
+        Response<Object> upsertResp;
+        Response<java.util.Map<String, String>> metaResp;
+        try (pipeline) {
+            upsertResp = pipeline.fcall(upsertFunctionNameBytes, routedKeys, args);
+            metaResp = pipeline.hgetAll(indexMetaKey);
+            if (upsertResp == null || metaResp == null) {
+                long version = toLong(callBinary(upsertFunctionNameBytes, routedKeys, args));
+                if (version < 0L) {
+                    throw new OptimisticWriteConflictException(
+                            operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+                }
+                return new SingleUpsertWithMeta(version, null, false);
+            }
+            pipeline.sync();
+        } catch (UnsupportedOperationException unsupported) {
+            long version = toLong(callBinary(upsertFunctionNameBytes, routedKeys, args));
+            if (version < 0L) {
+                throw new OptimisticWriteConflictException(
+                        operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+            }
+            return new SingleUpsertWithMeta(version, null, false);
+        } catch (RuntimeException failure) {
+            RedisTenantProducer.transportFailure(failure);
+            throw failure;
+        }
+        Object result;
+        try {
+            result = upsertResp.get();
+        } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+            if (failure.getMessage() != null && failure.getMessage().contains("CacheDB tenant access denied")) {
+                throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException("atomic write");
+            }
+            if (!missingFunction(failure) || !config.autoLoadLibrary()) throw failure;
+            result = callBinary(upsertFunctionNameBytes, routedKeys, args);
+        }
+        long version = toLong(result);
+        if (version < 0L) {
+            throw new OptimisticWriteConflictException(
+                    operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
+        }
+        return new SingleUpsertWithMeta(version, metaResp.get(), true);
+    }
+
     public record BinaryUpsertRequest(
             List<byte[]> keys,
             byte[] rawPayload,
@@ -436,8 +779,13 @@ public final class RedisFunctionExecutor {
             boolean cacheEntity) {}
 
     public List<Long> upsertBatchBinary(List<BinaryUpsertRequest> requests) {
+        return upsertBatchBinaryWithMeta(requests, null).versions();
+    }
+
+    BatchUpsertWithMeta upsertBatchBinaryWithMeta(
+            List<BinaryUpsertRequest> requests, List<String> indexMetaKeys) {
         if (requests == null || requests.isEmpty()) {
-            return List.of();
+            return new BatchUpsertWithMeta(List.of(), List.of(), indexMetaKeys != null);
         }
         if (requests.size() > 128) {
             throw new IllegalArgumentException("Upsert chunks contain at most 128 rows");
@@ -467,10 +815,76 @@ public final class RedisFunctionExecutor {
                     request.cacheEntity(),
                     -1L));
         }
+        boolean wantMeta = jedis.supportsBatchUpsertPipeline()
+                && indexMetaKeys != null && indexMetaKeys.size() == requests.size();
+        boolean useSingleBatch = canUseSingleBatchFcallBytes(framedKeys, framedArgs);
+        ArrayList<Response<java.util.Map<String, String>>> metaResps = wantMeta ? new ArrayList<>(requests.size()) : null;
+        if (useSingleBatch) {
+            int n = framedKeys.size();
+            ArrayList<byte[]> flatKeys = new ArrayList<>(n * 9);
+            ArrayList<byte[]> flatArgs = new ArrayList<>(1 + n * 32);
+            flatArgs.add(RedisBinaryKeyPrefixes.encodeLongAscii(n));
+            for (int i = 0; i < n; i++) {
+                List<byte[]> rk = framedKeys.get(i);
+                List<byte[]> ra = framedArgs.get(i);
+                flatKeys.addAll(rk);
+                flatArgs.add(RedisBinaryKeyPrefixes.encodeLongAscii(rk.size()));
+                flatArgs.add(RedisBinaryKeyPrefixes.encodeLongAscii(ra.size()));
+                flatArgs.addAll(ra);
+            }
+            long epoch = reloadEpoch;
+            Response<Object> batchResp;
+            boolean metaCaptured = false;
+            try (AbstractPipeline pipeline = jedis.pipeline()) {
+                batchResp = pipeline.fcall(upsertBatchFunctionNameBytes, flatKeys, flatArgs);
+                if (wantMeta) {
+                    for (int i = 0; i < n; i++) {
+                        String mk = indexMetaKeys.get(i);
+                        metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                    }
+                    metaCaptured = true;
+                }
+                pipeline.sync();
+            }
+            Object raw = null;
+            boolean fallbackPerRow = false;
+            try {
+                raw = batchResp.get();
+            } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+                if (failure.getMessage() != null && failure.getMessage().contains("CacheDB tenant access denied")) {
+                    throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException("atomic batch write");
+                }
+                if (!missingFunction(failure)) throw failure;
+                if (config.autoLoadLibrary()) {
+                    reload(epoch);
+                    try {
+                        raw = sendBinary(upsertBatchFunctionNameBytes, flatKeys, flatArgs);
+                    } catch (redis.clients.jedis.exceptions.JedisDataException stillMissing) {
+                        if (!missingFunction(stillMissing)) throw stillMissing;
+                        fallbackPerRow = true;
+                    }
+                } else {
+                    fallbackPerRow = true;
+                }
+            }
+            if (!fallbackPerRow) {
+                List<Long> versions = parseBatchVersions(raw, n);
+                List<java.util.Map<String, String>> metas = extractMetas(metaResps, metaCaptured);
+                return new BatchUpsertWithMeta(versions, metas, metaCaptured);
+            }
+            if (metaResps != null) metaResps.clear();
+        }
+
         ArrayList<Response<Object>> responses = new ArrayList<>(requests.size());
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (int i = 0; i < requests.size(); i++) {
                 responses.add(pipeline.fcall(upsertFunctionNameBytes, framedKeys.get(i), framedArgs.get(i)));
+            }
+            if (wantMeta) {
+                for (int i = 0; i < requests.size(); i++) {
+                    String mk = indexMetaKeys.get(i);
+                    metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                }
             }
             pipeline.sync();
         }
@@ -492,7 +906,7 @@ public final class RedisFunctionExecutor {
             }
             versions.add(version);
         }
-        return List.copyOf(versions);
+        return new BatchUpsertWithMeta(List.copyOf(versions), extractMetas(metaResps, wantMeta), wantMeta);
     }
 
     public <T, ID> long patch(List<String> keys, WriteOperation<T, ID> operation,

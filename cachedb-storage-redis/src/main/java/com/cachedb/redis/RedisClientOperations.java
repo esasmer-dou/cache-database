@@ -62,6 +62,16 @@ public interface RedisClientOperations extends AutoCloseable {
         return false;
     }
 
+    /** True when direct native ZADD is supported without Lua fallback when LRU eviction is disabled. */
+    default boolean supportsDirectHotSetZadd() {
+        return false;
+    }
+
+    /** True when the client supports single-FCALL batch upsert and piggybacked HGETALL pipelines. */
+    default boolean supportsBatchUpsertPipeline() {
+        return false;
+    }
+
     default byte[] getBytes(byte[] key) {
         return commands().get(key);
     }

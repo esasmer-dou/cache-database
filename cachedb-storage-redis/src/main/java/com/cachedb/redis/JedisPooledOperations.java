@@ -81,6 +81,14 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
         return true;
     }
 
+    @Override public boolean supportsDirectHotSetZadd() {
+        return true;
+    }
+
+    @Override public boolean supportsBatchUpsertPipeline() {
+        return true;
+    }
+
     @Override public java.util.Optional<java.util.List<String>> zrangeWithPayloads(String indexKey,
             String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit) {
         return fetchOrderedPayloads(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);

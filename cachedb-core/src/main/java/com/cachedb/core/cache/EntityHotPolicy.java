@@ -182,6 +182,29 @@ public record EntityHotPolicy(
 
     public <T> boolean shouldAdmit(
             T entity,
+            com.reactor.cachedb.core.model.EntityMetadata<T, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<T> codec,
+            CacheAdmissionSource source) {
+        return shouldAdmit(entity, metadata, codec, source, null);
+    }
+
+    public <T> boolean shouldAdmit(
+            T entity,
+            com.reactor.cachedb.core.model.EntityMetadata<T, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<T> codec,
+            CacheAdmissionSource source,
+            Instant now) {
+        if (mode == EntityHotPolicyMode.CUSTOM_PREDICATE && entity != null && codec != null && metadata != null && codec.directColumnAccess()) {
+            return shouldAdmit(
+                    com.reactor.cachedb.core.model.DirectEntityColumnMap.viewOrColumns(entity, metadata, codec),
+                    source,
+                    now);
+        }
+        return shouldAdmit(entity, codec, source, now);
+    }
+
+    public <T> boolean shouldAdmit(
+            T entity,
             com.reactor.cachedb.core.model.EntityCodec<T> codec,
             CacheAdmissionSource source,
             Instant now) {

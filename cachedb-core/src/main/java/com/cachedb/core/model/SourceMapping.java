@@ -46,6 +46,16 @@ public record SourceMapping<T>(
         }
     }
 
+    /**
+     * Direct ordinal-based JDBC row decoder implemented by generated {@code @CacheSourceRecord}
+     * bindings, eliminating per-row {@code Map} wrappers, {@code HashMap.get} lookups, and
+     * per-row {@code Object[]} allocations during snapshot reads.
+     */
+    public interface DirectRowDecoder<T> extends Function<Map<String, Object>, T> {
+        int[] resolveOrdinals(String[] columnLabels);
+        T decodeRow(Object[] values, int[] ordinals);
+    }
+
     public static <T, ID> SourceMapping<T> entity(
             EntityMetadata<T, ID> metadata, EntityCodec<T> codec) {
         Objects.requireNonNull(codec, "codec");

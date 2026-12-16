@@ -378,6 +378,130 @@ public final class JsonValues {
         void write(JsonTokenWriter writer, T value, JsonCodecLimits limits) throws IOException;
     }
 
+    @FunctionalInterface
+    public interface TokenReader<T> {
+        T read(JsonTokenReader reader, JsonCodecLimits limits) throws IOException;
+    }
+
+    public static String string(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextStringOrNull();
+    }
+
+    public static BigDecimal decimal(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextBigDecimalOrNull();
+    }
+
+    public static BigInteger bigInteger(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextBigIntegerOrNull();
+    }
+
+    public static Long longValue(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextLongOrNull();
+    }
+
+    public static Integer integer(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextIntegerOrNull();
+    }
+
+    public static Short shortValue(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextShortOrNull();
+    }
+
+    public static Byte byteValue(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextByteOrNull();
+    }
+
+    public static Double doubleValue(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextDoubleOrNull();
+    }
+
+    public static Float floatValue(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextFloatOrNull();
+    }
+
+    public static Boolean bool(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextBooleanOrNull();
+    }
+
+    public static Character character(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        String value = reader.nextStringOrNull();
+        if (value == null) return null;
+        if (value.length() != 1) throw new IOException("Expected one JSON character");
+        return value.charAt(0);
+    }
+
+    public static int intPrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextIntPrimitive();
+    }
+
+    public static long longPrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextLongPrimitive();
+    }
+
+    public static short shortPrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextShortPrimitive();
+    }
+
+    public static byte bytePrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextBytePrimitive();
+    }
+
+    public static double doublePrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextDoublePrimitive();
+    }
+
+    public static float floatPrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextFloatPrimitive();
+    }
+
+    public static boolean booleanPrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextBooleanPrimitive();
+    }
+
+    public static char charPrimitive(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        Character c = character(reader, limits);
+        return c == null ? '\0' : c.charValue();
+    }
+
+    public static <T> T mappedString(
+            JsonTokenReader reader, JsonCodecLimits limits, Function<String, T> decode)
+            throws IOException {
+        String value = reader.nextStringOrNull();
+        return value == null ? null : decode.apply(value);
+    }
+
+    public static <T> List<T> list(JsonTokenReader reader, JsonCodecLimits limits, TokenReader<T> decoder)
+            throws IOException {
+        if (reader.isNull()) return null;
+        reader.beginArray();
+        List<T> result = new ArrayList<>();
+        while (reader.hasNextInArray()) {
+            if (result.size() >= limits.maxArrayElements())
+                throw new IOException("JSON array element budget exceeded");
+            result.add(decoder.read(reader, limits));
+            reader.afterArrayElement();
+        }
+        reader.endArray();
+        return result;
+    }
+
+    public static <T> Map<String, T> map(
+            JsonTokenReader reader, JsonCodecLimits limits, TokenReader<T> decoder) throws IOException {
+        if (reader.isNull()) return null;
+        reader.beginObject();
+        Map<String, T> result = new LinkedHashMap<>();
+        int count = 0;
+        while (reader.hasNextInObject()) {
+            if (++count > limits.maxArrayElements())
+                throw new IOException("JSON map entry budget exceeded");
+            String key = reader.nextName();
+            result.put(key, decoder.read(reader, limits));
+            reader.afterObjectValue();
+        }
+        reader.endObject();
+        return result;
+    }
+
     public static void string(JsonTokenWriter writer, String value, JsonCodecLimits limits)
             throws IOException {
         JsonStrings.write(writer, value, limits);

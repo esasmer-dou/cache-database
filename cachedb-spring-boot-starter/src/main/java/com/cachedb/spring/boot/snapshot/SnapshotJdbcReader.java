@@ -118,13 +118,20 @@ final class SnapshotJdbcReader {
                 int[] types = new int[columns.length];
                 for (int i = 0; i < types.length; i++) types[i] = metadata.getColumnType(i + 1);
                 RowLayout layout = new RowLayout(columns);
+                var decoder = table.decoder();
+                com.reactor.cachedb.core.model.SourceMapping.DirectRowDecoder<T> directDecoder =
+                        (decoder instanceof com.reactor.cachedb.core.model.SourceMapping.DirectRowDecoder<T> direct)
+                                ? direct
+                                : null;
+                int[] directOrdinals = directDecoder != null ? directDecoder.resolveOrdinals(columns) : null;
+                Object[] reusableValues = directDecoder != null ? new Object[columns.length] : null;
                 while (result.next()) {
                     if ((rowCount & 255) == 0) check.run();
                     if (++budget.rows > settings.maxSourceRows()
                             || (table.bounded() && rowCount >= settings.maxRowsPerSource()))
                         throw new IllegalStateException(
                                 "Snapshot source row budget exceeded: " + table.name());
-                    Object[] values = new Object[columns.length];
+                    Object[] values = directDecoder != null ? reusableValues : new Object[columns.length];
                     for (int i = 0; i < columns.length; i++) {
                         Object value =
                                 switch (types[i]) {
@@ -152,10 +159,10 @@ final class SnapshotJdbcReader {
                         check.run();
                         budget.checkedBytes = budget.bytes;
                     }
-                    consumer.accept(
-                            Objects.requireNonNull(
-                                    table.decoder().apply(new Row(layout, values)),
-                                    "Null source row"));
+                    T decoded = directDecoder != null
+                            ? directDecoder.decodeRow(values, directOrdinals)
+                            : decoder.apply(new Row(layout, values));
+                    consumer.accept(Objects.requireNonNull(decoded, "Null source row"));
                     rowCount++;
                 }
             }

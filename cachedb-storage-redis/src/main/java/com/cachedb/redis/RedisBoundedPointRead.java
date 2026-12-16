@@ -27,17 +27,38 @@ final class RedisBoundedPointRead {
             local values=redis.call('MGET',unpack(KEYS))
             local ttls={}
             for i,key in ipairs(KEYS) do
-              if ARGV[i+1]=='1' then ttls[i]=redis.call('PTTL',key)
+              if ARGV[i+1]=='1' then ttls[i]=values[i] and redis.call('PTTL',key) or -2
               elseif ARGV[i+1]=='0' then ttls[i]=-3
               else return redis.error_reply('CACHEDB_READ_SHAPE') end
             end
             return {values,ttls}
             """;
     private static final byte[] SCRIPT_BYTES = SCRIPT.getBytes(StandardCharsets.UTF_8);
-    private static final byte[] SCRIPT_SHA = "f62a82f4c8bf727352de66640d7ffd7c9d918676"
-            .getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SCRIPT_SHA = sha1Ascii(SCRIPT_BYTES);
+    private static final byte[] ONE_BYTES = {'1'};
+    private static final byte[] ZERO_BYTES = {'0'};
+
+    private static byte[] sha1Ascii(byte[] script) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-1").digest(script);
+            return java.util.HexFormat.of().formatHex(digest).getBytes(StandardCharsets.US_ASCII);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-1 unavailable", impossible);
+        }
+    }
+
     record KeyPair(String entity, String tombstone, boolean needTtl) {}
     record Result(RedisPointRead[] reads, long contentBytes) {}
+    record RawRead(byte[] payload, byte[] tombstone, long ttlMillis, long observedAtNanos) {
+        RedisPointRead toPointRead() {
+            return new RedisPointRead(
+                    payload == null ? null : new String(payload, StandardCharsets.UTF_8),
+                    tombstone == null ? null : new String(tombstone, StandardCharsets.UTF_8),
+                    ttlMillis,
+                    observedAtNanos);
+        }
+    }
+    record RawResult(RawRead[] reads, long contentBytes) {}
     private record Position(int request, boolean entity, boolean needTtl) {}
     private static final class Group {
         final List<byte[]> keys = new ArrayList<>();
@@ -49,6 +70,16 @@ final class RedisBoundedPointRead {
     }
 
     static Result readMeasured(RedisClientOperations client, List<KeyPair> requests, long maxBytes) {
+        RawResult raw = readMeasuredRaw(client, requests, maxBytes);
+        RawRead[] rawReads = raw.reads();
+        RedisPointRead[] results = new RedisPointRead[rawReads.length];
+        for (int i = 0; i < rawReads.length; i++) {
+            results[i] = rawReads[i].toPointRead();
+        }
+        return new Result(results, raw.contentBytes());
+    }
+
+    static RawResult readMeasuredRaw(RedisClientOperations client, List<KeyPair> requests, long maxBytes) {
         if (requests.isEmpty() || requests.size() > 512 || maxBytes < 1 || maxBytes > 16L * 1024 * 1024)
             throw new IllegalArgumentException("Invalid bounded point-read batch");
         var groups = new LinkedHashMap<Integer, Group>();
@@ -58,8 +89,8 @@ final class RedisBoundedPointRead {
             add(groups, client.clustered(), request.tombstone(), new Position(i, false, false));
         }
         long observed = System.nanoTime(); // Conservative TTL origin, before every network/decoding cost.
-        var payloads = new String[requests.size()];
-        var tombstones = new String[requests.size()];
+        var payloads = new byte[requests.size()][];
+        var tombstones = new byte[requests.size()][];
         var ttls = new long[requests.size()];
         Arrays.fill(ttls, RedisPointRead.TTL_NOT_REQUESTED);
         long totalBytes = 0;
@@ -69,7 +100,7 @@ final class RedisBoundedPointRead {
             var arguments = new ArrayList<byte[]>(group.keys.size() + 1);
             arguments.add(Long.toString(remaining).getBytes(StandardCharsets.US_ASCII));
             for (Position position : group.positions)
-                arguments.add((position.needTtl() ? "1" : "0").getBytes(StandardCharsets.US_ASCII));
+                arguments.add(position.needTtl() ? ONE_BYTES : ZERO_BYTES);
             {
                 Object raw = fetch(client, group.keys, arguments);
                 if (!(raw instanceof List<?> pair) || pair.size() != 2
@@ -89,18 +120,17 @@ final class RedisBoundedPointRead {
                     Position position = group.positions.get(i);
                     if (position.needTtl() ? ttl < -2 : ttl != RedisPointRead.TTL_NOT_REQUESTED)
                         throw malformed();
-                    String text = bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
                     if (position.entity()) {
-                        payloads[position.request()] = text;
+                        payloads[position.request()] = bytes;
                         ttls[position.request()] = ttl;
-                    } else tombstones[position.request()] = text;
+                    } else tombstones[position.request()] = bytes;
                 }
             }
         }
-        var results = new RedisPointRead[requests.size()];
+        var results = new RawRead[requests.size()];
         for (int i = 0; i < results.length; i++)
-            results[i] = new RedisPointRead(payloads[i], tombstones[i], ttls[i], observed);
-        return new Result(results, totalBytes);
+            results[i] = new RawRead(payloads[i], tombstones[i], ttls[i], observed);
+        return new RawResult(results, totalBytes);
     }
 
     private static Object fetch(RedisClientOperations client, List<byte[]> keys, List<byte[]> arguments) {

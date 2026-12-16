@@ -100,13 +100,27 @@ public final class RedisDurabilityTracker {
         }
         if (ids.size() > 10_000) throw new IllegalArgumentException("At most 10000 durability advances per batch");
         ArrayList<String> keys = new ArrayList<>(ids.size());
-        ArrayList<String> args = new ArrayList<>(ids.size());
         for (int index = 0; index < ids.size(); index++) {
+            keys.add(keyStrategy.durabilityKey(namespace, ids.get(index)));
+        }
+        advanceBatchKeys(keys, versions);
+    }
+
+    /** Multi-namespace batched durability advance executed in 1 RTT (or 1 pipelined batch across Cluster slots). */
+    void advanceBatchKeys(List<String> keys, List<Long> versions) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        if (versions == null || versions.size() != keys.size()) {
+            throw new IllegalArgumentException("versions must align with keys");
+        }
+        if (keys.size() > 10_000) throw new IllegalArgumentException("At most 10000 durability advances per batch");
+        ArrayList<String> args = new ArrayList<>(keys.size());
+        for (int index = 0; index < keys.size(); index++) {
             Long version = versions.get(index);
             if (version == null || version <= 0) {
                 throw new IllegalArgumentException("versions must be greater than zero");
             }
-            keys.add(keyStrategy.durabilityKey(namespace, ids.get(index)));
             args.add(String.valueOf(version));
         }
         if (jedis.clustered()) {

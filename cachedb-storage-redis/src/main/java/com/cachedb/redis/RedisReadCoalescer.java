@@ -49,6 +49,9 @@ final class RedisReadCoalescer implements AutoCloseable {
     record AsyncBatchRead(
             CompletableFuture<RedisPointRead[]> result,
             CompletableFuture<Void> physical) {}
+    record AsyncRawBatchRead(
+            CompletableFuture<RedisBoundedPointRead.RawRead[]> result,
+            CompletableFuture<Void> physical) {}
 
     record State(int inFlight, int asyncDirect, int syncDirect, int queued, long queuedBytes,
             int asyncAdmitted, int deadlineAlarms, int deadlineDeliveries,
@@ -129,12 +132,19 @@ final class RedisReadCoalescer implements AutoCloseable {
     }
 
     RedisPointRead readSync(String entity, String tombstone, boolean needTtl) {
-        Request request = new Request(entity, tombstone, needTtl, false);
+        return (RedisPointRead) readSyncInternal(new Request(entity, tombstone, needTtl, false, false));
+    }
+
+    RedisBoundedPointRead.RawRead readSyncRaw(String entity, String tombstone, boolean needTtl) {
+        return (RedisBoundedPointRead.RawRead) readSyncInternal(new Request(entity, tombstone, needTtl, false, true));
+    }
+
+    private Object readSyncInternal(Request request) {
         Batch immediate;
         try { immediate = admit(request); }
         catch (RuntimeException | Error failure) {
             request.physicallyFinished();
-            request.deliver(null, failure);
+            request.deliverRaw(null, failure);
             throw failure;
         }
         if (immediate != null) execute(immediate); // No dispatch, executor hop or parked worker for the first sync read.
@@ -145,23 +155,33 @@ final class RedisReadCoalescer implements AutoCloseable {
         } catch (TimeoutException timeout) {
             var failure = timeout(timeout);
             if (unlink(request)) request.physicallyFinished();
-            request.deliver(null, failure);
+            request.deliverRaw(null, failure);
             throw failure;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             if (unlink(request)) request.physicallyFinished();
             var failure = new JedisConnectionException("Interrupted waiting for Redis point read", interrupted);
-            request.deliver(null, failure);
+            request.deliverRaw(null, failure);
             throw failure;
         } catch (ExecutionException failed) {
-            return RedisReadCoalescer.<RuntimeException, RedisPointRead>rethrow(failed.getCause());
+            return RedisReadCoalescer.<RuntimeException, Object>rethrow(failed.getCause());
         }
     }
 
+    @SuppressWarnings("unchecked")
     CompletableFuture<RedisPointRead> readAsync(String entity, String tombstone, boolean needTtl) {
+        return (CompletableFuture<RedisPointRead>) (CompletableFuture<?>) readAsyncInternal(entity, tombstone, needTtl, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    CompletableFuture<RedisBoundedPointRead.RawRead> readAsyncRaw(String entity, String tombstone, boolean needTtl) {
+        return (CompletableFuture<RedisBoundedPointRead.RawRead>) (CompletableFuture<?>) readAsyncInternal(entity, tombstone, needTtl, true);
+    }
+
+    private CompletableFuture<Object> readAsyncInternal(String entity, String tombstone, boolean needTtl, boolean rawBinary) {
         Request request;
         try {
-            request = new Request(entity, tombstone, needTtl, true);
+            request = new Request(entity, tombstone, needTtl, true, rawBinary);
         } catch (RuntimeException invalid) {
             return CompletableFuture.failedFuture(invalid);
         }
@@ -176,7 +196,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             if (immediate != null) dispatch(immediate);
         } catch (RuntimeException | Error failure) {
             request.physicallyFinished();
-            request.deliver(null, failure);
+            request.deliverRaw(null, failure);
         }
         return request.future;
     }
@@ -187,6 +207,19 @@ final class RedisReadCoalescer implements AutoCloseable {
      * and 1 deadline timer. Returns {@code null} when saturated so caller falls back to FIFO queue.
      */
     AsyncBatchRead tryReadBatchAsync(List<RedisBoundedPointRead.KeyPair> keys) {
+        AsyncRawBatchRead raw = tryReadBatchAsyncRaw(keys);
+        if (raw == null) return null;
+        CompletableFuture<RedisPointRead[]> converted = raw.result().thenApply(rawReads -> {
+            RedisPointRead[] out = new RedisPointRead[rawReads.length];
+            for (int i = 0; i < rawReads.length; i++) {
+                out[i] = rawReads[i] == null ? null : rawReads[i].toPointRead();
+            }
+            return out;
+        });
+        return new AsyncBatchRead(converted, raw.physical());
+    }
+
+    AsyncRawBatchRead tryReadBatchAsyncRaw(List<RedisBoundedPointRead.KeyPair> keys) {
         if (keys == null || keys.size() <= 1 || keys.size() > 512) {
             return null;
         }
@@ -211,7 +244,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             lock.unlock();
         }
         DeliveryLease ownedLease = lease;
-        CompletableFuture<RedisPointRead[]> result = new CompletableFuture<>();
+        CompletableFuture<RedisBoundedPointRead.RawRead[]> result = new CompletableFuture<>();
         CompletableFuture<Void> physical = new CompletableFuture<>();
         AtomicBoolean deliveryClaimed = new AtomicBoolean();
         AtomicBoolean admissionReleased = new AtomicBoolean();
@@ -233,7 +266,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         try {
             beforeWorkerStart.run();
             Thread.ofVirtual().name("cachedb-redis-read-batch").inheritInheritableThreadLocals(false).start(() -> {
-                RedisPointRead[] reads = null;
+                RedisBoundedPointRead.RawRead[] reads = null;
                 Throwable failure = null;
                 long contentBytes = 0L;
                 try {
@@ -241,7 +274,7 @@ final class RedisReadCoalescer implements AutoCloseable {
                         batches.increment();
                         transported.add(keys.size());
                         coalesced.add(keys.size() - 1L);
-                        var measured = RedisBoundedPointRead.readMeasured(client, keys, config.maxReplyBytes());
+                        var measured = RedisBoundedPointRead.readMeasuredRaw(client, keys, config.maxReplyBytes());
                         reads = measured.reads();
                         contentBytes = measured.contentBytes();
                     }
@@ -251,10 +284,10 @@ final class RedisReadCoalescer implements AutoCloseable {
                                     || "ERR CACHEDB_READ_BUDGET".equals(budget.getMessage()))) {
                         // Budget-only retry: fall back to sequential bounded individual reads.
                         try {
-                            reads = new RedisPointRead[keys.size()];
+                            reads = new RedisBoundedPointRead.RawRead[keys.size()];
                             for (int i = 0; i < keys.size(); i++) {
                                 if (result.isDone() || deadline - System.nanoTime() <= 0) break;
-                                var single = RedisBoundedPointRead.readMeasured(
+                                var single = RedisBoundedPointRead.readMeasuredRaw(
                                         client, List.of(keys.get(i)), config.maxReplyBytes());
                                 reads[i] = single.reads()[0];
                                 contentBytes += single.contentBytes();
@@ -328,7 +361,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             rawFinished.set(true);
             releaseAdmission.run();
         }
-        return new AsyncBatchRead(result, physical);
+        return new AsyncRawBatchRead(result, physical);
     }
 
     private Batch admit(Request request) {
@@ -459,7 +492,7 @@ final class RedisReadCoalescer implements AutoCloseable {
                 keys.add(new RedisBoundedPointRead.KeyPair(request.entity, request.tombstone, request.needTtl));
             }
         }
-        RedisPointRead[] results = null;
+        RedisBoundedPointRead.RawRead[] results = null;
         long contentBytes = 0;
         Throwable failure = null;
         try {
@@ -467,7 +500,7 @@ final class RedisReadCoalescer implements AutoCloseable {
                 batches.increment();
                 transported.add(keys.size());
                 coalesced.add(Math.max(0, keys.size() - 1));
-                var measured = RedisBoundedPointRead.readMeasured(client, keys, config.maxReplyBytes());
+                var measured = RedisBoundedPointRead.readMeasuredRaw(client, keys, config.maxReplyBytes());
                 results = measured.reads();
                 contentBytes = measured.contentBytes();
             }
@@ -483,7 +516,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             failure = transportFailure;
         }
         // Map before delivery; skipped/cancelled requests do not shift other identities' positions.
-        var mapped = new RedisPointRead[current.size()];
+        var mapped = new RedisBoundedPointRead.RawRead[current.size()];
         if (results != null) {
             int index = 0;
             for (int i = 0; i < current.size(); i++)
@@ -495,11 +528,11 @@ final class RedisReadCoalescer implements AutoCloseable {
         return finish(batch, mapped, failure, contentBytes, false, retainSynchronousSuccessor);
     }
 
-    private void finish(Batch batch, RedisPointRead[] results, Throwable failure) {
+    private void finish(Batch batch, RedisBoundedPointRead.RawRead[] results, Throwable failure) {
         finish(batch, results, failure, 0, false, false);
     }
 
-    private Batch finish(Batch batch, RedisPointRead[] results, Throwable failure, long contentBytes,
+    private Batch finish(Batch batch, RedisBoundedPointRead.RawRead[] results, Throwable failure, long contentBytes,
             boolean debatch, boolean retainSynchronousSuccessor) {
         boolean synchronousOnly = !debatch && batch.synchronousOnly();
         boolean retain = retainSynchronousSuccessor && synchronousOnly;
@@ -550,8 +583,8 @@ final class RedisReadCoalescer implements AutoCloseable {
                     Throwable rejection = closed ? rejected("Redis read runtime is closed")
                             : timeout(new TimeoutException("Redis point-read deadline elapsed before debatching"));
                     for (Request request : abandoned) request.physicallyFinished();
-                    for (Request request : abandoned) if (!request.async) request.deliver(null, rejection);
-                    for (Request request : abandoned) if (request.async) request.deliver(null, rejection);
+                    for (Request request : abandoned) if (!request.async) request.deliverRaw(null, rejection);
+                    for (Request request : abandoned) if (request.async) request.deliverRaw(null, rejection);
                     abandoned.clear();
                 }
                 Boolean outerOwner = callbackOwner.get();
@@ -619,7 +652,7 @@ final class RedisReadCoalescer implements AutoCloseable {
     }
 
 
-    private void deliverBatch(Batch batch, RedisPointRead[] results, Throwable failure) {
+    private void deliverBatch(Batch batch, RedisBoundedPointRead.RawRead[] results, Throwable failure) {
         // Physical stages of every row precede all data callbacks, even when those callbacks block.
         for (Request request : batch.requests()) request.physicallyFinished();
         for (int pass = 0; pass < 2; pass++) {
@@ -628,11 +661,11 @@ final class RedisReadCoalescer implements AutoCloseable {
                 if (request == null || request.async != (pass == 1)) continue;
                 batch.requests().set(i, null); // Do not retain completed sibling futures behind another callback.
                 Throwable error = failure;
-                RedisPointRead result = results == null ? null : results[i];
+                RedisBoundedPointRead.RawRead result = results == null ? null : results[i];
                 if (results != null) results[i] = null;
                 if (error == null && (result == null || request.deadline - System.nanoTime() <= 0))
                     error = timeout(new TimeoutException("Redis point-read delivery deadline elapsed"));
-                request.deliver(result, error);
+                request.deliverRaw(result, error);
             }
         }
     }
@@ -708,7 +741,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         finally { lock.unlock(); }
     }
 
-    CompletableFuture<Void> physicalCompletion(CompletableFuture<RedisPointRead> read) {
+    CompletableFuture<Void> physicalCompletion(CompletableFuture<?> read) {
         if (read instanceof RedisReadCoalescer.ReadFuture owned) {
             if (owned.request.owner != this) throw new IllegalArgumentException("Read belongs to another Redis runtime");
             return owned.request.physical;
@@ -776,8 +809,8 @@ final class RedisReadCoalescer implements AutoCloseable {
             Thread.ofVirtual().name("cachedb-redis-read-close").inheritInheritableThreadLocals(false)
                     .start(() -> {
                         var failure = rejected("Redis read runtime is closed");
-                        for (Request request : chunk) if (!request.async) { request.physicallyFinished(); request.deliver(null, failure); }
-                        for (Request request : chunk) if (request.async) { request.physicallyFinished(); request.deliver(null, failure); }
+                        for (Request request : chunk) if (!request.async) { request.physicallyFinished(); request.deliverRaw(null, failure); }
+                        for (Request request : chunk) if (request.async) { request.physicallyFinished(); request.deliverRaw(null, failure); }
                     });
         }
         lock.lock();
@@ -803,6 +836,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         final String tombstone;
         final boolean needTtl;
         final boolean async;
+        final boolean rawBinary;
         final long retainedBytes;
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.timeoutMillis());
         final RedisReadCoalescer owner = RedisReadCoalescer.this;
@@ -821,11 +855,12 @@ final class RedisReadCoalescer implements AutoCloseable {
         volatile boolean queueReserved; // Held through definite physical completion, including debatching.
         boolean individual; // A budget-only retry must not be merged again.
 
-        Request(String entity, String tombstone, boolean needTtl, boolean async) {
+        Request(String entity, String tombstone, boolean needTtl, boolean async, boolean rawBinary) {
             this.entity = validKey(entity);
             this.tombstone = validKey(tombstone);
             this.needTtl = needTtl;
             this.async = async;
+            this.rawBinary = rawBinary;
             retainedBytes = 512L + 2L * (entity.length() + tombstone.length());
         }
 
@@ -887,13 +922,17 @@ final class RedisReadCoalescer implements AutoCloseable {
             }
         }
 
-        void deliver(RedisPointRead value, Throwable failure) {
+        void deliverRaw(RedisBoundedPointRead.RawRead raw, Throwable failure) {
             if (!deliveryClaimed.compareAndSet(false, true)) return;
             cancelAlarm();
+            Object value = null;
+            if (failure == null && raw != null) {
+                value = rawBinary ? raw : raw.toPointRead();
+            }
             completeClaimed(value, failure);
         }
 
-        void completeClaimed(RedisPointRead value, Throwable failure) {
+        void completeClaimed(Object value, Throwable failure) {
             try {
                 if (failure == null) future.complete(value);
                 else future.completeExceptionally(failure);
@@ -910,7 +949,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         }
     }
 
-    private final class ReadFuture extends CompletableFuture<RedisPointRead> {
+    private final class ReadFuture extends CompletableFuture<Object> {
         private final Request request;
         ReadFuture(Request request) { this.request = request; }
         @Override public boolean cancel(boolean mayInterruptIfRunning) {

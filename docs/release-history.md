@@ -4,13 +4,14 @@ English | [Türkçe](../tr/docs/surum-gecmisi.md) · [Changelog](../CHANGELOG.md
 
 All published CacheDB artifacts are available without authentication from the public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) and as downloadable bundles on [GitHub Releases](https://github.com/esasmer-dou/cache-database/releases).
 
-- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.7](releases/v0.19.7.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
+- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.8](releases/v0.19.8.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
 - **Java 17 applications:** Use **[0.18.1](releases/v0.18.1.md)** on the `0.18.x` maintenance line.
 
 ## Releases
 
 | Version | Date | Java | Highlights |
 | --- | --- | --- | --- |
+| **[0.19.8](releases/v0.19.8.md)** | 2026-12-16 | 21+ | Zero-copy off-heap L1 decoding (2.14×, -36.9% heap) & decimal binary codecs (3.16×, -59.5% heap), 2-RTT `entity_upsert_v019_batch` & key-grouped indexing (up to 9.5× fewer cmds), default `~SC2:` streams (-59.2% RAM, -31.0% heap), O(1) write coalescer, 1-SQL cold-fence `PATCH` preloads (8.80×), 1-RTT 0-CLOB Oracle fence, 1-RTT SQL Server `OPENJSON`, 512-row adaptive SQL bursts, zero-Jackson Spring Cache (-70.9% heap), lock-free `VarHandle` Micrometer (1.18× at 8T), clean VT async (-15.9% heap), single pooled cursor fingerprint (2.33×), pipelined jobs (13→4 RTTs), zero-copy JSON (1.70×, -68.1% heap), reusable AES-GCM buffers (-35.9% heap), slice compression (-92.8% heap), and zero-Map snapshot hydration (-29.2% heap) |
 | **[0.19.7](releases/v0.19.7.md)** | 2026-12-14 | 21+ | Zero-copy typed projection codecs (-86.9% heap, 6.7× faster), pooled raw binary DEFLATE (-80.7% heap) & AES-GCM crypto (3.1× faster), prefix/token index diffing (-83.3% commands), ASCII zero-alloc off-heap L1, 4-leader multi-tenant write coalescing (2.02×), 5–25 ms L1 tracking, Cluster durability/worker pipelining (50→1 & 128→1 RTT), 1-RTT Oracle fences, 1-plan SQL Server `OPENJSON`, cached PG `COPY` temp tables, and lock-free telemetry/Spring Cache |
 | **[0.19.6](releases/v0.19.6.md)** | 2026-12-13 | 21+ | Compact `_b` write-behind FCALLs (-76% hash fields, -38–53% bytes), cross-shard SQL batch merging, 1-RTT Cluster batched compaction completion (128 → 1 RTT), zero-write async query planner, score-bounded ZSET scans (-99.3% elements), 512-row PG UNNEST/streaming COPY, 1-RTT batched `findAllAsync` (128 → 1 RTT), pipelined hot-set eviction (385 → 3 RTTs), and non-blocking guardrails |
 | **[0.19.5](releases/v0.19.5.md)** | 2026-12-12 | 21+ | End-to-end raw `byte[]` binary Redis wire transport (-48% alloc, +34–55% RPS), zero-GC native off-heap ring-slab L1 tier (-99.5% heap, up to 2 GiB / 4M entries), 1-RTT atomic Lua tenant quota (-83% RTT), RocksDB-style adaptive write coalescer (-95.5% TCP RTTs), compact binary write-behind streams (-55.6% wire), zero-Map admission, O(N) batch decoder, and cache-line padded virtual-thread codec pools |

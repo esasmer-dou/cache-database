@@ -63,6 +63,31 @@ public final class RouteCacheContext {
         }
     }
 
+    public static <A, T> T supplyWithContract(
+            RouteCacheContract contract, java.util.function.Function<A, T> fn, A arg) {
+        Objects.requireNonNull(fn, "fn");
+        RouteCacheContract previous = CURRENT_CONTRACT.get();
+        if (contract == previous) {
+            try {
+                return fn.apply(arg);
+            } finally {
+                if (CURRENT_CONTRACT.get() != previous) {
+                    restore(previous);
+                }
+            }
+        }
+        if (contract == null) {
+            CURRENT_CONTRACT.remove();
+        } else {
+            CURRENT_CONTRACT.set(contract);
+        }
+        try {
+            return fn.apply(arg);
+        } finally {
+            restore(previous);
+        }
+    }
+
     private static void restore(RouteCacheContract previous) {
         if (previous == null) {
             CURRENT_CONTRACT.remove();

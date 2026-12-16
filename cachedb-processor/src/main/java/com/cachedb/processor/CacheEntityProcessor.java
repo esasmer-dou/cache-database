@@ -2003,6 +2003,59 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             }
             builder.append("                default -> throw new IllegalArgumentException(\"Unknown patch column: \" + column);\n            };\n        }\n");
         }
+        renderApplyPatch(builder, model, wide);
+    }
+
+    private void renderApplyPatch(StringBuilder builder, EntityModel model, boolean wide) {
+        String entity = model.simpleName();
+        int fieldCount = model.persistedFields().size();
+        builder.append("        @Override\n")
+                .append("        public ").append(entity)
+                .append(" applyPatch(").append(entity).append(" current, Map<String, Object> delta) {\n")
+                .append("            if (delta == null || delta.isEmpty()) return current;\n");
+        if (wide) {
+            int chunks = (fieldCount + 127) / 128;
+            builder.append("            ").append(entity).append(" copy = new ").append(entity).append("();\n");
+            for (int chunk = 0; chunk < chunks; chunk++) {
+                builder.append("            applyPatch").append(chunk).append("(current, copy, delta);\n");
+            }
+            builder.append("            return copy;\n        }\n");
+            for (int chunk = 0; chunk < chunks; chunk++) {
+                int start = chunk * 128;
+                int end = Math.min(start + 128, fieldCount);
+                builder.append("        private static void applyPatch").append(chunk).append("(")
+                        .append(entity).append(" current, ").append(entity).append(" copy, Map<String, Object> delta) {\n");
+                for (int i = start; i < end; i++) {
+                    FieldModel field = model.persistedFields().get(i);
+                    String col = javaStringLiteral(field.columnName());
+                    builder.append("            copy.").append(field.fieldName()).append(" = delta.containsKey(").append(col).append(") ? ")
+                            .append(fromColumnExpression("delta.get(" + col + ")", field))
+                            .append(" : current.").append(field.fieldName()).append(";\n");
+                }
+                builder.append("        }\n");
+            }
+        } else if (model.recordType()) {
+            builder.append("            return new ").append(entity).append("(\n");
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                String col = javaStringLiteral(field.columnName());
+                builder.append("                    delta.containsKey(").append(col).append(") ? ")
+                        .append(fromColumnExpression("delta.get(" + col + ")", field))
+                        .append(" : current.").append(field.fieldName()).append("()")
+                        .append(i == fieldCount - 1 ? "\n" : ",\n");
+            }
+            builder.append("            );\n        }\n");
+        } else {
+            builder.append("            ").append(entity).append(" copy = new ").append(entity).append("();\n");
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                String col = javaStringLiteral(field.columnName());
+                builder.append("            copy.").append(field.fieldName()).append(" = delta.containsKey(").append(col).append(") ? ")
+                        .append(fromColumnExpression("delta.get(" + col + ")", field))
+                        .append(" : current.").append(field.fieldName()).append(";\n");
+            }
+            builder.append("            return copy;\n        }\n");
+        }
     }
 
     private void writePackageSpringConfigurationClass(String packageName) {
@@ -2668,8 +2721,15 @@ public final class CacheEntityProcessor extends AbstractProcessor {
     private void renderEncryptedCodec(StringBuilder out, EntityModel model) {
         String entity = model.simpleName();
         int fieldCount = model.persistedFields().size();
-        out.append("    private static final class Codec implements EntityCodec<").append(entity).append("> {\n")
-                .append("        private final com.reactor.cachedb.core.crypto.JcaFieldEncryption encryption;\n");
+        out.append("    private static final class Codec implements EntityCodec<").append(entity).append("> {\n");
+        for (int i = 0; i < fieldCount; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.enumType() && field.codecTypeName() == null && field.encryption() == null) {
+                out.append("        private static final ").append(field.typeName()).append("[] ENUM_VALUES_")
+                        .append(i).append(" = ").append(field.typeName()).append(".values();\n");
+            }
+        }
+        out.append("        private final com.reactor.cachedb.core.crypto.JcaFieldEncryption encryption;\n");
         for (FieldModel field : model.persistedFields()) if (field.codecTypeName() != null)
             out.append("        private final ").append(field.codecTypeName()).append(' ').append(field.fieldName().toUpperCase()).append("_CODEC;\n");
         out.append("        private Codec() { encryption = null;\n");
@@ -2726,7 +2786,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 out.append("                String cipher").append(i).append(" = reader.readString(").append(i).append(");\n");
             } else {
                 out.append("                ").append(field.typeName()).append(" val").append(i).append(" = ")
-                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, i, "reader", true)).append(";\n");
             }
         }
         out.append("                reader.finish();\n")
@@ -2820,7 +2880,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                 out.append("                String cipher").append(i).append(" = reader.readString(").append(i).append(");\n");
             } else {
                 out.append("                ").append(field.typeName()).append(" val").append(i).append(" = ")
-                        .append(binaryReadExpression(field, i, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, i, "reader", true)).append(";\n");
             }
         }
         out.append("                reader.finish();\n")
@@ -2914,9 +2974,16 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         encryptedEnd(out);
         encryptedStart(out, "Map<String, Object> toIndexColumns(" + entity + " entity)");
         encryptedContext(out, model, "entity", false);
-        out.append("                Map<String, Object> columns = new LinkedHashMap<>(").append((fieldCount * 4 + 2) / 3 + 1).append(");\n");
+        int indexFieldCount = 0;
         for (FieldModel field : model.persistedFields()) {
             if (field.encryption() != null && !field.encryption().blindIndex()) continue;
+            if (!model.indexedColumns().contains(field.columnName()) && field.encryption() == null) continue;
+            indexFieldCount++;
+        }
+        out.append("                Map<String, Object> columns = new LinkedHashMap<>(").append((indexFieldCount * 4 + 2) / 3 + 1).append(");\n");
+        for (FieldModel field : model.persistedFields()) {
+            if (field.encryption() != null && !field.encryption().blindIndex()) continue;
+            if (!model.indexedColumns().contains(field.columnName()) && field.encryption() == null) continue;
             String value = field.encryption() == null ? toColumnValueExpression(model, field)
                     : "encryption.blindIndex(" + javaStringLiteral(field.encryption().keyRing()) + ", "
                     + javaStringLiteral(model.redisNamespace()) + ", " + javaStringLiteral(field.columnName())
@@ -2963,6 +3030,31 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         }
         out.append("                        default -> throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();\n")
                 .append("                    };\n                    result.put(entry.getKey(), normalized);\n                }\n                return result;\n");
+        encryptedEnd(out);
+        encryptedStart(out, entity + " applyPatch(" + entity + " current, Map<String, Object> delta)");
+        out.append("                if (delta == null || delta.isEmpty()) return current;\n");
+        if (model.recordType()) {
+            out.append("                return new ").append(entity).append("(\n");
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                String col = javaStringLiteral(field.columnName());
+                out.append("                        delta.containsKey(").append(col).append(") ? ")
+                        .append(fromColumnExpression("delta.get(" + col + ")", field))
+                        .append(" : current.").append(field.fieldName()).append("()")
+                        .append(i == fieldCount - 1 ? "\n" : ",\n");
+            }
+            out.append("                );\n");
+        } else {
+            out.append("                ").append(entity).append(" copy = new ").append(entity).append("();\n");
+            for (int i = 0; i < fieldCount; i++) {
+                FieldModel field = model.persistedFields().get(i);
+                String col = javaStringLiteral(field.columnName());
+                out.append("                copy.").append(field.fieldName()).append(" = delta.containsKey(").append(col).append(") ? ")
+                        .append(fromColumnExpression("delta.get(" + col + ")", field))
+                        .append(" : current.").append(field.fieldName()).append(";\n");
+            }
+            out.append("                return copy;\n");
+        }
         encryptedEnd(out);
         renderEncryptedIntentCodec(out, model);
         renderEncryptedQueueCodec(out, model);
@@ -3444,12 +3536,40 @@ public final class CacheEntityProcessor extends AbstractProcessor {
         int count = model.persistedFields().size();
         int chunks = (count + 127) / 128;
         String entity = model.simpleName();
-        builder.append("    private static final class Codec implements EntityCodec<").append(entity).append("> {\n")
-                .append("        private static final Map<String, Integer> FIELD_INDEX = fieldIndexes();\n")
+        builder.append("    private static final class Codec implements EntityCodec<").append(entity).append("> {\n");
+        for (int i = 0; i < count; i++) {
+            FieldModel field = model.persistedFields().get(i);
+            if (field.enumType() && field.codecTypeName() == null) {
+                builder.append("        private static final ").append(field.typeName()).append("[] ENUM_VALUES_")
+                        .append(i).append(" = ").append(field.typeName()).append(".values();\n");
+            }
+        }
+        builder.append("        private static final Map<String, Integer> FIELD_INDEX = fieldIndexes();\n")
+                .append("        private static final Map<String, Integer> FIELD_INDEX_LOWER = fieldIndexesLower();\n")
                 .append("        private static Map<String, Integer> fieldIndexes() {\n")
                 .append("            Map<String, Integer> fields = new LinkedHashMap<>(").append(count * 4 / 3 + 2).append(");\n");
         for (int chunk = 0; chunk < chunks; chunk++) builder.append("            index").append(chunk).append("(fields);\n");
         builder.append("            return java.util.Collections.unmodifiableMap(fields);\n        }\n")
+                .append("        private static Map<String, Integer> fieldIndexesLower() {\n")
+                .append("            Map<String, Integer> lower = new java.util.HashMap<>(").append(count * 4 / 3 + 2).append(");\n")
+                .append("            for (Map.Entry<String, Integer> e : FIELD_INDEX.entrySet()) lower.putIfAbsent(e.getKey().toLowerCase(java.util.Locale.ROOT), e.getValue());\n")
+                .append("            return java.util.Collections.unmodifiableMap(lower);\n        }\n")
+                .append("        @Override public boolean directResultSetAccess() { return true; }\n")
+                .append("        @Override public int[] resolveResultSetOrdinals(String[] columnLabels) {\n")
+                .append("            int[] ordinals = new int[").append(count).append("];\n")
+                .append("            java.util.Arrays.fill(ordinals, -1);\n")
+                .append("            for (int i = 0; i < columnLabels.length; i++) {\n")
+                .append("                String label = columnLabels[i];\n")
+                .append("                if (label == null) continue;\n")
+                .append("                Integer idx = FIELD_INDEX_LOWER.get(label.toLowerCase(java.util.Locale.ROOT));\n")
+                .append("                if (idx != null && ordinals[idx] < 0) ordinals[idx] = i + 1;\n")
+                .append("            }\n")
+                .append("            return ordinals;\n        }\n")
+                .append("        @Override public ").append(entity)
+                .append(" fromResultSet(java.sql.ResultSet rs, int[] ordinals) throws java.sql.SQLException {\n")
+                .append("            ").append(entity).append(" entity = new ").append(entity).append("();\n");
+        for (int chunk = 0; chunk < chunks; chunk++) builder.append("            readResultSet").append(chunk).append("(entity, rs, ordinals);\n");
+        builder.append("            return entity;\n        }\n")
                 .append("        public boolean binaryWireCodec() { return true; }\n")
                 .append("        public byte[] toWireBytes(").append(entity).append(" entity) {\n")
                 .append("            var writer = com.reactor.cachedb.core.codec.BinaryPayloadCodec.writer(")
@@ -3517,7 +3637,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             for (int index = start; index < end; index++) {
                 FieldModel field = model.persistedFields().get(index);
                 builder.append("            entity.").append(field.fieldName()).append(" = ")
-                        .append(binaryReadExpression(field, index, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, index, "reader", true)).append(";\n");
             }
             builder.append("        }\n")
                     .append("        private static void writeStringWire").append(chunk).append("(").append(entity).append(" entity, com.reactor.cachedb.core.codec.BinaryPayloadCodec.StringWriter writer) {\n");
@@ -3528,7 +3648,7 @@ public final class CacheEntityProcessor extends AbstractProcessor {
             for (int index = start; index < end; index++) {
                 FieldModel field = model.persistedFields().get(index);
                 builder.append("            entity.").append(field.fieldName()).append(" = ")
-                        .append(binaryReadExpression(field, index, "reader")).append(";\n");
+                        .append(binaryReadExpression(field, index, "reader", true)).append(";\n");
             }
             builder.append("        }\n")
                     .append("        private static void encode").append(chunk).append("(").append(entity).append(" entity, StringBuilder payload) {\n");
@@ -3555,6 +3675,14 @@ public final class CacheEntityProcessor extends AbstractProcessor {
                     .append("        private static void writeColumns").append(chunk).append("(").append(entity).append(" entity, Map<String, Object> columns) {\n");
             for (FieldModel field : model.persistedFields().subList(start, end)) builder.append("            columns.put(")
                     .append(javaStringLiteral(field.columnName())).append(", ").append(toColumnValueExpression(model, field)).append(");\n");
+            builder.append("        }\n")
+                    .append("        private static void readResultSet").append(chunk).append("(").append(entity)
+                    .append(" entity, java.sql.ResultSet rs, int[] ordinals) throws java.sql.SQLException {\n");
+            for (int index = start; index < end; index++) {
+                FieldModel field = model.persistedFields().get(index);
+                builder.append(resultSetReadStatement(field, index));
+                builder.append("            entity.").append(field.fieldName()).append(" = rsVal").append(index).append(";\n");
+            }
             builder.append("        }\n");
         }
         builder.append("    }\n");

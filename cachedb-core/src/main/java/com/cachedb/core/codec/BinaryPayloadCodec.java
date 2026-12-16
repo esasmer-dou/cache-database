@@ -52,6 +52,10 @@ public final class BinaryPayloadCodec {
             new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
     private static final java.util.concurrent.atomic.AtomicReferenceArray<char[]> VT_CHAR_POOL =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+    private static final java.util.concurrent.atomic.AtomicLong VT_BYTE_SEEDED =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong VT_CHAR_SEEDED =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private static int vtStripe() {
         long tid = Thread.currentThread().threadId();
@@ -60,6 +64,32 @@ public final class BinaryPayloadCodec {
 
     private static int vtNextStripe(int slot) {
         return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static byte[] trySeedVtByteSlot(int slot) {
+        int rawIndex = slot >>> VT_POOL_STRIDE_SHIFT;
+        long bit = 1L << rawIndex;
+        long seen = VT_BYTE_SEEDED.get();
+        while ((seen & bit) == 0L) {
+            if (VT_BYTE_SEEDED.compareAndSet(seen, seen | bit)) {
+                return new byte[POOLED_BYTE_BUF_SIZE];
+            }
+            seen = VT_BYTE_SEEDED.get();
+        }
+        return null;
+    }
+
+    private static char[] trySeedVtCharSlot(int slot) {
+        int rawIndex = slot >>> VT_POOL_STRIDE_SHIFT;
+        long bit = 1L << rawIndex;
+        long seen = VT_CHAR_SEEDED.get();
+        while ((seen & bit) == 0L) {
+            if (VT_CHAR_SEEDED.compareAndSet(seen, seen | bit)) {
+                return new char[POOLED_CHAR_BUF_SIZE];
+            }
+            seen = VT_CHAR_SEEDED.get();
+        }
+        return null;
     }
 
     private static ScratchHolder tryClaimByteScratch(int minSize) {
@@ -98,13 +128,19 @@ public final class BinaryPayloadCodec {
     private BinaryPayloadCodec() {}
 
     public static boolean isBinaryFrame(byte[] wire) {
+        return wire != null && isBinaryFrame(wire, 0, wire.length);
+    }
+
+    public static boolean isBinaryFrame(byte[] wire, int offset, int length) {
         return wire != null
-                && wire.length >= 3
-                && wire[0] == MAGIC_0
-                && (wire[1] == VERSION_2
-                        || wire[1] == VERSION_3_ENVELOPE
-                        || wire[1] == VERSION_4_TYPED
-                        || wire[1] == PayloadCompressionCodec.BINARY_COMPRESSED_MAGIC_1);
+                && offset >= 0
+                && length >= 3
+                && offset + length <= wire.length
+                && wire[offset] == MAGIC_0
+                && (wire[offset + 1] == VERSION_2
+                        || wire[offset + 1] == VERSION_3_ENVELOPE
+                        || wire[offset + 1] == VERSION_4_TYPED
+                        || wire[offset + 1] == PayloadCompressionCodec.BINARY_COMPRESSED_MAGIC_1);
     }
 
     public static boolean isTypedBinaryFrame(byte[] wire, int offset, int length) {
@@ -209,12 +245,23 @@ public final class BinaryPayloadCodec {
                 this.buf = scratchOwner.byteBuf;
             } else if (initial <= POOLED_BYTE_BUF_SIZE && Thread.currentThread().isVirtual()) {
                 int slot = vtStripe();
-                byte[] pooled = VT_BYTE_POOL.getAndSet(slot, null);
+                byte[] pooled = VT_BYTE_POOL.getOpaque(slot) != null ? VT_BYTE_POOL.getAndSet(slot, null) : null;
+                if (pooled == null) {
+                    pooled = trySeedVtByteSlot(slot);
+                }
                 if (pooled == null) {
                     int alt = vtNextStripe(slot);
-                    pooled = VT_BYTE_POOL.getAndSet(alt, null);
-                    if (pooled != null) {
-                        slot = alt;
+                    if (VT_BYTE_POOL.getOpaque(alt) != null) {
+                        pooled = VT_BYTE_POOL.getAndSet(alt, null);
+                        if (pooled != null) {
+                            slot = alt;
+                        }
+                    }
+                    if (pooled == null) {
+                        pooled = trySeedVtByteSlot(alt);
+                        if (pooled != null) {
+                            slot = alt;
+                        }
                     }
                 }
                 if (pooled != null) {
@@ -398,7 +445,14 @@ public final class BinaryPayloadCodec {
         public void writeBigDecimal(int ordinal, BigDecimal value) {
             if (value == null) return;
             markPresent(ordinal);
-            writeZigZagInt(value.scale());
+            int scale = value.scale();
+            writeZigZagInt(scale);
+            if (scale == 0 && value.precision() <= 18) {
+                ensureCapacity(1);
+                buf[pos++] = 0;
+                writeZigZagLong(value.longValue());
+                return;
+            }
             BigInteger unscaled = value.unscaledValue();
             if (unscaled.bitLength() <= 63) {
                 ensureCapacity(1);
@@ -875,12 +929,23 @@ public final class BinaryPayloadCodec {
                 this.buf = scratchOwner.charBuf;
             } else if (initial <= POOLED_CHAR_BUF_SIZE && Thread.currentThread().isVirtual()) {
                 int slot = vtStripe();
-                char[] pooled = VT_CHAR_POOL.getAndSet(slot, null);
+                char[] pooled = VT_CHAR_POOL.getOpaque(slot) != null ? VT_CHAR_POOL.getAndSet(slot, null) : null;
+                if (pooled == null) {
+                    pooled = trySeedVtCharSlot(slot);
+                }
                 if (pooled == null) {
                     int alt = vtNextStripe(slot);
-                    pooled = VT_CHAR_POOL.getAndSet(alt, null);
-                    if (pooled != null) {
-                        slot = alt;
+                    if (VT_CHAR_POOL.getOpaque(alt) != null) {
+                        pooled = VT_CHAR_POOL.getAndSet(alt, null);
+                        if (pooled != null) {
+                            slot = alt;
+                        }
+                    }
+                    if (pooled == null) {
+                        pooled = trySeedVtCharSlot(alt);
+                        if (pooled != null) {
+                            slot = alt;
+                        }
                     }
                 }
                 if (pooled != null) {
@@ -1060,7 +1125,14 @@ public final class BinaryPayloadCodec {
         public void writeBigDecimal(int ordinal, BigDecimal value) {
             if (value == null) return;
             markPresent(ordinal);
-            writeZigZagInt(value.scale());
+            int scale = value.scale();
+            writeZigZagInt(scale);
+            if (scale == 0 && value.precision() <= 18) {
+                ensureCapacity(1);
+                buf[pos++] = '0';
+                writeZigZagLong(value.longValue());
+                return;
+            }
             BigInteger unscaled = value.unscaledValue();
             if (unscaled.bitLength() <= 63) {
                 ensureCapacity(1);
@@ -1176,62 +1248,67 @@ public final class BinaryPayloadCodec {
             char[] chars = this.buf;
             int charCount = this.pos;
             try {
-                // Fast ASCII path: compute exact UTF-8 byte length; if ASCII, copy directly.
-                int utf8Len = 0;
-                boolean ascii = true;
-                for (int i = 0; i < charCount; i++) {
-                    char c = chars[i];
-                    if (c < 0x80) {
-                        utf8Len++;
-                    } else {
-                        ascii = false;
-                        if (c < 0x800) {
-                            utf8Len += 2;
-                        } else if (Character.isHighSurrogate(c) && i + 1 < charCount
-                                && Character.isLowSurrogate(chars[i + 1])) {
-                            utf8Len += 4;
-                            i++;
-                        } else {
-                            utf8Len += 3;
-                        }
-                    }
-                }
-                byte[] out = new byte[prefixLen + utf8Len];
+                // Single-pass optimistic ASCII copy: falls back cleanly on first non-ASCII char.
+                byte[] out = new byte[prefixLen + charCount];
                 if (prefixLen > 0) {
                     System.arraycopy(prefixBytes, 0, out, 0, prefixLen);
                 }
                 int outPos = prefixLen;
-                if (ascii) {
-                    for (int i = 0; i < charCount; i++) {
-                        out[outPos++] = (byte) chars[i];
+                for (int i = 0; i < charCount; i++) {
+                    char c = chars[i];
+                    if (c >= 0x80) {
+                        return finishUtf8Slow(chars, charCount, out, outPos, i, prefixLen);
                     }
-                } else {
-                    for (int i = 0; i < charCount; i++) {
-                        char c = chars[i];
-                        if (c < 0x80) {
-                            out[outPos++] = (byte) c;
-                        } else if (c < 0x800) {
-                            out[outPos++] = (byte) (0xC0 | (c >>> 6));
-                            out[outPos++] = (byte) (0x80 | (c & 0x3F));
-                        } else if (Character.isHighSurrogate(c) && i + 1 < charCount
-                                && Character.isLowSurrogate(chars[i + 1])) {
-                            int cp = Character.toCodePoint(c, chars[++i]);
-                            out[outPos++] = (byte) (0xF0 | (cp >>> 18));
-                            out[outPos++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
-                            out[outPos++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
-                            out[outPos++] = (byte) (0x80 | (cp & 0x3F));
-                        } else {
-                            out[outPos++] = (byte) (0xE0 | (c >>> 12));
-                            out[outPos++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
-                            out[outPos++] = (byte) (0x80 | (c & 0x3F));
-                        }
-                    }
+                    out[outPos++] = (byte) c;
                 }
                 return out;
             } finally {
                 releaseCharScratchOnly();
                 this.buf = null;
             }
+        }
+
+        private static byte[] finishUtf8Slow(
+                char[] chars, int charCount, byte[] asciiPrefix, int asciiWritten, int firstNonAscii, int prefixLen) {
+            int extraLen = 0;
+            for (int i = firstNonAscii; i < charCount; i++) {
+                char c = chars[i];
+                if (c < 0x80) {
+                    extraLen++;
+                } else if (c < 0x800) {
+                    extraLen += 2;
+                } else if (Character.isHighSurrogate(c) && i + 1 < charCount
+                        && Character.isLowSurrogate(chars[i + 1])) {
+                    extraLen += 4;
+                    i++;
+                } else {
+                    extraLen += 3;
+                }
+            }
+            byte[] out = new byte[asciiWritten + extraLen];
+            System.arraycopy(asciiPrefix, 0, out, 0, asciiWritten);
+            int outPos = asciiWritten;
+            for (int i = firstNonAscii; i < charCount; i++) {
+                char c = chars[i];
+                if (c < 0x80) {
+                    out[outPos++] = (byte) c;
+                } else if (c < 0x800) {
+                    out[outPos++] = (byte) (0xC0 | (c >>> 6));
+                    out[outPos++] = (byte) (0x80 | (c & 0x3F));
+                } else if (Character.isHighSurrogate(c) && i + 1 < charCount
+                        && Character.isLowSurrogate(chars[i + 1])) {
+                    int cp = Character.toCodePoint(c, chars[++i]);
+                    out[outPos++] = (byte) (0xF0 | (cp >>> 18));
+                    out[outPos++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
+                    out[outPos++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
+                    out[outPos++] = (byte) (0x80 | (cp & 0x3F));
+                } else {
+                    out[outPos++] = (byte) (0xE0 | (c >>> 12));
+                    out[outPos++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+                    out[outPos++] = (byte) (0x80 | (c & 0x3F));
+                }
+            }
+            return out;
         }
 
         private String cachedString;

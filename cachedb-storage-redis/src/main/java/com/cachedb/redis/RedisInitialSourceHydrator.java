@@ -180,7 +180,7 @@ public final class RedisInitialSourceHydrator<T,ID> {
                     || row.payloadBytes()>window.rowBytes()
                     || !row.proof().digest().equals(InitialBootstrapProof.row(window,session,id,row.proof().sourceVersion(),row.redisPayload())))fail(MIGRATION_REQUIRED);
             InitialBootstrapProof.sameLogicalSource(window,row.entity(),codec.fromRedisValue(row.redisPayload()));
-            if(!policy.shouldAdmit(codec.toColumns(row.entity()),CacheAdmissionSource.WARM))fail(INCOMPLETE_INVENTORY);
+            if(!policy.shouldAdmit(row.entity(),metadata,codec,CacheAdmissionSource.WARM))fail(INCOMPLETE_INVENTORY);
             bytes+=row.payloadBytes();if(bytes>window.pageBytes())fail(INVALID_REQUEST);
             proofs.add(row.proof().digest());
             nativeKeys.addAll(List.of(keys.entityKey(metadata.redisNamespace(),id),keys.versionKey(metadata.redisNamespace(),id),

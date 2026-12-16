@@ -7,10 +7,12 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
@@ -47,10 +49,15 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
     private record NearKey(ScopeStamp scope, String encoded) {}
     private static final class ScopeStamp {
         final String hash;
+        final ConcurrentHashMap<String, Cached> entriesByKey;
         volatile CacheDbCacheStore.Generation generation;
         volatile long expires;
         volatile boolean live = true;
-        ScopeStamp(String hash, long expires) { this.hash = hash; this.expires = expires; }
+        ScopeStamp(String hash, long expires, boolean nearEnabled) {
+            this.hash = hash;
+            this.expires = expires;
+            this.entriesByKey = nearEnabled ? new ConcurrentHashMap<>(32) : null;
+        }
     }
     static final class Ticket {
         final Partition partition;
@@ -76,11 +83,8 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         final ReentrantLock lock = new ReentrantLock();
         final LinkedHashMap<String, ScopeStamp> scopes = new LinkedHashMap<>(16, 0.75f, true);
         final LinkedHashMap<NearKey, Cached> entries = new LinkedHashMap<>(16, 0.75f, true);
-        final java.util.concurrent.ConcurrentHashMap<String, ScopeStamp> fastScopes =
-                new java.util.concurrent.ConcurrentHashMap<>(16);
-        final java.util.concurrent.ConcurrentHashMap<NearKey, Cached> fastEntries =
-                new java.util.concurrent.ConcurrentHashMap<>(64);
-        final long[] epochs = new long[16];
+        final ConcurrentHashMap<String, ScopeStamp> fastScopes = new ConcurrentHashMap<>(16);
+        final AtomicLongArray epochs = new AtomicLongArray(16);
         long bytes;
 
         Partition(CacheDbCacheConfiguration config) {
@@ -98,6 +102,7 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             ScopeStamp old = scopes.remove(hash);
             if (old != null) {
                 old.live = false;
+                if (old.entriesByKey != null) old.entriesByKey.clear();
                 fastScopes.remove(hash, old);
                 scopeBudget.release();
             }
@@ -110,7 +115,7 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
                 removeScope(scopes.keySet().iterator().next());
                 if (!scopeBudget.tryAcquire()) return null;
             }
-            ScopeStamp created = new ScopeStamp(hash, now + generationNanos);
+            ScopeStamp created = new ScopeStamp(hash, now + generationNanos, policy.enabled());
             scopes.put(hash, created);
             fastScopes.put(hash, created);
             return created;
@@ -120,7 +125,7 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             Session observed = session;
             if (!observed.ready) return null;
             ScopeStamp scope = fastScopes.get(hash);
-            if (scope == null || !scope.live || scope.generation == null) return null;
+            if (scope == null || !scope.live || scope.generation == null || scope.entriesByKey == null) return null;
             long now = System.nanoTime();
             if (now - scope.expires >= 0) {
                 if (lock.tryLock()) {
@@ -128,12 +133,12 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
                 }
                 return null;
             }
-            NearKey key = new NearKey(scope, encoded);
-            Cached entry = fastEntries.get(key);
+            Cached entry = scope.entriesByKey.get(encoded);
             if (entry == null) return null;
             if (now - entry.expires >= 0) {
                 if (lock.tryLock()) {
                     try {
+                        NearKey key = new NearKey(scope, encoded);
                         if (entries.get(key) == entry) removeEntry(key);
                     } finally { lock.unlock(); }
                 }
@@ -144,15 +149,24 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         }
         Ticket beforeFetch(String hash, String encoded) {
             Session observed = session;
-            if (policy.enabled() && !observed.ready) return new Ticket(this, observed, null, encoded, 0);
+            boolean nearEnabled = policy.enabled();
+            if (nearEnabled && !observed.ready) return new Ticket(this, observed, null, encoded, 0);
+            // Lock-free steady-state fast path when the scope stamp is live and unexpired.
+            ScopeStamp fast = fastScopes.get(hash);
+            if (fast != null && fast.live && System.nanoTime() - fast.expires < 0) {
+                long epoch = nearEnabled ? epochs.get(stripe(encoded)) : 0L;
+                if (!nearEnabled || (session == observed && observed.ready && fast.live)) {
+                    return new Ticket(this, observed, fast, encoded, epoch);
+                }
+            }
             lock.lock();
             try {
-                if (policy.enabled() && (session != observed || !observed.ready))
+                if (nearEnabled && (session != observed || !observed.ready))
                     return new Ticket(this, observed, null, encoded, 0);
                 long now = System.nanoTime();
                 ScopeStamp scope = current(hash, now);
                 if (scope == null) scope = newScope(hash, now);
-                return new Ticket(this, observed, scope, encoded, epochs[stripe(encoded)]);
+                return new Ticket(this, observed, scope, encoded, nearEnabled ? epochs.get(stripe(encoded)) : 0L);
             } finally { lock.unlock(); }
         }
         private boolean current(Ticket ticket) {
@@ -162,6 +176,18 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             return !policy.enabled() || (ticket.session == session && session.ready);
         }
         void observe(Ticket ticket, CacheDbCacheStore.Generation generation) {
+            ScopeStamp fast = ticket.scope;
+            if (fast != null && fast.live
+                    && (!policy.enabled() || (ticket.session == session && session.ready))) {
+                CacheDbCacheStore.Generation existing = fast.generation;
+                if (existing != null && existing.equals(generation)) {
+                    long now = System.nanoTime();
+                    if (fast.expires - now < (generationNanos >>> 1)) {
+                        fast.expires = now + generationNanos;
+                    }
+                    return;
+                }
+            }
             lock.lock();
             try {
                 if (!current(ticket)) return;
@@ -175,49 +201,89 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
                 scope.expires = System.nanoTime() + generationNanos;
             } finally { lock.unlock(); }
         }
+        Cached observeAndAdmit(Ticket ticket, CacheDbCacheStore.State state, String payload, long remainingMillis) {
+            CacheDbCacheStore.Generation generation = state.generation();
+            if (!policy.enabled() || payload == null || remainingMillis <= 0) {
+                observe(ticket, generation);
+                return null;
+            }
+            lock.lock();
+            try {
+                if (!current(ticket)) {
+                    rejectedFills.increment();
+                    return null;
+                }
+                ScopeStamp scope = ticket.scope;
+                if (scope.generation != null && !scope.generation.equals(generation)) {
+                    removeScope(scope.hash);
+                    ScopeStamp fresh = newScope(scope.hash, System.nanoTime());
+                    if (fresh != null) {
+                        fresh.generation = generation;
+                        fresh.expires = System.nanoTime() + generationNanos;
+                    }
+                    rejectedFills.increment();
+                    return null;
+                }
+                if (epochs.get(stripe(ticket.encoded)) != ticket.epoch) {
+                    scope.generation = generation;
+                    scope.expires = System.nanoTime() + generationNanos;
+                    rejectedFills.increment();
+                    return null;
+                }
+                return admitLocked(scope, ticket, state, payload, remainingMillis);
+            } finally { lock.unlock(); }
+        }
         boolean admit(Ticket ticket, CacheDbCacheStore.State state, String payload, long remainingMillis) {
             if (!policy.enabled() || payload == null || remainingMillis <= 0) return false;
             lock.lock();
             try {
-                if (!current(ticket) || epochs[stripe(ticket.encoded)] != ticket.epoch
+                if (!current(ticket) || epochs.get(stripe(ticket.encoded)) != ticket.epoch
                         || ticket.scope.generation != null && !ticket.scope.generation.equals(state.generation())) {
                     rejectedFills.increment();
                     return false;
                 }
-                ScopeStamp scope = ticket.scope;
-                scope.generation = state.generation();
-                long now = System.nanoTime();
-                scope.expires = now + generationNanos;
-                long ttl = Math.min(remainingMillis, policy.ttlSeconds() * 1000L);
-                long weight = 768L + 2L * (scope.hash.length() + ticket.encoded.length() + payload.length());
-                if (weight > policy.maxBytes()) return false;
-                var stale = entries.entrySet().iterator();
-                for (int drained = 0; drained < 16 && stale.hasNext(); drained++) {
-                    var oldest = stale.next();
-                    if (oldest.getKey().scope.live && now - oldest.getValue().expires < 0) break;
-                    bytes -= oldest.getValue().bytes;
-                    fastEntries.remove(oldest.getKey(), oldest.getValue());
-                    stale.remove();
-                }
-                NearKey key = new NearKey(scope, ticket.encoded);
-                removeEntry(key);
-                while (!entries.isEmpty() && (entries.size() >= policy.maxEntries() || bytes + weight > policy.maxBytes()))
-                    removeEntry(entries.keySet().iterator().next());
-                long expires = now + TimeUnit.MILLISECONDS.toNanos(ttl);
-                long soft = policy.softTtlSeconds() == 0 ? expires
-                        : Math.min(expires, now + TimeUnit.SECONDS.toNanos(policy.softTtlSeconds()));
-                Cached inserted = new Cached(state, payload, expires, soft, weight);
-                entries.put(key, inserted);
-                fastEntries.put(key, inserted);
-                bytes += weight;
-                return true;
+                return admitLocked(ticket.scope, ticket, state, payload, remainingMillis) != null;
             } finally { lock.unlock(); }
         }
+        private Cached admitLocked(ScopeStamp scope, Ticket ticket, CacheDbCacheStore.State state,
+                String payload, long remainingMillis) {
+            scope.generation = state.generation();
+            long now = System.nanoTime();
+            scope.expires = now + generationNanos;
+            long ttl = Math.min(remainingMillis, policy.ttlSeconds() * 1000L);
+            long weight = 768L + 2L * (scope.hash.length() + ticket.encoded.length() + payload.length());
+            if (weight > policy.maxBytes()) return null;
+            var stale = entries.entrySet().iterator();
+            for (int drained = 0; drained < 16 && stale.hasNext(); drained++) {
+                var oldest = stale.next();
+                if (oldest.getKey().scope.live && now - oldest.getValue().expires < 0) break;
+                bytes -= oldest.getValue().bytes;
+                if (oldest.getKey().scope.entriesByKey != null) {
+                    oldest.getKey().scope.entriesByKey.remove(oldest.getKey().encoded, oldest.getValue());
+                }
+                stale.remove();
+            }
+            NearKey key = new NearKey(scope, ticket.encoded);
+            removeEntry(key);
+            while (!entries.isEmpty() && (entries.size() >= policy.maxEntries() || bytes + weight > policy.maxBytes()))
+                removeEntry(entries.keySet().iterator().next());
+            long expires = now + TimeUnit.MILLISECONDS.toNanos(ttl);
+            long soft = policy.softTtlSeconds() == 0 ? expires
+                    : Math.min(expires, now + TimeUnit.SECONDS.toNanos(policy.softTtlSeconds()));
+            Cached inserted = new Cached(state, payload, expires, soft, weight);
+            entries.put(key, inserted);
+            if (scope.entriesByKey != null) {
+                scope.entriesByKey.put(ticket.encoded, inserted);
+            }
+            bytes += weight;
+            return inserted;
+        }
         void key(String hash, String encoded) {
+            if (!policy.enabled()) return;
             lock.lock();
             try {
                 int stripe = stripe(encoded);
-                if (++epochs[stripe] == Long.MIN_VALUE) resetLocked();
+                if (epochs.incrementAndGet(stripe) == Long.MIN_VALUE) resetLocked();
                 ScopeStamp scope = scopes.get(hash);
                 if (scope != null) removeEntry(new NearKey(scope, encoded));
             } finally { lock.unlock(); }
@@ -240,15 +306,21 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         private void removeEntry(NearKey key) {
             Cached old = entries.remove(key);
             if (old != null) {
-                fastEntries.remove(key, old);
+                if (key.scope.entriesByKey != null) {
+                    key.scope.entriesByKey.remove(key.encoded, old);
+                }
                 bytes -= old.bytes;
             }
         }
         private void resetLocked() {
             // Scope identities, not a reset numeric counter, protect outstanding tickets from ABA.
-            for (ScopeStamp scope : scopes.values()) scope.live = false;
+            for (ScopeStamp scope : scopes.values()) {
+                scope.live = false;
+                if (scope.entriesByKey != null) scope.entriesByKey.clear();
+            }
             scopeBudget.release(scopes.size());
-            scopes.clear(); fastScopes.clear(); entries.clear(); fastEntries.clear(); bytes = 0; Arrays.fill(epochs, 0);
+            scopes.clear(); fastScopes.clear(); entries.clear(); bytes = 0;
+            for (int i = 0; i < epochs.length(); i++) epochs.set(i, 0L);
         }
         void reset() {
             lock.lock();

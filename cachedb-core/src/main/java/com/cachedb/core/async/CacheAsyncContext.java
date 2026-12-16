@@ -11,6 +11,20 @@ import java.util.Objects;
 public final class CacheAsyncContext {
     private CacheAsyncContext() {}
 
+    /**
+     * Returns true when all 5 contextual channels are empty and the propagator is the built-in
+     * thread-local propagator, so a fresh unpooled Virtual Thread (with inheritInheritableThreadLocals=false)
+     * needs zero context wrapping or ThreadLocalMap allocations.
+     */
+    public static boolean isAllEmpty(TraceContextPropagator propagator) {
+        return propagator == TraceContexts.threadLocal()
+                && TraceContexts.isEmpty()
+                && CacheTenantContext.isEmpty()
+                && !CacheCausalContext.hasRequirements()
+                && RouteCacheContext.currentContract() == null
+                && com.reactor.cachedb.core.observe.CacheObservationContext.isEmpty();
+    }
+
     public static Runnable wrap(TraceContextPropagator propagator, Runnable task) {
         Objects.requireNonNull(propagator, "propagator");
         Objects.requireNonNull(task, "task");

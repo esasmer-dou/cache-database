@@ -28,6 +28,18 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
     public final V decodeValue(String json) throws IOException {
         Objects.requireNonNull(json, "json");
         if (json.length() > limits.maxDocumentChars()) throw new IOException("JSON document character budget exceeded");
+        if (this instanceof GeneratedJsonReader<?> direct) {
+            @SuppressWarnings("unchecked")
+            GeneratedJsonReader<V> generated = (GeneratedJsonReader<V>) direct;
+            try {
+                JsonTokenReader reader = new JsonTokenReader(json, limits);
+                V result = generated.readValue(reader, limits);
+                if (!reader.isEndDocument()) throw new IOException("Trailing JSON content");
+                return result;
+            } catch (RuntimeException failure) {
+                throw new IOException("Invalid JSON value", failure);
+            }
+        }
         try (JsonReader reader = new JsonReader(new UnsynchronizedStringReader(json))) {
             reader.setStrictness(Strictness.STRICT);
             reader.setNestingLimit(limits.maxDepth());
@@ -47,6 +59,27 @@ public abstract class StreamingJsonCodec<V> implements JsonArrayCodec<V>, com.re
         if (json.length() > limits.maxDocumentChars())
             throw new IOException("JSON document character budget exceeded");
         if (json.equals("[]")) return List.of();
+        if (this instanceof GeneratedJsonReader<?> direct) {
+            @SuppressWarnings("unchecked")
+            GeneratedJsonReader<V> generated = (GeneratedJsonReader<V>) direct;
+            try {
+                JsonTokenReader reader = new JsonTokenReader(json, limits);
+                reader.beginArray();
+                int est = Math.min(limits.maxArrayElements(), Math.min(4096, Math.max(16, json.length() / 48)));
+                List<V> values = new ArrayList<>(est);
+                while (reader.hasNextInArray()) {
+                    if (values.size() >= limits.maxArrayElements())
+                        throw new IOException("JSON array element budget exceeded");
+                    values.add(Objects.requireNonNull(generated.readValue(reader, limits), "Null snapshot value"));
+                    reader.afterArrayElement();
+                }
+                reader.endArray();
+                if (!reader.isEndDocument()) throw new IOException("Trailing JSON content");
+                return Collections.unmodifiableList(values);
+            } catch (RuntimeException failure) {
+                throw new IOException("Invalid JSON array for " + valueType().getName(), failure);
+            }
+        }
         try (JsonReader reader = new JsonReader(new UnsynchronizedStringReader(json))) {
             reader.setStrictness(Strictness.STRICT);
             reader.setNestingLimit(limits.maxDepth());

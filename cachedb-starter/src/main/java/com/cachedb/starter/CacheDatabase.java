@@ -417,7 +417,7 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
                         config.redisGuardrail(),
                         effectiveWriteBehindConfig,
                         new RedisFunctionArgsMapper(runtimeTraceContextPropagator)
-                                .withCompactBinaryStream(true)
+                                .withCompactBinaryStream(true, true)
                                 .withNearInvalidationChannel(keyStrategy.nearInvalidationChannel())
                                 .withNearInvalidationPublisher(nearCaches::publishLegacyInvalidations));
         RedisFunctionExecutor backgroundFunctionExecutor =
@@ -427,7 +427,7 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
                         config.redisGuardrail(),
                         effectiveWriteBehindConfig,
                         new RedisFunctionArgsMapper(runtimeTraceContextPropagator)
-                                .withCompactBinaryStream(true)
+                                .withCompactBinaryStream(true, true)
                                 .withNearInvalidationChannel(keyStrategy.nearInvalidationChannel())
                                 .withNearInvalidationPublisher(nearCaches::publishLegacyInvalidations));
         RedisWriteBehindQueue queue =

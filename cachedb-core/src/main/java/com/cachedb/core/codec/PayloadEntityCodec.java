@@ -58,15 +58,40 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
     @Override
     public T fromWireBytes(byte[] wire) {
         if (wire == null) throw new CacheCodecException("Null entity payload");
-        if (delegate.binaryWireCodec() && BinaryPayloadCodec.isBinaryFrame(wire)) {
-            byte[] raw = PayloadCompressionCodec.decompressBytesIfNeeded(wire, PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
-            if (raw.length >= 4 && raw[0] == BinaryPayloadCodec.MAGIC_0
-                    && raw[1] == BinaryPayloadCodec.VERSION_3_ENVELOPE) {
-                int idx = 2;
+        return fromWireBytes(wire, 0, wire.length);
+    }
+
+    @Override
+    public T fromWireBytes(byte[] wire, int offset, int length) {
+        if (wire == null) throw new CacheCodecException("Null entity payload");
+        if (offset < 0 || length < 0 || offset + length > wire.length) {
+            throw new CacheCodecException("Invalid entity payload slice");
+        }
+        if (delegate.binaryWireCodec() && BinaryPayloadCodec.isBinaryFrame(wire, offset, length)) {
+            byte[] raw;
+            int rawOff;
+            int rawLen;
+            if (PayloadCompressionCodec.isBinaryCompressed(wire, offset, length)) {
+                raw = PayloadCompressionCodec.decompressBytesIfNeeded(
+                        wire, offset, length, PayloadCompressionCodec.MAX_PAYLOAD_BYTES);
+                rawOff = 0;
+                rawLen = raw.length;
+            } else {
+                if (length > PayloadCompressionCodec.MAX_PAYLOAD_BYTES) {
+                    throw new CacheCodecException("Payload exceeds byte budget");
+                }
+                raw = wire;
+                rawOff = offset;
+                rawLen = length;
+            }
+            int rawEnd = rawOff + rawLen;
+            if (rawLen >= 4 && raw[rawOff] == BinaryPayloadCodec.MAGIC_0
+                    && raw[rawOff + 1] == BinaryPayloadCodec.VERSION_3_ENVELOPE) {
+                int idx = rawOff + 2;
                 int from = 0;
                 int shift = 0;
                 while (true) {
-                    if (idx >= raw.length || shift > 28) {
+                    if (idx >= rawEnd || shift > 28) {
                         throw new CacheCodecException("Malformed binary schema version header");
                     }
                     int b = raw[idx++] & 0xFF;
@@ -77,16 +102,16 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
                 if (from < 1) throw new CacheCodecException("Invalid schema version");
                 if (from > version) throw new CacheCodecException("Future payload schema is not supported by this reader");
                 if (from == version) {
-                    return delegate.fromWireBytes(raw, idx, raw.length - idx);
+                    return delegate.fromWireBytes(raw, idx, rawEnd - idx);
                 }
-                return fromRedisValue("~v" + from + ':' + new String(raw, idx, raw.length - idx, StandardCharsets.UTF_8));
+                return fromRedisValue("~v" + from + ':' + new String(raw, idx, rawEnd - idx, StandardCharsets.UTF_8));
             }
             if (version == 1) {
-                return delegate.fromWireBytes(raw);
+                return delegate.fromWireBytes(raw, rawOff, rawLen);
             }
             throw new CacheCodecException("Unversioned binary payload cannot bypass schema upcaster for v" + version);
         }
-        return fromRedisValue(new String(wire, StandardCharsets.UTF_8));
+        return fromRedisValue(new String(wire, offset, length, StandardCharsets.UTF_8));
     }
 
     private static byte[] wrapBinaryVersionEnvelope(int schemaVersion, byte[] inner) {
@@ -182,6 +207,9 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
     }
     public Map<String, String> sourceColumnsFromQueued(String id, Map<String, String> queued) {
         return delegate.sourceColumnsFromQueued(id, queued);
+    }
+    @Override public T applyPatch(T current, Map<String, Object> normalizedDelta) {
+        return delegate.applyPatch(current, normalizedDelta);
     }
     public T fromColumns(Map<String, Object> columns) { return delegate.fromColumns(columns); }
     @Override public boolean directResultSetAccess() { return !encryptedMapping() && delegate.directResultSetAccess(); }

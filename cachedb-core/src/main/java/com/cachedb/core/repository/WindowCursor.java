@@ -26,11 +26,45 @@ public final class WindowCursor {
     private static final String REDIS_LEXICAL_VERSION = "3-redis-score-lex-id";
     private static final String REDIS_LONG_LEXICAL_VERSION = "4-redis-long-lex-id";
     private static final int FINGERPRINT_CACHE_MAX = 1_024;
+    private static final int MAX_POOLED_DIGESTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
-    private static final MessageDigest SHA_256_PROTOTYPE = initSha256Prototype();
+    private static final java.util.concurrent.atomic.AtomicReference<DigestSlot> DIGEST_POOL =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicInteger DIGEST_POOL_SIZE =
+            new java.util.concurrent.atomic.AtomicInteger();
     private static final java.util.concurrent.ConcurrentHashMap<String, String> CONTRACT_FINGERPRINT_CACHE =
             new java.util.concurrent.ConcurrentHashMap<>(64);
+
+    private static final class DigestSlot {
+        final MessageDigest digest = initSha256Prototype();
+        DigestSlot next;
+    }
+
+    private static DigestSlot borrowDigest() {
+        while (true) {
+            DigestSlot head = DIGEST_POOL.get();
+            if (head == null) return new DigestSlot();
+            if (DIGEST_POOL.compareAndSet(head, head.next)) {
+                DIGEST_POOL_SIZE.decrementAndGet();
+                head.next = null;
+                return head;
+            }
+        }
+    }
+
+    private static void releaseDigest(DigestSlot slot) {
+        slot.digest.reset();
+        if (DIGEST_POOL_SIZE.incrementAndGet() <= MAX_POOLED_DIGESTS) {
+            while (true) {
+                DigestSlot head = DIGEST_POOL.get();
+                slot.next = head;
+                if (DIGEST_POOL.compareAndSet(head, slot)) return;
+            }
+        } else {
+            DIGEST_POOL_SIZE.decrementAndGet();
+        }
+    }
 
     private WindowCursor() {
     }
@@ -48,6 +82,15 @@ public final class WindowCursor {
 
     public static String contractFingerprint(String contract) {
         return fingerprint(contract);
+    }
+
+    /**
+     * Computes a cursor contract fingerprint directly without inserting into the global
+     * {@code CONTRACT_FINGERPRINT_CACHE}, preventing per-parameter Spring Data window queries
+     * from thrashing the bounded route fingerprint cache.
+     */
+    public static String contractFingerprintUncached(String contract) {
+        return computeFingerprint(contract);
     }
 
     public static String encodeWithFingerprint(Map<String, ?> values, String contractFingerprint) {
@@ -84,6 +127,14 @@ public final class WindowCursor {
 
     public static Map<String, Object> decode(String token, String expectedContract) {
         return decodePayload(token, fingerprint(expectedContract), true);
+    }
+
+    /** Decodes a cursor token against an already-computed contract fingerprint without rehashing. */
+    public static Map<String, Object> decodeWithFingerprint(String token, String expectedFingerprint) {
+        if (expectedFingerprint == null || expectedFingerprint.isBlank()) {
+            throw new IllegalArgumentException("cursor contract fingerprint must not be blank");
+        }
+        return decodePayload(token, expectedFingerprint, true);
     }
 
     private static Map<String, Object> decodePayload(String token, String expectedFingerprint, boolean requireContract) {
@@ -125,10 +176,7 @@ public final class WindowCursor {
             if (contractPresent && (!expectedVersion.equals(version) || actualFingerprint == null)) {
                 throw new IllegalArgumentException("Unsupported CacheDB cursor contract format");
             }
-            if (requireContract && !MessageDigest.isEqual(
-                    expectedFingerprint.getBytes(StandardCharsets.US_ASCII),
-                    actualFingerprint.getBytes(StandardCharsets.US_ASCII)
-            )) {
+            if (requireContract && !constantTimeEquals(expectedFingerprint, actualFingerprint)) {
                 throw new CursorContractMismatchException(expectedFingerprint, actualFingerprint);
             }
             fields.forEach((key, value) -> {
@@ -235,6 +283,32 @@ public final class WindowCursor {
         }
     }
 
+    private static boolean constantTimeEquals(String a, String b) {
+        int len = a.length();
+        if (len != b.length()) {
+            return false;
+        }
+        int diff = 0;
+        for (int i = 0; i < len; i++) {
+            diff |= a.charAt(i) ^ b.charAt(i);
+        }
+        return diff == 0;
+    }
+
+    private static String computeFingerprint(String contract) {
+        if (contract == null || contract.isBlank() || contract.length() > 4_096) {
+            throw new IllegalArgumentException("cursor contract must contain between 1 and 4096 characters");
+        }
+        DigestSlot slot = borrowDigest();
+        try {
+            return URL_ENCODER.encodeToString(
+                    slot.digest.digest(contract.getBytes(StandardCharsets.UTF_8))
+            );
+        } finally {
+            releaseDigest(slot);
+        }
+    }
+
     private static String fingerprint(String contract) {
         if (contract == null || contract.isBlank() || contract.length() > 4_096) {
             throw new IllegalArgumentException("cursor contract must contain between 1 and 4096 characters");
@@ -243,10 +317,7 @@ public final class WindowCursor {
         if (cached != null) {
             return cached;
         }
-        MessageDigest digest = newSha256();
-        String computed = URL_ENCODER.encodeToString(
-                digest.digest(contract.getBytes(StandardCharsets.UTF_8))
-        );
+        String computed = computeFingerprint(contract);
         if (CONTRACT_FINGERPRINT_CACHE.size() >= FINGERPRINT_CACHE_MAX) {
             int evict = FINGERPRINT_CACHE_MAX >>> 2;
             var it = CONTRACT_FINGERPRINT_CACHE.keySet().iterator();
@@ -264,14 +335,6 @@ public final class WindowCursor {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException failure) {
             throw new ExceptionInInitializerError(failure);
-        }
-    }
-
-    private static MessageDigest newSha256() {
-        try {
-            return (MessageDigest) SHA_256_PROTOTYPE.clone();
-        } catch (CloneNotSupportedException unsupported) {
-            return initSha256Prototype();
         }
     }
 

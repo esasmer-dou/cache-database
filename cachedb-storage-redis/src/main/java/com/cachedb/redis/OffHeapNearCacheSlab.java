@@ -40,6 +40,47 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
     private static final int OFF_PAYLOAD_LEN = 44;
     private static final long EMPTY_HASH = 0L;
     private static final int MAX_KEY_BYTES = 4096;
+    private static final int SCRATCH_BUF_SIZE = 4096;
+    private static final int VT_SCRATCH_SLOTS = 64;
+    private static final int VT_SCRATCH_MASK = VT_SCRATCH_SLOTS - 1;
+    private static final int VT_SCRATCH_STRIDE_SHIFT = 4;
+    private static final java.lang.invoke.VarHandle LONG_LE =
+            java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
+    private static final class ReadScratchHolder {
+        byte[] buf;
+        boolean inUse;
+    }
+
+    private static final ThreadLocal<ReadScratchHolder> READ_SCRATCH =
+            ThreadLocal.withInitial(ReadScratchHolder::new);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<byte[]> VT_READ_SCRATCH =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_SCRATCH_SLOTS << VT_SCRATCH_STRIDE_SHIFT);
+    private static final java.util.concurrent.atomic.AtomicLong VT_READ_SCRATCH_SEEDED =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    @FunctionalInterface
+    public interface OffHeapDecoder<R> {
+        R decode(byte[] payload, int offset, int length, long version, boolean softExpired);
+    }
+
+    private static int vtScratchStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_SCRATCH_MASK)) << VT_SCRATCH_STRIDE_SHIFT;
+    }
+
+    private static byte[] trySeedVtScratch(int slot) {
+        int rawIdx = slot >>> VT_SCRATCH_STRIDE_SHIFT;
+        long bit = 1L << rawIdx;
+        long seen = VT_READ_SCRATCH_SEEDED.get();
+        while ((seen & bit) == 0L) {
+            if (VT_READ_SCRATCH_SEEDED.compareAndSet(seen, seen | bit)) {
+                return new byte[SCRATCH_BUF_SIZE];
+            }
+            seen = VT_READ_SCRATCH_SEEDED.get();
+        }
+        return null;
+    }
 
     public record LookupResult(byte[] payload, long expiresAtNanos, long softExpiresAtNanos, long version) {
         public boolean softExpired(long nowNanos) {
@@ -149,12 +190,52 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
         return result;
     }
 
+    public <R> R lookupDecoded(String id, long minVersion, long nowNanos, OffHeapDecoder<R> decoder) {
+        if (closed || id == null || id.isEmpty() || id.length() > MAX_KEY_BYTES || decoder == null) {
+            return null;
+        }
+        long asciiHash = hash64Ascii(id);
+        if (asciiHash != EMPTY_HASH) {
+            Stripe stripe = stripeFor(asciiHash);
+            R result = stripe.lookupDecodedAscii(id, asciiHash, minVersion, nowNanos, decoder);
+            if (result != null) {
+                hits.increment();
+            } else {
+                misses.increment();
+            }
+            return result;
+        }
+        byte[] keyBytes = encodeKey(id);
+        long hash64 = hash64(keyBytes);
+        Stripe stripe = stripeFor(hash64);
+        R result = stripe.lookupDecodedBytes(keyBytes, hash64, minVersion, nowNanos, decoder);
+        if (result != null) {
+            hits.increment();
+        } else {
+            misses.increment();
+        }
+        return result;
+    }
+
     public boolean put(String id, byte[] payload, long redisTtlMillis, long version) {
         if (closed || id == null || id.isEmpty() || id.length() > MAX_KEY_BYTES || payload == null) {
             return false;
         }
         if (redisTtlMillis == -2L || redisTtlMillis == 0L) {
             return false;
+        }
+        long asciiHash = hash64Ascii(id);
+        if (asciiHash != EMPTY_HASH) {
+            long ttlMillis = config.ttlSeconds() * 1000L;
+            if (redisTtlMillis > 0L) {
+                ttlMillis = Math.min(ttlMillis, redisTtlMillis);
+            }
+            long now = System.nanoTime();
+            long expiresAt = now + ttlMillis * 1_000_000L;
+            long softExpiresAt = config.softTtlSeconds() == 0
+                    ? expiresAt
+                    : Math.min(expiresAt, now + config.softTtlSeconds() * 1_000_000_000L);
+            return stripeFor(asciiHash).putAscii(id, asciiHash, payload, expiresAt, softExpiresAt, version, evictions);
         }
         byte[] keyBytes = encodeKey(id);
         return putBytes(keyBytes, payload, redisTtlMillis, version);
@@ -278,14 +359,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
         int i = 0;
         int len = key.length;
         for (; i + 8 <= len; i += 8) {
-            long k = ((long) key[i] & 0xFFL)
-                    | (((long) key[i + 1] & 0xFFL) << 8)
-                    | (((long) key[i + 2] & 0xFFL) << 16)
-                    | (((long) key[i + 3] & 0xFFL) << 24)
-                    | (((long) key[i + 4] & 0xFFL) << 32)
-                    | (((long) key[i + 5] & 0xFFL) << 40)
-                    | (((long) key[i + 6] & 0xFFL) << 48)
-                    | (((long) key[i + 7] & 0xFFL) << 56);
+            long k = (long) LONG_LE.get(key, i);
             k *= 0xBF58476D1CE4E5B9L;
             k ^= k >>> 27;
             k *= 0x94D049BB133111EBL;
@@ -349,6 +423,159 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             this.slabBuf = ByteBuffer.allocateDirect(slabCap).order(ByteOrder.LITTLE_ENDIAN);
         }
 
+        <R> R lookupDecodedAscii(String id, long hash64, long minVersion, long nowNanos, OffHeapDecoder<R> decoder) {
+            ReadScratchHolder holder = null;
+            int vtSlot = -1;
+            byte[] scratch = null;
+            if (!Thread.currentThread().isVirtual()) {
+                ReadScratchHolder h = READ_SCRATCH.get();
+                if (!h.inUse) {
+                    h.inUse = true;
+                    if (h.buf == null) h.buf = new byte[SCRATCH_BUF_SIZE];
+                    holder = h;
+                    scratch = h.buf;
+                }
+            } else {
+                int s = vtScratchStripe();
+                byte[] p = VT_READ_SCRATCH.getOpaque(s) != null ? VT_READ_SCRATCH.getAndSet(s, null) : null;
+                if (p == null) p = trySeedVtScratch(s);
+                if (p != null) {
+                    vtSlot = s;
+                    scratch = p;
+                }
+            }
+            try {
+                int payloadLen = -1;
+                long version = 0L;
+                long softExpiresAt = 0L;
+                byte[] activeBuf = scratch;
+                boolean hit = false;
+
+                long stamp = lock.tryOptimisticRead();
+                if (stamp != 0L) {
+                    ByteBuffer idx = this.indexBuf;
+                    ByteBuffer slab = this.slabBuf;
+                    if (idx != null && slab != null && !closed) {
+                        int keyLen = id.length();
+                        int slot = (int) hash64 & tableMask;
+                        int probes = 0;
+                        while (probes < tableSlots) {
+                            int slotOff = slot * SLOT_BYTES;
+                            long h = idx.getLong(slotOff + OFF_HASH);
+                            if (h == EMPTY_HASH) break;
+                            if (h == hash64) {
+                                long gen = idx.getLong(slotOff + OFF_GEN);
+                                long expiresAt = idx.getLong(slotOff + OFF_EXPIRES);
+                                long softExp = idx.getLong(slotOff + OFF_SOFT_EXPIRES);
+                                long ver = idx.getLong(slotOff + OFF_VERSION);
+                                int physOff = idx.getInt(slotOff + OFF_PHYS);
+                                int pLen = idx.getInt(slotOff + OFF_PAYLOAD_LEN);
+                                if (!lock.validate(stamp)) {
+                                    break;
+                                }
+                                if (physOff >= 0 && pLen >= 0 && physOff + RECORD_HEADER_BYTES <= slabCap) {
+                                    int storedKeyLen = slab.getInt(physOff + 8);
+                                    int storedPayloadLen = slab.getInt(physOff + 12);
+                                    long storedGen = slab.getLong(physOff + 16);
+                                    if (storedGen == gen && storedKeyLen == keyLen && storedPayloadLen == pLen) {
+                                        int keyOff = physOff + RECORD_HEADER_BYTES;
+                                        int payloadOff = keyOff + storedKeyLen;
+                                        if (payloadOff + pLen <= slabCap && keysEqualAscii(slab, keyOff, id)) {
+                                            if (nowNanos - expiresAt >= 0L || ver < minVersion) {
+                                                if (lock.validate(stamp)) return null;
+                                                break;
+                                            }
+                                            byte[] target = (activeBuf != null && pLen <= activeBuf.length)
+                                                    ? activeBuf : new byte[pLen];
+                                            if (pLen > 0) {
+                                                slab.get(payloadOff, target, 0, pLen);
+                                            }
+                                            if (lock.validate(stamp)) {
+                                                activeBuf = target;
+                                                payloadLen = pLen;
+                                                version = ver;
+                                                softExpiresAt = softExp;
+                                                hit = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            slot = (slot + 1) & tableMask;
+                            probes++;
+                        }
+                        if (!hit && lock.validate(stamp)) {
+                            return null;
+                        }
+                    }
+                }
+                if (!hit) {
+                    long readStamp = lock.readLock();
+                    try {
+                        if (closed || indexBuf == null || slabBuf == null) return null;
+                        int keyLen = id.length();
+                        int slot = (int) hash64 & tableMask;
+                        int probes = 0;
+                        while (probes < tableSlots) {
+                            int slotOff = slot * SLOT_BYTES;
+                            long h = indexBuf.getLong(slotOff + OFF_HASH);
+                            if (h == EMPTY_HASH) return null;
+                            if (h == hash64) {
+                                long gen = indexBuf.getLong(slotOff + OFF_GEN);
+                                long expiresAt = indexBuf.getLong(slotOff + OFF_EXPIRES);
+                                long softExp = indexBuf.getLong(slotOff + OFF_SOFT_EXPIRES);
+                                long ver = indexBuf.getLong(slotOff + OFF_VERSION);
+                                int physOff = indexBuf.getInt(slotOff + OFF_PHYS);
+                                int pLen = indexBuf.getInt(slotOff + OFF_PAYLOAD_LEN);
+                                if (physOff >= 0 && pLen >= 0 && physOff + RECORD_HEADER_BYTES <= slabCap) {
+                                    int storedKeyLen = slabBuf.getInt(physOff + 8);
+                                    int storedPayloadLen = slabBuf.getInt(physOff + 12);
+                                    long storedGen = slabBuf.getLong(physOff + 16);
+                                    if (storedGen == gen && storedKeyLen == keyLen && storedPayloadLen == pLen) {
+                                        int keyOff = physOff + RECORD_HEADER_BYTES;
+                                        int payloadOff = keyOff + storedKeyLen;
+                                        if (payloadOff + pLen <= slabCap && keysEqualAscii(slabBuf, keyOff, id)) {
+                                            if (nowNanos - expiresAt >= 0L || ver < minVersion) return null;
+                                            byte[] target = (activeBuf != null && pLen <= activeBuf.length)
+                                                    ? activeBuf : new byte[pLen];
+                                            if (pLen > 0) {
+                                                slabBuf.get(payloadOff, target, 0, pLen);
+                                            }
+                                            activeBuf = target;
+                                            payloadLen = pLen;
+                                            version = ver;
+                                            softExpiresAt = softExp;
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            slot = (slot + 1) & tableMask;
+                            probes++;
+                        }
+                    } finally {
+                        lock.unlockRead(readStamp);
+                    }
+                }
+                if (!hit) return null;
+                return decoder.decode(activeBuf, 0, payloadLen, version, nowNanos - softExpiresAt >= 0L);
+            } finally {
+                if (holder != null) {
+                    holder.inUse = false;
+                } else if (vtSlot >= 0 && scratch != null) {
+                    VT_READ_SCRATCH.lazySet(vtSlot, scratch);
+                }
+            }
+        }
+
+        <R> R lookupDecodedBytes(byte[] keyBytes, long hash64, long minVersion, long nowNanos, OffHeapDecoder<R> decoder) {
+            LookupResult res = lookup(keyBytes, hash64, minVersion, nowNanos);
+            if (res == null) return null;
+            return decoder.decode(res.payload(), 0, res.payload().length, res.version(), res.softExpired(nowNanos));
+        }
+
         LookupResult lookupAscii(String id, long hash64, long minVersion, long nowNanos) {
             long stamp = lock.tryOptimisticRead();
             if (stamp != 0L) {
@@ -406,9 +633,6 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     int storedKeyLen = slab.getInt(physOff + 8);
                     int storedPayloadLen = slab.getInt(physOff + 12);
                     long storedGen = slab.getLong(physOff + 16);
-                    if (optimistic && !lock.validate(stamp)) {
-                        return null;
-                    }
                     if (storedGen == gen && storedKeyLen == keyLen && storedPayloadLen == payloadLen) {
                         int keyOff = physOff + RECORD_HEADER_BYTES;
                         int payloadOff = keyOff + storedKeyLen;
@@ -553,9 +777,6 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     int storedKeyLen = slab.getInt(physOff + 8);
                     int storedPayloadLen = slab.getInt(physOff + 12);
                     long storedGen = slab.getLong(physOff + 16);
-                    if (optimistic && !lock.validate(stamp)) {
-                        return null;
-                    }
                     if (storedGen == gen && storedKeyLen == keyBytes.length && storedPayloadLen == payloadLen) {
                         int keyOff = physOff + RECORD_HEADER_BYTES;
                         int payloadOff = keyOff + storedKeyLen;
@@ -581,21 +802,102 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             int len = expected.length;
             int i = 0;
             for (; i + 8 <= len; i += 8) {
-                long s = slab.getLong(offset + i);
-                long e = ((long) expected[i] & 0xFFL)
-                        | (((long) expected[i + 1] & 0xFFL) << 8)
-                        | (((long) expected[i + 2] & 0xFFL) << 16)
-                        | (((long) expected[i + 3] & 0xFFL) << 24)
-                        | (((long) expected[i + 4] & 0xFFL) << 32)
-                        | (((long) expected[i + 5] & 0xFFL) << 40)
-                        | (((long) expected[i + 6] & 0xFFL) << 48)
-                        | (((long) expected[i + 7] & 0xFFL) << 56);
-                if (s != e) return false;
+                if (slab.getLong(offset + i) != (long) LONG_LE.get(expected, i)) return false;
             }
             for (; i < len; i++) {
                 if (slab.get(offset + i) != expected[i]) return false;
             }
             return true;
+        }
+
+        boolean putAscii(
+                String id,
+                long hash64,
+                byte[] payload,
+                long expiresAt,
+                long softExpiresAt,
+                long version,
+                LongAdder evictions) {
+            int keyLen = id.length();
+            int recordLen = align8(RECORD_HEADER_BYTES + keyLen + payload.length);
+            if (recordLen > maxSingleRecordBytes) {
+                return false;
+            }
+            long stamp = lock.writeLock();
+            try {
+                if (closed || indexBuf == null || slabBuf == null) {
+                    return false;
+                }
+                int existingSlot = findSlotLockedAscii(id, hash64);
+                if (existingSlot >= 0) {
+                    long existingVer = indexBuf.getLong(existingSlot * SLOT_BYTES + OFF_VERSION);
+                    if (existingVer > version) {
+                        return false;
+                    }
+                    int oldPayloadLen = indexBuf.getInt(existingSlot * SLOT_BYTES + OFF_PAYLOAD_LEN);
+                    deleteSlotBackwardShiftLocked(existingSlot);
+                    liveEntries--;
+                    livePayloadBytes -= oldPayloadLen;
+                }
+                while (liveEntries >= maxEntries && tailLogical < headLogical) {
+                    evictOneFromTailLocked(evictions);
+                }
+                int headPhys = (int) (headLogical & slabMask);
+                int remainingAtEnd = slabCap - headPhys;
+                if (recordLen > remainingAtEnd) {
+                    ensureRingSpaceLocked(remainingAtEnd, evictions);
+                    slabBuf.putInt(headPhys, -remainingAtEnd);
+                    headLogical += remainingAtEnd;
+                    headPhys = 0;
+                }
+                ensureRingSpaceLocked(recordLen, evictions);
+                while (liveEntries >= maxEntries && tailLogical < headLogical) {
+                    evictOneFromTailLocked(evictions);
+                }
+                int targetSlot = findEmptySlotLocked(hash64);
+                if (targetSlot < 0) {
+                    return false;
+                }
+                long gen = ++writeGen;
+                slabBuf.putInt(headPhys, recordLen);
+                slabBuf.putInt(headPhys + 4, targetSlot);
+                slabBuf.putInt(headPhys + 8, keyLen);
+                slabBuf.putInt(headPhys + 12, payload.length);
+                slabBuf.putLong(headPhys + 16, gen);
+                int keyOff = headPhys + RECORD_HEADER_BYTES;
+                int i = 0;
+                for (; i + 8 <= keyLen; i += 8) {
+                    long word = (long) id.charAt(i)
+                            | ((long) id.charAt(i + 1) << 8)
+                            | ((long) id.charAt(i + 2) << 16)
+                            | ((long) id.charAt(i + 3) << 24)
+                            | ((long) id.charAt(i + 4) << 32)
+                            | ((long) id.charAt(i + 5) << 40)
+                            | ((long) id.charAt(i + 6) << 48)
+                            | ((long) id.charAt(i + 7) << 56);
+                    slabBuf.putLong(keyOff + i, word);
+                }
+                for (; i < keyLen; i++) {
+                    slabBuf.put(keyOff + i, (byte) id.charAt(i));
+                }
+                if (payload.length > 0) {
+                    slabBuf.put(keyOff + keyLen, payload, 0, payload.length);
+                }
+                headLogical += recordLen;
+                int slotOff = targetSlot * SLOT_BYTES;
+                indexBuf.putLong(slotOff + OFF_HASH, hash64);
+                indexBuf.putLong(slotOff + OFF_GEN, gen);
+                indexBuf.putLong(slotOff + OFF_EXPIRES, expiresAt);
+                indexBuf.putLong(slotOff + OFF_SOFT_EXPIRES, softExpiresAt);
+                indexBuf.putLong(slotOff + OFF_VERSION, version);
+                indexBuf.putInt(slotOff + OFF_PHYS, headPhys);
+                indexBuf.putInt(slotOff + OFF_PAYLOAD_LEN, payload.length);
+                liveEntries++;
+                livePayloadBytes += payload.length;
+                return true;
+            } finally {
+                lock.unlockWrite(stamp);
+            }
         }
 
         boolean put(

@@ -5,8 +5,15 @@ import java.util.Objects;
 /** One atomic scope occupies one slot; use independent scopes to distribute memory. */
 public final class ClusterHashTagKeyStrategy extends RedisKeyStrategy {
     private final boolean scoped;
+    private final java.util.concurrent.ConcurrentHashMap<String, String> namespacePartCache =
+            new java.util.concurrent.ConcurrentHashMap<>(32);
     private java.util.function.Supplier<? extends java.util.Collection<String>> namespaces =
             java.util.List::of;
+
+    @Override
+    public boolean sameSlotPerNamespace() {
+        return true;
+    }
 
     public void registeredNamespaces(
             java.util.function.Supplier<? extends java.util.Collection<String>> namespaces) {
@@ -114,9 +121,15 @@ public final class ClusterHashTagKeyStrategy extends RedisKeyStrategy {
     protected String namespacePart(String namespace) {
         // Projection namespaces share their owning entity's slot.
         if (scoped) return namespace;
+        String cached = namespacePartCache.get(namespace);
+        if (cached != null) return cached;
         int projection = namespace.indexOf(":projection:");
-        return tag(projection < 0 ? namespace : namespace.substring(0, projection))
+        String computed = tag(projection < 0 ? namespace : namespace.substring(0, projection))
                 + (projection < 0 ? "" : namespace.substring(projection));
+        if (namespacePartCache.size() < 1024) {
+            namespacePartCache.putIfAbsent(namespace, computed);
+        }
+        return computed;
     }
 
     public String streamKey(String namespace) {

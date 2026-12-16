@@ -251,17 +251,98 @@ public final class RedisPageCacheManager<T, ID> {
     public void recordEntityAccessBatch(java.util.Collection<ID> ids) {
         if (ids.isEmpty()) return;
         if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) return;
-        List<String> evicted = hotSetManager.recordAccessBatch(metadata.redisNamespace(), ids, effectiveCachePolicy());
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        CachePolicy policy = effectiveCachePolicy();
+        if (policy.hotEntityLimit() == CachePolicy.DISABLED) return;
+        boolean debounce = (contract == null || !contract.tenantQuota().bounded())
+                && policy.accessDebounceMillis() > 0L;
+        java.util.Collection<ID> target = ids;
+        java.util.ArrayList<ID> acquired = null;
+        if (debounce) {
+            long windowMillis = policy.accessDebounceMillis();
+            for (ID id : ids) {
+                if (recentTouches.acquire(id, windowMillis)) {
+                    if (acquired == null) {
+                        acquired = new java.util.ArrayList<>(ids.size());
+                    }
+                    acquired.add(id);
+                }
+            }
+            if (acquired == null) {
+                return;
+            }
+            target = acquired;
+        }
+        try {
+            List<String> evicted = hotSetManager.recordAccessBatch(metadata.redisNamespace(), target, policy);
+            recordEviction(evicted.size());
+            if (!evicted.isEmpty()) {
+                removeEvictedEntitiesBatch(evicted);
+            }
+        } catch (RuntimeException failure) {
+            if (acquired != null) {
+                for (ID id : acquired) {
+                    recentTouches.forget(id);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private void recordEntityAccessBatchUnthrottled(java.util.Collection<ID> ids) {
+        if (ids.isEmpty()) return;
+        if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) return;
+        CachePolicy policy = effectiveCachePolicy();
+        if (policy.hotEntityLimit() == CachePolicy.DISABLED) return;
+        List<String> evicted = hotSetManager.recordAccessBatch(metadata.redisNamespace(), ids, policy);
         recordEviction(evicted.size());
         if (!evicted.isEmpty()) {
             removeEvictedEntitiesBatch(evicted);
+        }
+        if (policy.accessDebounceMillis() > 0L) {
+            long windowMillis = policy.accessDebounceMillis();
+            for (ID id : ids) {
+                recentTouches.acquire(id, windowMillis);
+            }
+        }
+    }
+
+    boolean canFuseWriteAccess(CachePolicy policy) {
+        if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) {
+            return false;
+        }
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        if (contract != null && contract.tenantQuota().bounded()) {
+            return false;
+        }
+        return policy.hotEntityLimit() == CachePolicy.DISABLED
+                || !(policy.lruEvictionEnabled() && policy.hotEntityLimit() > 0);
+    }
+
+    void appendFusedWriteAccess(
+            redis.clients.jedis.AbstractPipeline pipeline,
+            java.util.Collection<ID> ids,
+            CachePolicy policy) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        hotSetManager.appendAccessBatchToPipeline(pipeline, metadata.redisNamespace(), ids, policy);
+    }
+
+    void markRecentTouches(java.util.Collection<ID> ids, CachePolicy policy) {
+        if (ids == null || ids.isEmpty() || policy.accessDebounceMillis() <= 0L) {
+            return;
+        }
+        long windowMillis = policy.accessDebounceMillis();
+        for (ID id : ids) {
+            recentTouches.acquire(id, windowMillis);
         }
     }
 
     public void recordEntityAccessBatch(Map<ID, Map<String, Object>> columns, Map<ID, Long> payloadBytes) {
         if (columns.size() > 10_000 || !payloadBytes.keySet().containsAll(columns.keySet()))
             throw new IllegalArgumentException("Invalid bounded entity access batch");
-        recordEntityAccessBatch(columns.keySet());
+        recordEntityAccessBatchUnthrottled(columns.keySet());
         RouteCacheContract contract = RouteCacheContext.currentContract();
         if (contract != null && contract.tenantQuota().bounded()) {
             var quota = contract.tenantQuota();
@@ -357,7 +438,7 @@ public final class RedisPageCacheManager<T, ID> {
     private void cacheEntityUnfenced(T entity, String encoded, CacheAdmissionSource source) {
         CachePolicy effectiveCachePolicy = effectiveCachePolicy();
         ID id = metadata.idAccessor().apply(entity);
-        Map<String, Object> columns = codec.toColumns(entity);
+        Map<String, Object> columns = com.reactor.cachedb.core.model.DirectEntityColumnMap.viewOrColumns(entity, metadata, codec);
         queryIndexManager.validateCompositeValues(columns);
         long estimatedPayloadBytes = estimatePayloadBytes(encoded);
         if (!shouldCacheEntity(columns, source, effectiveCachePolicy)
@@ -662,7 +743,7 @@ public final class RedisPageCacheManager<T, ID> {
         for (int i = 0; i < size; i++) {
             T entity = entities.get(i);
             ID id = metadata.idAccessor().apply(entity);
-            Map<String, Object> columns = codec.toColumns(entity);
+            Map<String, Object> columns = com.reactor.cachedb.core.model.DirectEntityColumnMap.viewOrColumns(entity, metadata, codec);
             queryIndexManager.validateCompositeValues(columns);
             String encoded = codec.toRedisValue(entity);
             long payloadBytes = estimatePayloadBytes(encoded);

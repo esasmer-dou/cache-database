@@ -5,6 +5,7 @@ import java.util.Map;
 
 public final class TraceContexts {
     private static final ThreadLocal<Map<String, String>> CURRENT = new ThreadLocal<>();
+    private static final TraceContextPropagator.Scope NO_OP_SCOPE = () -> {};
     private static final TraceContextPropagator LOCAL = new TraceContextPropagator() {
         public Map<String, String> capture() { return current(); }
         public Scope restore(Map<String, String> metadata) { return withMetadata(metadata); }
@@ -15,6 +16,11 @@ public final class TraceContexts {
     public static Map<String, String> current() {
         Map<String, String> value = CURRENT.get();
         return value == null ? Map.of() : value;
+    }
+
+    public static boolean isEmpty() {
+        Map<String, String> value = CURRENT.get();
+        return value == null || value.isEmpty();
     }
 
     public static Map<String, String> boundedCopy(Map<String, String> metadata) {
@@ -36,7 +42,12 @@ public final class TraceContexts {
     public static TraceContextPropagator.Scope withMetadata(Map<String, String> metadata) {
         Map<String, String> next = boundedCopy(metadata);
         Map<String, String> previous = CURRENT.get();
-        if (next.isEmpty()) CURRENT.remove(); else CURRENT.set(next);
+        if (next.isEmpty()) {
+            if (previous == null) return NO_OP_SCOPE;
+            CURRENT.remove();
+        } else {
+            CURRENT.set(next);
+        }
         return () -> { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); };
     }
 }

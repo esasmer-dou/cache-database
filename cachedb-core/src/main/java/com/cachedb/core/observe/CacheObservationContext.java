@@ -14,6 +14,9 @@ public final class CacheObservationContext {
     }
     public static void tier(Tier tier) { current().tier(Objects.requireNonNull(tier, "tier")); }
     public static void outcome(Outcome outcome) { current().outcome(Objects.requireNonNull(outcome, "outcome")); }
+    public static boolean isEmpty() {
+        return CURRENT.get() == null;
+    }
     public static Snapshot capture() {
         Attachment current = CURRENT.get();
         return current == null ? EMPTY : new Snapshot(current.scope, current.operationOwner);

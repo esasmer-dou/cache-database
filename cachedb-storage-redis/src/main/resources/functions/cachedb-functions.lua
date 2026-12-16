@@ -6,6 +6,45 @@ __CACHEDB_UPSERT_BODY__
 
 redis.register_function('__UPSERT_FUNCTION__', cachedb_upsert)
 
+redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
+    local n = tonumber(args[1])
+    if not n or n < 1 or n > 128 or n % 1 ~= 0 or #keys > 16384 or #args > 65536 then
+        return redis.error_reply('Invalid batched upsert request')
+    end
+    local k, p = 1, 2
+    local rows = {}
+    for i = 1, n do
+        local kc = tonumber(args[p])
+        local ac = tonumber(args[p + 1])
+        p = p + 2
+        if not kc or not ac or kc < 8 or kc > 16 or ac < 20 or ac > 1024 then
+            return redis.error_reply('Invalid batched upsert row')
+        end
+        local rk, ra = {}, {}
+        for j = 1, kc do
+            if not keys[k] then return redis.error_reply('Missing batched upsert key') end
+            rk[j] = keys[k]; k = k + 1
+        end
+        for j = 1, ac do
+            if not args[p] then return redis.error_reply('Missing batched upsert argument') end
+            ra[j] = args[p]; p = p + 1
+        end
+        rows[i] = {keys = rk, args = ra}
+    end
+    if k ~= #keys + 1 or p ~= #args + 1 then
+        return redis.error_reply('Trailing batched upsert data')
+    end
+    local versions = {}
+    for i = 1, n do
+        local res = cachedb_upsert(rows[i].keys, rows[i].args)
+        if type(res) == 'table' and res.err then
+            return res
+        end
+        versions[i] = res
+    end
+    return versions
+end)
+
 __CACHEDB_DELETE_BODY__
 
 local function cachedb_delete_one(keys, args)

@@ -34,43 +34,34 @@ final class CacheDbCacheStore {
                 or mode == 'LOAD' or mode == 'CHECK') then return redis.error_reply('Invalid Spring Cache operation') end
             -- Install the expiring incarnation first: a later command error cannot preserve an old generation identity.
             local fresh=false
-            if redis.call('EXISTS',KEYS[1]) == 0 or redis.call('EXISTS',KEYS[2]) == 0 then
+            local generation=redis.call('GET',KEYS[1])
+            local incarnation=redis.call('GET',KEYS[2])
+            if not generation or not incarnation then
               redis.call('SET',KEYS[2],ARGV[3],'PX',ARGV[5])
               redis.call('SET',KEYS[1],'0','PX',ARGV[5])
+              incarnation=ARGV[3]
+              generation='0'
               fresh=true
             end
-            if redis.call('STRLEN',KEYS[1]) > 15 or redis.call('STRLEN',KEYS[2]) ~= 36 then
+            if #generation > 15 or #incarnation ~= 36 then
               return redis.error_reply('Invalid Spring Cache generation metadata')
             end
-            local incarnation=redis.call('GET',KEYS[2])
-            local generation=redis.call('GET',KEYS[1])
             local metaTtl=tonumber(ARGV[5])
-            if mode == 'READ' then
-              if not fresh then
-                local renewFloor=metaTtl - 5000
-                if redis.call('PTTL',KEYS[1]) < renewFloor then redis.call('PEXPIRE',KEYS[1],ARGV[5]) end
-                if redis.call('PTTL',KEYS[2]) < renewFloor then redis.call('PEXPIRE',KEYS[2],ARGV[5]) end
-              end
-            else
-              redis.call('PEXPIRE',KEYS[1],ARGV[5])
-              redis.call('PEXPIRE',KEYS[2],ARGV[5])
+            local renewFloor=metaTtl - 5000
+            if not fresh then
+              if redis.call('PTTL',KEYS[1]) < renewFloor then redis.call('PEXPIRE',KEYS[1],ARGV[5]) end
+              if redis.call('PTTL',KEYS[2]) < renewFloor then redis.call('PEXPIRE',KEYS[2],ARGV[5]) end
             end
             if fresh then redis.call('PUBLISH',ARGV[11],ARGV[13] .. incarnation .. ',' .. generation) end
             if incarnation ~= ARGV[1] or generation ~= ARGV[2] then return {0,incarnation,generation} end
             local revFresh=false
-            if redis.call('EXISTS',KEYS[3]) == 0 then
+            local revision=redis.call('GET',KEYS[3])
+            if not revision then
               redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[5])
+              revision=ARGV[4]
               revFresh=true
             end
-            if redis.call('STRLEN',KEYS[3]) ~= 36 then return redis.error_reply('Invalid Spring Cache key version') end
-            local revision=redis.call('GET',KEYS[3])
-            if mode == 'READ' then
-              if not revFresh and redis.call('PTTL',KEYS[3]) < (metaTtl - 5000) then
-                redis.call('PEXPIRE',KEYS[3],ARGV[5])
-              end
-            else
-              redis.call('PEXPIRE',KEYS[3],ARGV[5])
-            end
+            if #revision ~= 36 then return redis.error_reply('Invalid Spring Cache key version') end
             local function value()
               if redis.call('STRLEN',KEYS[4]) > tonumber(ARGV[7]) then
                 return redis.error_reply('Spring Cache value byte limit exceeded')
@@ -82,12 +73,27 @@ final class CacheDbCacheStore {
               end
               return {2,incarnation,generation,revision,payload,ttl,0}
             end
-            if mode == 'READ' then return value() end
+            if mode == 'READ' then
+              if not revFresh and redis.call('PTTL',KEYS[3]) < renewFloor then
+                redis.call('PEXPIRE',KEYS[3],ARGV[5])
+              end
+              return value()
+            end
             if (mode == 'LOAD' or mode == 'CHECK') and revision ~= ARGV[10] then
               return {3,incarnation,generation,revision,false,-2,0}
             end
-            if mode == 'CHECK' then return {1,incarnation,generation,revision,false,-2,0} end
-            if mode == 'NX' and redis.call('EXISTS',KEYS[4]) == 1 then return value() end
+            if mode == 'CHECK' then
+              if not revFresh and redis.call('PTTL',KEYS[3]) < renewFloor then
+                redis.call('PEXPIRE',KEYS[3],ARGV[5])
+              end
+              return {1,incarnation,generation,revision,false,-2,0}
+            end
+            if mode == 'NX' and redis.call('EXISTS',KEYS[4]) == 1 then
+              if not revFresh and redis.call('PTTL',KEYS[3]) < renewFloor then
+                redis.call('PEXPIRE',KEYS[3],ARGV[5])
+              end
+              return value()
+            end
             redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[5])
             local removed=0
             if mode == 'EVICT' then removed=redis.call('DEL',KEYS[4])

@@ -80,6 +80,68 @@ public final class QuerySpec {
         return new Builder();
     }
 
+    /** Direct zero-builder factory for generated repositories and keyset pagination. */
+    public static QuerySpec of(
+            List<QueryFilter> filters,
+            List<QuerySort> sorts,
+            int offset,
+            int limit,
+            int queryTimeoutSeconds,
+            FetchPlan fetchPlan,
+            QueryGroup rootGroup,
+            KeysetSeek keysetSeek) {
+        return new QuerySpec(
+                filters == null ? List.of() : List.copyOf(filters),
+                sorts == null ? List.of() : List.copyOf(sorts),
+                offset,
+                limit,
+                queryTimeoutSeconds,
+                fetchPlan,
+                rootGroup == null ? new QueryGroup(QueryGroupOperator.AND, List.of()) : rootGroup,
+                keysetSeek);
+    }
+
+    /** Single-pass keyset continuation builder avoiding intermediate QuerySpec copies. */
+    QuerySpec withKeysetContinuation(
+            List<QuerySort> nextSorts,
+            int nextLimit,
+            QueryGroup syntheticOr,
+            KeysetSeek seek) {
+        List<QuerySort> mergedSorts;
+        if (nextSorts == null || nextSorts.isEmpty()) {
+            mergedSorts = this.sorts;
+        } else if (this.sorts.isEmpty()) {
+            mergedSorts = List.copyOf(nextSorts);
+        } else {
+            ArrayList<QuerySort> merged = new ArrayList<>(this.sorts.size() + nextSorts.size());
+            merged.addAll(this.sorts);
+            for (int i = 0; i < nextSorts.size(); i++) {
+                QuerySort s = nextSorts.get(i);
+                if (s != null) merged.add(s);
+            }
+            mergedSorts = List.copyOf(merged);
+        }
+        if (syntheticOr == null) {
+            return new QuerySpec(filters, mergedSorts, offset, nextLimit, queryTimeoutSeconds, fetchPlan, rootGroup, null);
+        }
+        List<QueryFilter> groupFilters = syntheticOr.flattenFilters();
+        ArrayList<QueryFilter> nextFilters = new ArrayList<>(filters.size() + groupFilters.size());
+        nextFilters.addAll(filters);
+        nextFilters.addAll(groupFilters);
+        ArrayList<QueryNode> nextNodes = new ArrayList<>(rootGroup.nodes().size() + 1);
+        nextNodes.addAll(rootGroup.nodes());
+        nextNodes.add(syntheticOr);
+        return new QuerySpec(
+                List.copyOf(nextFilters),
+                mergedSorts,
+                offset,
+                nextLimit,
+                queryTimeoutSeconds,
+                fetchPlan,
+                new QueryGroup(QueryGroupOperator.AND, nextNodes),
+                seek);
+    }
+
     public static QuerySpec where(QueryNode rootNode, QueryNode... additionalNodes) {
         Builder builder = builder();
         builder.node(rootNode);

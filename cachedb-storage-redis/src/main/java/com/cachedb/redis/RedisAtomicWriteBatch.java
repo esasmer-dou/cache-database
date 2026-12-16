@@ -330,16 +330,24 @@ return result
                     Objects.requireNonNull(
                             binding.metadata().idAccessor().apply(entity), "Entity ID is required");
             var columns = new LinkedHashMap<String, String>();
-            var admission = new LinkedHashMap<>(binding.codec().toColumns(entity));
+            Map<String, Object> admission = DirectEntityColumnMap.viewOrColumns(entity, binding.metadata(), binding.codec());
             String intent = protectedBinding(binding) ? intentToken(binding.codec().encryptionIntentToken(entity,
                     new HashSet<>(binding.metadata().columns()))) : null;
-            (protectedBinding(binding) ? binding.codec().toQueuedColumns(entity) : admission)
-                    .forEach((k, v) -> columns.put(k, v == null ? null : v.toString()));
+            String redisPayload;
+            if (protectedBinding(binding)) {
+                // Single-pass AES-GCM encryption shared between Redis wire payload and write-behind queue!
+                EntityCodec.EncodedWrite encoded = binding.codec().encodeWrite(entity);
+                encoded.queuedColumns().forEach((k, v) -> columns.put(k, v == null ? null : v.toString()));
+                redisPayload = encoded.wireText();
+            } else {
+                admission.forEach((k, v) -> columns.put(k, v == null ? null : v.toString()));
+                redisPayload = binding.codec().toRedisValue(entity);
+            }
             add(
                     new Item(
                             binding,
                             id,
-                            binding.codec().toRedisValue(entity),
+                            redisPayload,
                             columns,
                             admission,
                             projectionPayloads(binding, entity, id),
@@ -412,9 +420,8 @@ return result
                 throw new IllegalStateException("Atomic PATCH requires a complete hot, versioned, nondeleted entity");
             Object previous = binding.codec().fromRedisValue(values.get(0));
             com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, previous);
-            var full = new LinkedHashMap<>(binding.codec().toColumns(previous));
-            full.putAll(delta);
-            Object entity = binding.codec().fromLogicalColumns(full);
+            Object entity = binding.codec().applyPatch(previous, delta);
+            Map<String, Object> full = DirectEntityColumnMap.viewOrColumns(entity, metadata, binding.codec());
             var columns = new LinkedHashMap<String, String>();
             String intent = protectedBinding(binding)
                     ? intentToken(binding.codec().encryptionIntentToken(entity, new HashSet<>(delta.keySet()))) : null;

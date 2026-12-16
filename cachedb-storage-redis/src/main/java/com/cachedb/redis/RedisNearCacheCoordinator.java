@@ -310,13 +310,15 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         }
         Store(NearCachePolicy policy) {
             this.policy = policy;
-            int count = Math.min(16, policy.maxEntries());
+            int count = Integer.highestOneBit(Math.max(1, Math.min(16, policy.maxEntries())));
             segments = new Segment[count];
+            segmentMask = count - 1;
             for (int i = 0; i < count; i++) segments[i] = new Segment(
                     policy.maxEntries() / count + (i < policy.maxEntries() % count ? 1 : 0),
                     policy.maxBytes() / count);
         }
-        private Segment segment(String id) { return segments[(id.hashCode() & Integer.MAX_VALUE) % segments.length]; }
+        private final int segmentMask;
+        private Segment segment(String id) { return segments[id.hashCode() & segmentMask]; }
         public long epoch() { return epoch.get(); }
         public record Stamp(long clearEpoch, long segmentEpoch) {}
         public Stamp capture(String id) {

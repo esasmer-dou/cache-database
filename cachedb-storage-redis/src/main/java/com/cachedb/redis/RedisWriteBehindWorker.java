@@ -96,6 +96,11 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
     private final AtomicInteger streamRoundRobin = new AtomicInteger();
     private final List<String> cachedActiveStreamKeys;
     private final List<Map<String, StreamEntryID>> clusteredSlotStreamGroups;
+    private final Map<String, StreamEntryID> standaloneStreamMap;
+    private final XReadGroupParams blockingReadParams;
+    private final XReadGroupParams nonBlockingReadParams;
+    private final XAutoClaimParams claimParams;
+    private static final StreamEntryID ZERO_STREAM_ID = new StreamEntryID("0-0");
 
     private List<String> activeStreamKeys() {
         return cachedActiveStreamKeys;
@@ -150,6 +155,16 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 keyStrategy instanceof ClusterHashTagKeyStrategy clusterKeys
                         ? clusterKeys.activeStreamKeys(config) : config.activeStreamKeys());
         this.clusteredSlotStreamGroups = buildClusterSlotStreamGroups(this.cachedActiveStreamKeys);
+        LinkedHashMap<String, StreamEntryID> standaloneMap = LinkedHashMap.newLinkedHashMap(this.cachedActiveStreamKeys.size());
+        for (String streamKey : this.cachedActiveStreamKeys) {
+            standaloneMap.put(streamKey, StreamEntryID.UNRECEIVED_ENTRY);
+        }
+        this.standaloneStreamMap = java.util.Collections.unmodifiableMap(standaloneMap);
+        this.blockingReadParams = new XReadGroupParams()
+                .count(config.batchSize())
+                .block((int) config.blockTimeoutMillis());
+        this.nonBlockingReadParams = new XReadGroupParams().count(config.batchSize());
+        this.claimParams = new XAutoClaimParams().count(config.claimBatchSize());
         long requestedDependencyCapacity =
                 (long) config.batchSize() * Math.max(1, config.workerThreads()) * 4L;
         this.deferredDependencyCapacity =
@@ -212,10 +227,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
     }
 
     private void runLoop(String consumerName) {
-        XReadGroupParams params =
-                new XReadGroupParams()
-                        .count(config.batchSize())
-                        .block((int) config.blockTimeoutMillis());
+        XReadGroupParams params = blockingReadParams;
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
                 drainDeferredAcknowledgements();
@@ -354,13 +366,32 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             return;
         }
 
+        // Sliding-window concurrency: keep up to maxInFlightGroups active without waiting for wave barriers.
+        java.util.concurrent.Semaphore window = new java.util.concurrent.Semaphore(maxInFlightGroups);
+        AtomicInteger inFlight = new AtomicInteger();
         ArrayList<Future<?>> futures = new ArrayList<>(groups.size());
         for (List<PendingEntry> group : groups.values()) {
-            futures.add(flushExecutorService.submit(() -> flushGroup(group, currentBacklog)));
-            lastInFlightFlushGroups.set(Math.max(lastInFlightFlushGroups.get(), futures.size()));
-            if (futures.size() >= maxInFlightGroups) {
-                waitForFutures(futures);
-                futures.clear();
+            try {
+                window.acquire();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            int activeNow = inFlight.incrementAndGet();
+            lastInFlightFlushGroups.accumulateAndGet(activeNow, Math::max);
+            try {
+                futures.add(flushExecutorService.submit(() -> {
+                    try {
+                        flushGroup(group, currentBacklog);
+                    } finally {
+                        inFlight.decrementAndGet();
+                        window.release();
+                    }
+                }));
+            } catch (RuntimeException submitFailure) {
+                inFlight.decrementAndGet();
+                window.release();
+                throw submitFailure;
             }
         }
         waitForFutures(futures);
@@ -492,14 +523,24 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             return resolveCompactionChunkSequential(tokenGroups);
         }
         ArrayList<Response<Map<String, String>>> payloadResponses = new ArrayList<>(tokenGroups.size());
+        boolean fuseStaleCheck = config.batchStaleCheckEnabled();
+        ArrayList<Response<String>> durabilityResponses = fuseStaleCheck ? new ArrayList<>(tokenGroups.size()) : null;
         try (AbstractPipeline activePipe = pipeline) {
             for (CompactionTokenGroup tokenGroup : tokenGroups) {
                 payloadResponses.add(
                         activePipe.hgetAll(
                                 keyStrategy.compactionPayloadKey(
                                         tokenGroup.namespace(), tokenGroup.id())));
+                if (fuseStaleCheck) {
+                    durabilityResponses.add(
+                            activePipe.get(
+                                    keyStrategy.durabilityKey(
+                                            tokenGroup.namespace(), tokenGroup.id())));
+                }
             }
             activePipe.sync();
+        } catch (UnsupportedOperationException unsupported) {
+            return resolveCompactionChunkSequential(tokenGroups);
         } catch (RuntimeException exception) {
             if (!isTransientRedisTimeout(exception)) {
                 throw exception;
@@ -508,15 +549,61 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         }
 
         ArrayList<PendingEntry> candidates = new ArrayList<>(tokenGroups.size());
+        ArrayList<CompactionTokenGroup> staleTokens = null;
         for (int i = 0; i < tokenGroups.size(); i++) {
             CompactionTokenGroup tokenGroup = tokenGroups.get(i);
+            long durableVer = fuseStaleCheck ? parseVersion(durabilityResponses.get(i).get()) : 0L;
+            boolean unprotected = !tokenGroup.entry().getFields().containsKey("tenantGeneration");
+            // Skip decoding HGETALL body completely when fused GET durability proves the token is already stale!
+            if (fuseStaleCheck && unprotected && tokenGroup.streamVersion() > 0L
+                    && durableVer > tokenGroup.streamVersion()) {
+                if (staleTokens == null) staleTokens = new ArrayList<>();
+                staleTokens.add(tokenGroup);
+                staleSkippedCount.incrementAndGet();
+                continue;
+            }
             Map<String, String> body = payloadResponses.get(i).get();
             PendingEntry pendingEntry = resolveCompactionEntry(tokenGroup.sourceStreamKey(), tokenGroup, body);
             if (pendingEntry != null) {
-                candidates.add(pendingEntry);
+                if (fuseStaleCheck && durableVer > pendingEntry.operation().version()) {
+                    if (staleTokens == null) staleTokens = new ArrayList<>();
+                    staleTokens.add(tokenGroup);
+                    staleSkippedCount.incrementAndGet();
+                } else {
+                    candidates.add(fuseStaleCheck ? pendingEntry.withDurabilityChecked() : pendingEntry);
+                }
             }
         }
+        if (staleTokens != null) {
+            ackStaleTokenGroups(staleTokens);
+        }
         return candidates;
+    }
+
+    private void ackStaleTokenGroups(List<CompactionTokenGroup> staleTokens) {
+        LinkedHashMap<String, ArrayList<StreamEntryID>> byStream = new LinkedHashMap<>();
+        for (CompactionTokenGroup group : staleTokens) {
+            byStream.computeIfAbsent(group.sourceStreamKey(), ignored -> new ArrayList<>())
+                    .addAll(group.ackIds());
+        }
+        AbstractPipeline pipe = null;
+        try { pipe = jedis.pipeline(); } catch (UnsupportedOperationException ignored) { pipe = null; }
+        if (pipe != null) {
+            try (AbstractPipeline activePipe = pipe) {
+                for (Entry<String, ArrayList<StreamEntryID>> entry : byStream.entrySet()) {
+                    StreamEntryID[] ids = entry.getValue().toArray(StreamEntryID[]::new);
+                    activePipe.xack(entry.getKey(), config.activeConsumerGroup(), ids);
+                    activePipe.xdel(entry.getKey(), ids);
+                }
+                activePipe.sync();
+                return;
+            }
+        }
+        for (Entry<String, ArrayList<StreamEntryID>> entry : byStream.entrySet()) {
+            StreamEntryID[] ids = entry.getValue().toArray(StreamEntryID[]::new);
+            jedis.commands().xack(entry.getKey(), config.activeConsumerGroup(), ids);
+            jedis.commands().xdel(entry.getKey(), ids);
+        }
     }
 
     private List<PendingEntry> resolveCompactionChunkSequential(List<CompactionTokenGroup> tokenGroups) {
@@ -703,7 +790,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         for (int start = 0; start < entries.size(); start += batchSize) {
             int end = Math.min(entries.size(), start + batchSize);
             List<PendingEntry> chunk = entries.subList(start, end);
-            if (!flushChunk(chunk)) {
+            if (!flushChunk(chunk, batchSize)) {
                 for (PendingEntry pendingEntry : chunk) {
                     processOperationWithRetry(pendingEntry);
                 }
@@ -711,14 +798,14 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         }
     }
 
-    private boolean flushChunk(List<PendingEntry> chunk) {
+    private boolean flushChunk(List<PendingEntry> chunk, int targetBatchSize) {
         try(var generations=com.reactor.cachedb.core.protection.TenantWriteStampContext.restore(
                 chunk.stream().map(PendingEntry::generationEnvelope).toList())){
-            return flushStampedChunk(chunk);
+            return flushStampedChunk(chunk, targetBatchSize);
         }
     }
 
-    private boolean flushStampedChunk(List<PendingEntry> chunk) {
+    private boolean flushStampedChunk(List<PendingEntry> chunk, int targetBatchSize) {
         if (chunk.size() == 1) {
             processOperationWithRetry(chunk.get(0));
             return true;
@@ -727,7 +814,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         List<QueuedWriteOperation> operations =
                 chunk.stream().map(PendingEntry::operation).toList();
         try (var scope = trace.restore(operations.get(0).traceMetadata())) {
-            flusher.flushBatch(operations);
+            flusher.flushBatch(operations, targetBatchSize);
             markDurable(chunk);
             acknowledgeOrDefer(chunk);
             batchFlushCount.incrementAndGet();
@@ -745,19 +832,34 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         if (entries.isEmpty()) {
             return List.of();
         }
-        int chunkSize = staleCheckChunkSize(entries.size());
+        // Fast path: skip redundant MGET RTT when every entry was already durability-checked in resolveCompactionChunk.
+        boolean anyUnchecked = false;
+        for (int i = 0; i < entries.size(); i++) {
+            if (!entries.get(i).durabilityChecked()) {
+                anyUnchecked = true;
+                break;
+            }
+        }
+        if (!anyUnchecked) {
+            return entries;
+        }
         ArrayList<PendingEntry> freshEntries = new ArrayList<>(entries.size());
-        for (int start = 0; start < entries.size(); start += chunkSize) {
-            int end = Math.min(entries.size(), start + chunkSize);
-            List<PendingEntry> chunk = entries.subList(start, end);
+        ArrayList<PendingEntry> unchecked = new ArrayList<>(entries.size());
+        for (int i = 0; i < entries.size(); i++) {
+            PendingEntry e = entries.get(i);
+            if (e.durabilityChecked()) freshEntries.add(e);
+            else unchecked.add(e);
+        }
+        int chunkSize = staleCheckChunkSize(unchecked.size());
+        for (int start = 0; start < unchecked.size(); start += chunkSize) {
+            int end = Math.min(unchecked.size(), start + chunkSize);
+            List<PendingEntry> chunk = unchecked.subList(start, end);
             try {
                 freshEntries.addAll(filterFreshEntriesChunk(chunk));
             } catch (RuntimeException exception) {
                 if (!isTransientRedisTimeout(exception)) {
                     throw exception;
                 }
-                // PostgreSQL write-behind already guards rows by version, so a transient
-                // Redis timeout here should not poison the worker or block the flush batch.
                 freshEntries.addAll(chunk);
             }
         }
@@ -982,14 +1084,16 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             }
             return;
         }
-        Map<String, List<QueuedWriteOperation>> namespaces = new LinkedHashMap<>();
-        for (PendingEntry entry : entries) namespaces.computeIfAbsent(entry.operation().redisNamespace(), ignored -> new ArrayList<>()).add(entry.operation());
-        for (var group : namespaces.entrySet()) {
-            var ids = new ArrayList<String>(group.getValue().size());
-            var versions = new ArrayList<Long>(group.getValue().size());
-            for (var operation : group.getValue()) { ids.add(operation.id()); versions.add(operation.version()); }
-            durabilityTracker.advanceBatch(group.getKey(), ids, versions);
-            group.getValue().forEach(durableListener);
+        ArrayList<String> allKeys = new ArrayList<>(entries.size());
+        ArrayList<Long> allVersions = new ArrayList<>(entries.size());
+        for (PendingEntry entry : entries) {
+            QueuedWriteOperation op = entry.operation();
+            allKeys.add(keyStrategy.durabilityKey(op.redisNamespace(), op.id()));
+            allVersions.add(op.version());
+        }
+        durabilityTracker.advanceBatchKeys(allKeys, allVersions);
+        for (PendingEntry entry : entries) {
+            durableListener.accept(entry.operation());
         }
         if (!deferredDependencies.isEmpty()) nextDependencyRetryAtEpochMillis.set(System.currentTimeMillis());
     }
@@ -1030,13 +1134,60 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         if (pendingEntry.ackIds().isEmpty()) {
             return;
         }
-        if (pendingEntry.compacted()) {
-            try(var original=com.reactor.cachedb.core.protection.TenantWriteStampContext.restore(
-                    List.of(pendingEntry.generationEnvelope()))){
+        StreamEntryID[] ackIds = pendingEntry.ackIds().toArray(StreamEntryID[]::new);
+        boolean canPipelineCompaction = pendingEntry.compacted()
+                && functionExecutor != null
+                && functionExecutor.enabled()
+                && (pendingEntry.generationEnvelope() == null || !pendingEntry.generationEnvelope().protectedEnvelope())
+                && !com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps();
+        if (pendingEntry.compacted() && !canPipelineCompaction) {
+            try (var original = com.reactor.cachedb.core.protection.TenantWriteStampContext.restore(
+                    List.of(pendingEntry.generationEnvelope()))) {
                 completeCompaction(pendingEntry.operation());
             }
         }
-        StreamEntryID[] ackIds = pendingEntry.ackIds().toArray(StreamEntryID[]::new);
+        AbstractPipeline pipe = null;
+        try {
+            pipe = jedis.pipeline();
+        } catch (UnsupportedOperationException ignored) {
+            pipe = null;
+        }
+        if (pipe != null) {
+            try (AbstractPipeline activePipe = pipe) {
+                Response<Object> compResp = null;
+                if (canPipelineCompaction) {
+                    QueuedWriteOperation op = pendingEntry.operation();
+                    compResp = activePipe.fcall(
+                            functionExecutor.compactionCompleteFunctionName(),
+                            List.of(
+                                    keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()),
+                                    keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id()),
+                                    keyStrategy.compactionStreamKey(
+                                            config.compactionStreamKey(),
+                                            op.redisNamespace(),
+                                            op.id(),
+                                            config.compactionShardCount()),
+                                    keyStrategy.compactionStatsKey(op.redisNamespace())),
+                            List.of(op.redisNamespace(), op.id(), String.valueOf(op.version())));
+                }
+                activePipe.xack(pendingEntry.sourceStreamKey(), config.activeConsumerGroup(), ackIds);
+                activePipe.xdel(pendingEntry.sourceStreamKey(), ackIds);
+                activePipe.sync();
+                if (compResp != null) {
+                    try {
+                        compResp.get();
+                    } catch (RuntimeException compError) {
+                        completeCompaction(pendingEntry.operation());
+                    }
+                }
+                return;
+            } catch (UnsupportedOperationException ignored) {
+                // Fall back to direct commands below.
+            }
+        }
+        if (canPipelineCompaction) {
+            completeCompaction(pendingEntry.operation());
+        }
         jedis.commands().xack(pendingEntry.sourceStreamKey(), config.activeConsumerGroup(), ackIds);
         jedis.commands().xdel(pendingEntry.sourceStreamKey(), ackIds);
     }
@@ -1486,8 +1637,52 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
 
     private List<Entry<String, List<StreamEntry>>> claimAbandonedEntries(String consumerName) {
         lastClaimAttemptAtEpochMillis.set(System.currentTimeMillis());
-        ArrayList<Entry<String, List<StreamEntry>>> responses = new ArrayList<>();
-        for (String streamKey : activeStreamKeys()) {
+        List<String> keys = activeStreamKeys();
+        if (keys.size() > 1) {
+            AbstractPipeline pipe = null;
+            try { pipe = jedis.pipeline(); } catch (UnsupportedOperationException ignored) { pipe = null; }
+            if (pipe != null) {
+                ArrayList<Response<Entry<StreamEntryID, List<StreamEntry>>>> resps = new ArrayList<>(keys.size());
+                try (AbstractPipeline activePipe = pipe) {
+                    for (int i = 0; i < keys.size(); i++) {
+                        resps.add(activePipe.xautoclaim(
+                                keys.get(i),
+                                config.activeConsumerGroup(),
+                                consumerName,
+                                config.claimIdleMillis(),
+                                ZERO_STREAM_ID,
+                                claimParams));
+                    }
+                    activePipe.sync();
+                } catch (UnsupportedOperationException ignored) {
+                    resps = null;
+                }
+                if (resps != null) {
+                    ArrayList<Entry<String, List<StreamEntry>>> responses = new ArrayList<>(keys.size());
+                    for (int i = 0; i < keys.size(); i++) {
+                        Entry<StreamEntryID, List<StreamEntry>> claimed;
+                        try {
+                            claimed = resps.get(i).get();
+                        } catch (JedisDataException exception) {
+                            if (isMissingConsumerGroup(exception)) {
+                                ensureConsumerGroup();
+                                return List.of();
+                            }
+                            throw exception;
+                        }
+                        List<StreamEntry> claimedEntries = claimed == null ? List.of() : claimed.getValue();
+                        responses.add(Map.entry(keys.get(i), claimedEntries));
+                        if (!claimedEntries.isEmpty()) {
+                            claimedCount.addAndGet(claimedEntries.size());
+                            pendingRecoveryCount.incrementAndGet();
+                        }
+                    }
+                    return responses;
+                }
+            }
+        }
+        ArrayList<Entry<String, List<StreamEntry>>> responses = new ArrayList<>(keys.size());
+        for (String streamKey : keys) {
             Entry<StreamEntryID, List<StreamEntry>> claimed;
             try {
                 claimed =
@@ -1497,8 +1692,8 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                                         config.activeConsumerGroup(),
                                         consumerName,
                                         config.claimIdleMillis(),
-                                        new StreamEntryID("0-0"),
-                                        new XAutoClaimParams().count(config.claimBatchSize()));
+                                        ZERO_STREAM_ID,
+                                        claimParams);
             } catch (JedisDataException exception) {
                 if (isMissingConsumerGroup(exception)) {
                     ensureConsumerGroup();
@@ -1540,15 +1735,63 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             String consumerName, XReadGroupParams params) {
         if (jedis.clustered()) {
             List<Map<String, StreamEntryID>> slotGroups = clusteredSlotStreamGroups;
-            // Read all streams sharing a Cluster CRC16 slot ({namespace}) in 1 multi-stream XREADGROUP.
+            if (slotGroups.isEmpty()) {
+                return List.of();
+            }
+            // Single Cluster slot group: use blocking XREADGROUP directly (zero busy-polling).
+            if (slotGroups.size() == 1) {
+                try {
+                    return jedis.commands().xreadGroup(
+                            config.activeConsumerGroup(), consumerName, params, slotGroups.get(0));
+                } catch (JedisDataException failure) {
+                    if (!isMissingConsumerGroup(failure)) throw failure;
+                    ensureConsumerGroup();
+                    return List.of();
+                }
+            }
             int probes = Math.min(32, slotGroups.size());
-            XReadGroupParams nonBlocking = new XReadGroupParams().count(config.batchSize());
+            int startSlot = Math.floorMod(streamRoundRobin.getAndAdd(probes), slotGroups.size());
+            AbstractPipeline pipe = null;
+            try { pipe = jedis.pipeline(); } catch (UnsupportedOperationException ignored) { pipe = null; }
+            if (pipe != null) {
+                ArrayList<Response<List<Entry<String, List<StreamEntry>>>>> resps = new ArrayList<>(probes);
+                try (AbstractPipeline activePipe = pipe) {
+                    for (int i = 0; i < probes; i++) {
+                        Map<String, StreamEntryID> slotStreams = slotGroups.get((startSlot + i) % slotGroups.size());
+                        resps.add(activePipe.xreadGroup(
+                                config.activeConsumerGroup(), consumerName, nonBlockingReadParams, slotStreams));
+                    }
+                    activePipe.sync();
+                } catch (UnsupportedOperationException ignored) {
+                    resps = null;
+                }
+                if (resps != null) {
+                    ArrayList<Entry<String, List<StreamEntry>>> combined = null;
+                    boolean missingGroup = false;
+                    for (int i = 0; i < resps.size(); i++) {
+                        try {
+                            List<Entry<String, List<StreamEntry>>> part = resps.get(i).get();
+                            if (hasEntries(part)) {
+                                if (combined == null) combined = new ArrayList<>(part.size());
+                                combined.addAll(part);
+                            }
+                        } catch (JedisDataException failure) {
+                            if (!isMissingConsumerGroup(failure)) throw failure;
+                            missingGroup = true;
+                        }
+                    }
+                    if (missingGroup) {
+                        ensureConsumerGroup();
+                    }
+                    return combined == null ? List.of() : combined;
+                }
+            }
+            // Fallback for transports without pipelined xreadGroup
             for (int i = 0; i < probes; i++) {
-                Map<String, StreamEntryID> slotStreams =
-                        slotGroups.get(Math.floorMod(streamRoundRobin.getAndIncrement(), slotGroups.size()));
+                Map<String, StreamEntryID> slotStreams = slotGroups.get((startSlot + i) % slotGroups.size());
                 try {
                     var result = jedis.commands().xreadGroup(
-                            config.activeConsumerGroup(), consumerName, nonBlocking, slotStreams);
+                            config.activeConsumerGroup(), consumerName, nonBlockingReadParams, slotStreams);
                     if (hasEntries(result)) return result;
                 } catch (JedisDataException failure) {
                     if (!isMissingConsumerGroup(failure)) throw failure;
@@ -1557,13 +1800,9 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             }
             return List.of();
         }
-        LinkedHashMap<String, StreamEntryID> streams = new LinkedHashMap<>();
-        for (String streamKey : activeStreamKeys()) {
-            streams.put(streamKey, StreamEntryID.UNRECEIVED_ENTRY);
-        }
         try {
             return jedis.commands()
-                    .xreadGroup(config.activeConsumerGroup(), consumerName, params, streams);
+                    .xreadGroup(config.activeConsumerGroup(), consumerName, params, standaloneStreamMap);
         } catch (JedisDataException exception) {
             if (isMissingConsumerGroup(exception)) {
                 ensureConsumerGroup();
@@ -1705,11 +1944,21 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             List<StreamEntryID> ackIds,
             boolean compacted,
             String sourceStreamKey,
-            com.reactor.cachedb.core.protection.QueuedGenerationEnvelope generationEnvelope) {
+            com.reactor.cachedb.core.protection.QueuedGenerationEnvelope generationEnvelope,
+            boolean durabilityChecked) {
+        private PendingEntry(StreamEntry entry,QueuedWriteOperation operation,List<StreamEntryID> ackIds,
+                boolean compacted,String sourceStreamKey,
+                com.reactor.cachedb.core.protection.QueuedGenerationEnvelope generationEnvelope) {
+            this(entry, operation, ackIds, compacted, sourceStreamKey, generationEnvelope, false);
+        }
         private PendingEntry(StreamEntry entry,QueuedWriteOperation operation,List<StreamEntryID> ackIds,
                 boolean compacted,String sourceStreamKey) {
             this(entry,operation,ackIds,compacted,sourceStreamKey,
-                    new com.reactor.cachedb.core.protection.QueuedGenerationEnvelope(operation,java.util.Map.of()));
+                    new com.reactor.cachedb.core.protection.QueuedGenerationEnvelope(operation,java.util.Map.of()), false);
+        }
+        private PendingEntry withDurabilityChecked() {
+            return durabilityChecked ? this : new PendingEntry(
+                    entry, operation, ackIds, compacted, sourceStreamKey, generationEnvelope, true);
         }
         private PendingEntry merge(PendingEntry newerEntry) {
             ArrayList<StreamEntryID> mergedAckIds =
@@ -1722,14 +1971,16 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                         newerEntry.operation(),
                         List.copyOf(mergedAckIds),
                         compacted || newerEntry.compacted(),
-                        newerEntry.sourceStreamKey(),newerEntry.generationEnvelope());
+                        newerEntry.sourceStreamKey(),newerEntry.generationEnvelope(),
+                        durabilityChecked && newerEntry.durabilityChecked());
             }
             return new PendingEntry(
                     entry(),
                     operation(),
                     List.copyOf(mergedAckIds),
                     compacted || newerEntry.compacted(),
-                    sourceStreamKey(),generationEnvelope());
+                    sourceStreamKey(),generationEnvelope(),
+                    durabilityChecked && newerEntry.durabilityChecked());
         }
     }
 

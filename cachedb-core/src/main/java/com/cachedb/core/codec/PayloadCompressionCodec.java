@@ -7,8 +7,8 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -26,36 +26,45 @@ public final class PayloadCompressionCodec {
     private static final Base64.Decoder BASE64_DECODER = Base64.getDecoder();
     private static final int SCRATCH_BLOCK_SIZE = 8192;
     private static final int MAX_POOLED_CODECS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
-    private static final ConcurrentLinkedQueue<DeflaterSlot> DEFLATER_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicReference<DeflaterSlot> DEFLATER_STACK = new AtomicReference<>();
     private static final AtomicInteger DEFLATER_COUNT = new AtomicInteger();
-    private static final ConcurrentLinkedQueue<InflaterSlot> INFLATER_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicReference<InflaterSlot> INFLATER_STACK = new AtomicReference<>();
     private static final AtomicInteger INFLATER_COUNT = new AtomicInteger();
 
     private static final class DeflaterSlot {
         final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
         final byte[] scratch = new byte[SCRATCH_BLOCK_SIZE];
+        DeflaterSlot next;
     }
 
     private static final class InflaterSlot {
         final Inflater inflater = new Inflater();
         final byte[] scratch = new byte[SCRATCH_BLOCK_SIZE];
+        InflaterSlot next;
     }
 
     private PayloadCompressionCodec() {}
 
     private static DeflaterSlot borrowDeflater() {
-        DeflaterSlot slot = DEFLATER_POOL.poll();
-        if (slot != null) {
-            DEFLATER_COUNT.decrementAndGet();
-            return slot;
+        while (true) {
+            DeflaterSlot head = DEFLATER_STACK.get();
+            if (head == null) return new DeflaterSlot();
+            if (DEFLATER_STACK.compareAndSet(head, head.next)) {
+                DEFLATER_COUNT.decrementAndGet();
+                head.next = null;
+                return head;
+            }
         }
-        return new DeflaterSlot();
     }
 
     private static void releaseDeflater(DeflaterSlot slot) {
         slot.deflater.reset();
         if (DEFLATER_COUNT.incrementAndGet() <= MAX_POOLED_CODECS) {
-            DEFLATER_POOL.offer(slot);
+            while (true) {
+                DeflaterSlot head = DEFLATER_STACK.get();
+                slot.next = head;
+                if (DEFLATER_STACK.compareAndSet(head, slot)) return;
+            }
         } else {
             DEFLATER_COUNT.decrementAndGet();
             slot.deflater.end();
@@ -63,18 +72,25 @@ public final class PayloadCompressionCodec {
     }
 
     private static InflaterSlot borrowInflater() {
-        InflaterSlot slot = INFLATER_POOL.poll();
-        if (slot != null) {
-            INFLATER_COUNT.decrementAndGet();
-            return slot;
+        while (true) {
+            InflaterSlot head = INFLATER_STACK.get();
+            if (head == null) return new InflaterSlot();
+            if (INFLATER_STACK.compareAndSet(head, head.next)) {
+                INFLATER_COUNT.decrementAndGet();
+                head.next = null;
+                return head;
+            }
         }
-        return new InflaterSlot();
     }
 
     private static void releaseInflater(InflaterSlot slot) {
         slot.inflater.reset();
         if (INFLATER_COUNT.incrementAndGet() <= MAX_POOLED_CODECS) {
-            INFLATER_POOL.offer(slot);
+            while (true) {
+                InflaterSlot head = INFLATER_STACK.get();
+                slot.next = head;
+                if (INFLATER_STACK.compareAndSet(head, slot)) return;
+            }
         } else {
             INFLATER_COUNT.decrementAndGet();
             slot.inflater.end();
@@ -87,30 +103,39 @@ public final class PayloadCompressionCodec {
      */
     public static byte[] compressBytesIfBeneficial(byte[] input, int thresholdBytes) {
         if (input == null) throw new CacheCodecException("Null entity payload");
+        return compressBytesIfBeneficial(input, 0, input.length, thresholdBytes);
+    }
+
+    /** Zero-copy slice variant returning {@code input} unchanged when compression does not shrink. */
+    public static byte[] compressBytesIfBeneficial(byte[] input, int offset, int length, int thresholdBytes) {
+        if (input == null) throw new CacheCodecException("Null entity payload");
+        if (offset < 0 || length < 0 || offset + length > input.length) {
+            throw new CacheCodecException("Invalid payload slice");
+        }
         if (thresholdBytes < 0 || thresholdBytes > MAX_PAYLOAD_BYTES) {
             throw new IllegalArgumentException("Invalid compression threshold");
         }
-        if (input.length > MAX_PAYLOAD_BYTES) throw new CacheCodecException("Payload exceeds byte budget");
-        if (thresholdBytes == 0 || input.length < thresholdBytes) return input;
+        if (length > MAX_PAYLOAD_BYTES) throw new CacheCodecException("Payload exceeds byte budget");
+        if (thresholdBytes == 0 || length < thresholdBytes) return input;
         DeflaterSlot slot = borrowDeflater();
         Deflater deflater = slot.deflater;
         try {
-            deflater.setInput(input);
+            deflater.setInput(input, offset, length);
             deflater.finish();
             int headerMax = 2 + 5;
-            byte[] out = input.length <= SCRATCH_BLOCK_SIZE ? slot.scratch : new byte[input.length];
-            int pos = 2 + writeVarInt(out, 2, input.length);
+            byte[] out = length <= SCRATCH_BLOCK_SIZE ? slot.scratch : new byte[length];
+            int pos = 2 + writeVarInt(out, 2, length);
             while (!deflater.finished()) {
-                if (pos >= input.length - 1) {
+                if (pos >= length - 1) {
                     return input;
                 }
-                int n = deflater.deflate(out, pos, input.length - pos);
+                int n = deflater.deflate(out, pos, length - pos);
                 if (n == 0 && !deflater.finished()) {
                     return input;
                 }
                 pos += n;
             }
-            if (pos >= input.length || pos <= headerMax - 4) {
+            if (pos >= length || pos <= headerMax - 4) {
                 return input;
             }
             out[0] = BINARY_MAGIC_0;
@@ -122,26 +147,43 @@ public final class PayloadCompressionCodec {
     }
 
     public static boolean isBinaryCompressed(byte[] payload) {
+        return payload != null && isBinaryCompressed(payload, 0, payload.length);
+    }
+
+    public static boolean isBinaryCompressed(byte[] payload, int offset, int length) {
         return payload != null
-                && payload.length >= 4
-                && payload[0] == BINARY_MAGIC_0
-                && payload[1] == BINARY_COMPRESSED_MAGIC_1;
+                && offset >= 0
+                && length >= 4
+                && offset + length <= payload.length
+                && payload[offset] == BINARY_MAGIC_0
+                && payload[offset + 1] == BINARY_COMPRESSED_MAGIC_1;
     }
 
     public static byte[] decompressBytesIfNeeded(byte[] payload, int maxBytes) {
         if (payload == null) throw new CacheCodecException("Null entity payload");
+        return decompressBytesIfNeeded(payload, 0, payload.length, maxBytes);
+    }
+
+    public static byte[] decompressBytesIfNeeded(byte[] payload, int offset, int length, int maxBytes) {
+        if (payload == null) throw new CacheCodecException("Null entity payload");
+        if (offset < 0 || length < 0 || offset + length > payload.length) {
+            throw new CacheCodecException("Invalid payload slice");
+        }
         if (maxBytes < 1 || maxBytes > MAX_PAYLOAD_BYTES) {
             throw new IllegalArgumentException("Invalid decode budget");
         }
-        if (!isBinaryCompressed(payload)) {
-            if (payload.length > maxBytes) throw new CacheCodecException("Payload exceeds byte budget");
-            return payload;
+        if (!isBinaryCompressed(payload, offset, length)) {
+            if (length > maxBytes) throw new CacheCodecException("Payload exceeds byte budget");
+            return (offset == 0 && length == payload.length)
+                    ? payload
+                    : Arrays.copyOfRange(payload, offset, offset + length);
         }
-        int idx = 2;
+        int end = offset + length;
+        int idx = offset + 2;
         int uncompressedLen = 0;
         int shift = 0;
         while (true) {
-            if (idx >= payload.length || shift > 28) {
+            if (idx >= end || shift > 28) {
                 throw new CacheCodecException("Malformed binary compression header");
             }
             int b = payload[idx++] & 0xFF;
@@ -156,16 +198,16 @@ public final class PayloadCompressionCodec {
         InflaterSlot slot = borrowInflater();
         Inflater inflater = slot.inflater;
         try {
-            inflater.setInput(payload, idx, payload.length - idx);
-            int offset = 0;
-            while (!inflater.finished() && offset < uncompressedLen) {
-                int n = inflater.inflate(output, offset, uncompressedLen - offset);
+            inflater.setInput(payload, idx, end - idx);
+            int outOffset = 0;
+            while (!inflater.finished() && outOffset < uncompressedLen) {
+                int n = inflater.inflate(output, outOffset, uncompressedLen - outOffset);
                 if (n == 0 && !inflater.finished()) {
                     throw new CacheCodecException("Truncated or unsupported compression frame");
                 }
-                offset += n;
+                outOffset += n;
             }
-            if (!inflater.finished() || offset != uncompressedLen || inflater.getRemaining() != 0) {
+            if (!inflater.finished() || outOffset != uncompressedLen || inflater.getRemaining() != 0) {
                 throw new CacheCodecException("Invalid compressed payload length or trailing data");
             }
             return output;

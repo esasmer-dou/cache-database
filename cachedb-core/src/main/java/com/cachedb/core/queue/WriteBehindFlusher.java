@@ -16,4 +16,14 @@ public interface WriteBehindFlusher {
             flush(operation);
         }
     }
+
+    /**
+     * Flushes a batch using an explicit adaptive batch target resolved by the write-behind worker.
+     * Implementations with fixed per-transaction chunking override this to honor adaptive bursts
+     * (e.g., 256/512 rows under backlog) while keeping direct {@link #flushBatch(List)} calls bounded
+     * by {@code maxFlushBatchSize}.
+     */
+    default void flushBatch(List<QueuedWriteOperation> operations, int targetBatchSize) throws SQLException {
+        flushBatch(operations);
+    }
 }

@@ -11,6 +11,7 @@ import redis.clients.jedis.util.JedisClusterCRC16;
 final class RedisAsyncBoundedValues {
     private record Key(int index, byte[] name) {}
     private static final byte[] SCRIPT = RedisBoundedPointRead.SCRIPT.getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ZERO_BYTES = {'0'};
 
     static List<String> read(RedisClientOperations client, List<String> keys, long maximum) {
         if (keys.isEmpty()) return List.of();
@@ -28,7 +29,7 @@ final class RedisAsyncBoundedValues {
             var names = new ArrayList<byte[]>(group.size());
             var args = new ArrayList<byte[]>(group.size() + 1);
             args.add(Long.toString(maximum - used).getBytes(StandardCharsets.US_ASCII));
-            for (var key : group) { names.add(key.name()); args.add(new byte[] {'0'}); }
+            for (var key : group) { names.add(key.name()); args.add(ZERO_BYTES); }
             Object raw;
             if (client.clustered()) raw = client.commands().eval(SCRIPT, names, args);
             else try (var pipeline = client.pipeline()) {

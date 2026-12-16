@@ -32,6 +32,7 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
     private final StoragePerformanceCollector performanceCollector;
     private final OracleWriteBehindOptions options;
     private final int transactionBatchSize;
+    private final int adaptiveBatchCeiling;
     private final java.util.concurrent.ConcurrentHashMap<SqlShapeKey, StatementKey> statementKeyCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
 
@@ -69,6 +70,9 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         this.options = options == null ? OracleWriteBehindOptions.defaults() : options;
         WriteBehindConfig resolvedConfig = config == null ? WriteBehindConfig.defaults() : config;
         this.transactionBatchSize = Math.max(1, resolvedConfig.maxFlushBatchSize());
+        this.adaptiveBatchCeiling = Math.max(
+                this.transactionBatchSize,
+                Math.max(resolvedConfig.adaptiveHighFlushBatchSize(), resolvedConfig.adaptiveCriticalFlushBatchSize()));
     }
 
     public static WriteBehindFlusherFactory factory(OracleWriteBehindOptions options) {
@@ -99,14 +103,20 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
 
     @Override
     public void flushBatch(List<QueuedWriteOperation> operations) throws SQLException {
+        flushBatch(operations, transactionBatchSize);
+    }
+
+    @Override
+    public void flushBatch(List<QueuedWriteOperation> operations, int targetBatchSize) throws SQLException {
         try {
             long startedAt = System.nanoTime();
             try {
                 if (operations.isEmpty()) return;
+                int chunkSize = Math.max(1, Math.min(Math.max(targetBatchSize, transactionBatchSize), adaptiveBatchCeiling));
                 var prepared = prepareWrites(operations);
                 initializeWriteFence(prepared);
-                for (int start = 0; start < operations.size(); start += transactionBatchSize) {
-                    int end = Math.min(operations.size(), start + transactionBatchSize);
+                for (int start = 0; start < operations.size(); start += chunkSize) {
+                    int end = Math.min(operations.size(), start + chunkSize);
                     executeWithDuplicateRecovery(
                             operations.subList(start, end), options.duplicateRaceRetries(), prepared.slice(start, end));
                 }
@@ -227,7 +237,6 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         try (PreparedStatement statement = connection.prepareStatement(key.sql())) {
             statement.setQueryTimeout(options.queryTimeoutSeconds());
             for (QueuedWriteOperation operation : operations) {
-                statement.clearParameters();
                 if (isDelete) {
                     OracleValueBinder.bind(statement, 1, operation.id(), idKind, idType, emptyPolicy);
                     statement.setLong(2, operation.version());

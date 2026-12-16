@@ -200,12 +200,15 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         String tenant = TenantAccess.active(metadata);
         String scope = tenant == null ? (com.reactor.cachedb.core.tenant.CacheTenantContext.isAdministrative() ? "administrative" : "global") : "tenant:" + tenant;
         String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
+        // Compute uncached fingerprint once: prevents per-parameter queries from thrashing
+        // WindowCursor.CONTRACT_FINGERPRINT_CACHE and eliminates double SHA-256 hashing.
+        String expectedFp = WindowCursor.contractFingerprintUncached(expected);
         Map<String, Object> decodedCursor = null;
         if (!keyset.isInitial()) {
             Object token = keyset.getKeys().get(CURSOR);
             if (!(token instanceof String text) || keyset.getKeys().size() != 1)
                 throw new IllegalArgumentException("Use the keyset position returned by this CacheDB Window");
-            var values = WindowCursor.decode(text, expected);
+            var values = WindowCursor.decodeWithFingerprint(text, expectedFp);
             if (values.size() != stable.size()) {
                 throw new IllegalArgumentException("Cursor sort fields differ");
             }
@@ -235,7 +238,6 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         boolean more = raw.size() > size;
         var content = new ArrayList<T>(raw.subList(0, Math.min(size, raw.size())));
         if (keyset.scrollsBackward()) Collections.reverse(content);
-        String expectedFp = WindowCursor.contractFingerprint(expected);
         long estimatedBytes = 0;
         for (T row : content) {
             long rowBytes = 64L;

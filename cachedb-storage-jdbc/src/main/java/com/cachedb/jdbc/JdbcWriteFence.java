@@ -132,6 +132,78 @@ public final class JdbcWriteFence {
         }
     }
 
+    /**
+     * Batches cold-fence PATCH baseline version lookups into 1 {@code SELECT id, ver FROM t WHERE id IN (...)}
+     * query per table/chunk instead of 1 sequential query per PATCH row (128 -> 1 SQL RTT).
+     */
+    private Map<Entry, Long> preloadPatchBaselines(
+            Connection connection,
+            List<QueuedWriteOperation> candidates,
+            Map<QueuedWriteOperation, Entry> operationEntries) throws SQLException {
+        record PatchTableKey(String table, String idCol, String verCol, String idType) {}
+        record ColdPatchTarget(Entry entry, Object convertedId, String canonicalId) {}
+        java.util.LinkedHashMap<PatchTableKey, ArrayList<ColdPatchTarget>> groups = null;
+        java.util.IdentityHashMap<Entry, Boolean> seenEntries = null;
+        int totalCold = 0;
+        for (int i = 0; i < candidates.size(); i++) {
+            QueuedWriteOperation op = candidates.get(i);
+            if (op.type() != OperationType.PATCH) continue;
+            Entry entry = operationEntries.get(op);
+            if (entry.version != null || entry.deleted) continue;
+            if (seenEntries == null) seenEntries = new java.util.IdentityHashMap<>();
+            if (seenEntries.put(entry, Boolean.TRUE) != null) continue;
+            String idType = JdbcWriteBehindSupport.columnType(registry, op, op.idColumn());
+            Object converted = JdbcWriteBehindSupport.convertValue(op.id(), idType);
+            String canonical = canonicalPatchId(converted);
+            PatchTableKey key = new PatchTableKey(op.tableName(), op.idColumn(), op.versionColumn(), idType);
+            if (groups == null) groups = new java.util.LinkedHashMap<>();
+            groups.computeIfAbsent(key, ignored -> new ArrayList<>())
+                    .add(new ColdPatchTarget(entry, converted, canonical));
+            totalCold++;
+        }
+        if (totalCold <= 1 || groups == null) {
+            return null;
+        }
+        java.util.IdentityHashMap<Entry, Long> baselines = new java.util.IdentityHashMap<>(totalCold);
+        for (Map.Entry<PatchTableKey, ArrayList<ColdPatchTarget>> group : groups.entrySet()) {
+            PatchTableKey key = group.getKey();
+            ArrayList<ColdPatchTarget> targets = group.getValue();
+            for (int start = 0; start < targets.size(); start += KEY_BATCH_SIZE) {
+                int end = Math.min(targets.size(), start + KEY_BATCH_SIZE);
+                List<ColdPatchTarget> chunk = targets.subList(start, end);
+                String markers = String.join(",", java.util.Collections.nCopies(chunk.size(), "?"));
+                String sql = "SELECT " + key.idCol() + "," + key.verCol()
+                        + " FROM " + key.table()
+                        + " WHERE " + key.idCol() + " IN (" + markers + ")";
+                Map<String, Entry> byCanonical = HashMap.newHashMap(chunk.size());
+                try (PreparedStatement stmt = prepare(connection, sql)) {
+                    for (int i = 0; i < chunk.size(); i++) {
+                        ColdPatchTarget target = chunk.get(i);
+                        byCanonical.put(target.canonicalId(), target.entry());
+                        stmt.setObject(i + 1, target.convertedId());
+                    }
+                    try (ResultSet rows = stmt.executeQuery()) {
+                        while (rows.next()) {
+                            Object rawId = rows.getObject(1);
+                            long ver = Math.max(1L, rows.getLong(2));
+                            Entry matched = byCanonical.get(canonicalPatchId(rawId));
+                            if (matched != null) {
+                                baselines.put(matched, ver);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return baselines;
+    }
+
+    private static String canonicalPatchId(Object value) {
+        if (value == null) return "";
+        if (value instanceof BigDecimal bd) return bd.stripTrailingZeros().toPlainString();
+        return value.toString();
+    }
+
     public static String createTableSql(Provider provider) {
         String text =
                 switch (provider) {
@@ -249,6 +321,9 @@ public final class JdbcWriteFence {
         ArrayList<QueuedWriteOperation> accepted = new ArrayList<>(identities.size());
         List<QueuedWriteOperation> candidates = coalesce
                 ? identities.values().stream().map(entry -> entry.candidate).toList() : operations;
+        Map<Entry, Long> preloadedPatchBaselines = hasPatch
+                ? preloadPatchBaselines(connection, candidates, operationEntries)
+                : null;
         for (QueuedWriteOperation operation : candidates) {
             Entry entry = operationEntries.get(operation);
             boolean delete = operation.type() == OperationType.DELETE;
@@ -256,9 +331,11 @@ public final class JdbcWriteFence {
                     || operation.version() == entry.version && delete && !entry.deleted) {
                 if (operation.type() == OperationType.PATCH) {
                     if (entry.deleted) throw new SQLException("PATCH cannot recreate a deleted entity", "CDB04");
-                    Long predecessor = entry.version == null
-                            ? patchBaseline(connection, operation)
-                            : entry.version;
+                    Long predecessor = entry.version != null
+                            ? entry.version
+                            : (preloadedPatchBaselines != null
+                                    ? preloadedPatchBaselines.get(entry)
+                                    : patchBaseline(connection, operation));
                     if (predecessor == null)
                         throw new SQLException("PATCH target does not exist", "CDB04");
                     if (Math.max(operation.dependencyVersion(), operation.version() - 1) > predecessor)
@@ -368,20 +445,37 @@ public final class JdbcWriteFence {
                     + "deleted = CASE WHEN t.identity_value = s.i THEN s.d ELSE t.deleted END "
                     + "OUTPUT inserted.fence_key, inserted.identity_value;";
 
-    private static final String CLAIM_ORACLE_JSON_TABLE_PLSQL =
+    /**
+     * True 1-RTT Oracle write-fence claim:
+     * - UPDATE-first (SELECT FOR UPDATE -> UPDATE) avoids ORA-00001 DUP_VAL_ON_INDEX exceptions on steady-state updates.
+     * - Returns a compact VARCHAR2(4000) '1'/'0' bit-vector aligned to ORDER BY k (max KEY_BATCH_SIZE=500 chars),
+     *   completely eliminating temporary CLOB creation and the 2-3 extra LOB SQL*Net RTTs (length + getSubString + free).
+     */
+    static final String CLAIM_ORACLE_JSON_TABLE_PLSQL =
             "DECLARE "
                     + "l_cur_i CLOB; "
                     + "l_cur_v NUMBER(19); "
                     + "l_cur_d NUMBER(5); "
-                    + "l_buf VARCHAR2(32000) := ''; "
-                    + "l_out CLOB; "
+                    + "l_bits VARCHAR2(4000) := ''; "
                     + "BEGIN "
-                    + "DBMS_LOB.CREATETEMPORARY(l_out, TRUE); "
-                    + "FOR r IN (SELECT k, i, v, d FROM JSON_TABLE(?, '$[*]' COLUMNS ("
-                    + "k VARCHAR2(64) PATH '$.k', i CLOB PATH '$.i', v NUMBER(19) PATH '$.v', d NUMBER(5) PATH '$.d')) ORDER BY k) LOOP "
+                    + "FOR r IN (SELECT idx, k, i, v, d FROM JSON_TABLE(?, '$[*]' COLUMNS ("
+                    + "idx FOR ORDINALITY, k VARCHAR2(64) PATH '$.k', i CLOB PATH '$.i', v NUMBER(19) PATH '$.v', d NUMBER(5) PATH '$.d')) ORDER BY idx) LOOP "
+                    + "BEGIN "
+                    + "SELECT identity_value,entity_version,deleted INTO l_cur_i,l_cur_v,l_cur_d "
+                    + "FROM " + TABLE + " WHERE fence_key=r.k FOR UPDATE; "
+                    + "IF DBMS_LOB.COMPARE(l_cur_i, r.i) <> 0 THEN "
+                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
+                    + "END IF; "
+                    + "IF l_cur_v IS NULL OR r.v > l_cur_v OR (r.v = l_cur_v AND r.d > l_cur_d) THEN "
+                    + "UPDATE " + TABLE + " SET entity_version=r.v,deleted=r.d WHERE fence_key=r.k; "
+                    + "l_bits := l_bits || '1'; "
+                    + "ELSE "
+                    + "l_bits := l_bits || '0'; "
+                    + "END IF; "
+                    + "EXCEPTION WHEN NO_DATA_FOUND THEN "
                     + "BEGIN "
                     + "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) VALUES (r.k,r.i,r.v,r.d); "
-                    + "l_buf := l_buf || r.k || CHR(10); "
+                    + "l_bits := l_bits || '1'; "
                     + "EXCEPTION WHEN DUP_VAL_ON_INDEX THEN "
                     + "SELECT identity_value,entity_version,deleted INTO l_cur_i,l_cur_v,l_cur_d "
                     + "FROM " + TABLE + " WHERE fence_key=r.k FOR UPDATE; "
@@ -390,18 +484,14 @@ public final class JdbcWriteFence {
                     + "END IF; "
                     + "IF l_cur_v IS NULL OR r.v > l_cur_v OR (r.v = l_cur_v AND r.d > l_cur_d) THEN "
                     + "UPDATE " + TABLE + " SET entity_version=r.v,deleted=r.d WHERE fence_key=r.k; "
-                    + "l_buf := l_buf || r.k || CHR(10); "
+                    + "l_bits := l_bits || '1'; "
+                    + "ELSE "
+                    + "l_bits := l_bits || '0'; "
                     + "END IF; "
                     + "END; "
-                    + "IF LENGTH(l_buf) >= 16000 THEN "
-                    + "DBMS_LOB.WRITEAPPEND(l_out, LENGTH(l_buf), l_buf); "
-                    + "l_buf := ''; "
-                    + "END IF; "
+                    + "END; "
                     + "END LOOP; "
-                    + "IF LENGTH(l_buf) > 0 THEN "
-                    + "DBMS_LOB.WRITEAPPEND(l_out, LENGTH(l_buf), l_buf); "
-                    + "END IF; "
-                    + "? := l_out; "
+                    + "? := l_bits; "
                     + "END;";
 
     private static final String SEED_ORACLE_JSON_TABLE_SQL =
@@ -508,13 +598,13 @@ public final class JdbcWriteFence {
         }
     }
 
-    private void claimOracleJsonTable(Connection connection, List<Entry> entries) throws SQLException {
+    private static final int ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT = 32_000;
+
+    void claimOracleJsonTable(Connection connection, List<Entry> entries) throws SQLException {
         StringBuilder json = new StringBuilder(entries.size() * 128 + 2);
         json.append('[');
-        Map<String, Entry> byKey = HashMap.newHashMap(entries.size());
         for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);
-            byKey.put(entry.key, entry);
             if (i > 0) json.append(',');
             json.append("{\"k\":");
             appendJsonString(json, entry.key);
@@ -525,36 +615,26 @@ public final class JdbcWriteFence {
         }
         json.append(']');
         String payload = json.toString();
-        java.sql.Clob acceptedClob = null;
         try (java.sql.CallableStatement statement = connection.prepareCall(CLAIM_ORACLE_JSON_TABLE_PLSQL)) {
             statement.setQueryTimeout(timeout);
-            if (payload.length() <= 4000) {
+            // Oracle PL/SQL VARCHAR2 bind supports up to 32,767 UTF-8 bytes directly without CLOB overhead.
+            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
                 statement.setString(1, payload);
             } else {
                 statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
             }
-            statement.registerOutParameter(2, java.sql.Types.CLOB);
+            statement.registerOutParameter(2, java.sql.Types.VARCHAR);
             statement.execute();
-            acceptedClob = statement.getClob(2);
-            if (acceptedClob != null) {
-                long clobLen = acceptedClob.length();
-                if (clobLen > 0) {
-                    String raw = acceptedClob.getSubString(1L, (int) clobLen);
-                    int start = 0;
-                    int len = raw.length();
-                    while (start < len) {
-                        int nl = raw.indexOf('\n', start);
-                        int end = nl < 0 ? len : nl;
-                        if (end > start) {
-                            String key = raw.substring(start, end).trim();
-                            if (!key.isEmpty()) {
-                                Entry entry = byKey.get(key);
-                                if (entry == null) throw collision();
-                                entry.changed = true;
-                            }
-                        }
-                        start = nl < 0 ? len : nl + 1;
-                    }
+            String bits = statement.getString(2);
+            if (bits == null || bits.length() != entries.size()) {
+                throw new SQLException("Malformed Oracle write-fence bit-vector outcome", "CDB03");
+            }
+            for (int i = 0; i < entries.size(); i++) {
+                char bit = bits.charAt(i);
+                if (bit == '1') {
+                    entries.get(i).changed = true;
+                } else if (bit != '0') {
+                    throw collision();
                 }
             }
         } catch (SQLException failure) {
@@ -563,10 +643,6 @@ public final class JdbcWriteFence {
                 throw collision();
             }
             throw failure;
-        } finally {
-            if (acceptedClob != null) {
-                try { acceptedClob.free(); } catch (SQLException | UnsupportedOperationException ignored) { }
-            }
         }
     }
 
@@ -878,7 +954,7 @@ public final class JdbcWriteFence {
                 || failure.getErrorCode() == 1222;
     }
 
-    private static final class Entry {
+    static final class Entry {
         final String key;
         final String identity;
         Long version;

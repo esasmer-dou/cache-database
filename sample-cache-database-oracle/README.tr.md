@@ -1,10 +1,10 @@
 # CacheDB Oracle Database Örnek Uygulaması
 
-**CacheDB `0.19.7`, Redis 8 ve Oracle Database Free 23ai kullanan çalıştırılabilir Spring Boot 3 ve Java 21 REST API örneği.**
+**CacheDB `0.19.8`, Redis 8 ve Oracle Database Free 23ai kullanan çalıştırılabilir Spring Boot 3 ve Java 21 REST API örneği.**
 
 [English](README.md) | Türkçe
 
-[![CacheDB 0.19.7](https://img.shields.io/badge/CacheDB-0.19.7-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.7)
+[![CacheDB 0.19.8](https://img.shields.io/badge/CacheDB-0.19.8-0b7285.svg)](https://github.com/esasmer-dou/cache-database/releases/tag/v0.19.8)
 [![Java 21+](https://img.shields.io/badge/Java-21%2B-ed8b00.svg)](https://openjdk.org/projects/jdk/21/)
 
 [Hızlı Başlangıç](#hızlı-başlangıç) · [Maven Kurulumu](#maven-kurulumu) · [Kod Üzerinden Akış](#kod-üzerinden-akış) · [API ve Özellik Örnekleri](#api-ve-özellik-örnekleri) · [Postman Koleksiyonları](#postman-koleksiyonları) · [Ayrık API ve Worker Modu](#ayrık-api-ve-worker-modu) · [Yapılandırma ve Sorun Giderme](#yapılandırma-ve-sorun-giderme)
@@ -28,7 +28,7 @@ Bu bağımsız örnek proje, gerçek bir Spring Boot servisinde **Oracle Databas
 - **Maven 3.9+**
 - **Docker ve Docker Compose**
 
-> GitHub token'ı, özel `settings.xml` ayarı veya yerel CacheDB kaynak kodu derlemesi gerekmez; Maven `0.19.7` paketlerini doğrudan herkese açık depodan indirir.
+> GitHub token'ı, özel `settings.xml` ayarı veya yerel CacheDB kaynak kodu derlemesi gerekmez; Maven `0.19.8` paketlerini doğrudan herkese açık depodan indirir.
 
 ---
 
@@ -108,11 +108,11 @@ docker compose down
 
 ## Maven Kurulumu
 
-[`pom.xml`](pom.xml); `cachedb-bom`, Oracle Database starter'ı, `cachedb-processor` ve `cachedb-maven-plugin` (`cachedb:doctor`) bileşenlerini `0.19.7` sürümünde eşitler:
+[`pom.xml`](pom.xml); `cachedb-bom`, Oracle Database starter'ı, `cachedb-processor` ve `cachedb-maven-plugin` (`cachedb:doctor`) bileşenlerini `0.19.8` sürümünde eşitler:
 
 ```xml
 <properties>
-    <cachedb.version>0.19.7</cachedb.version>
+    <cachedb.version>0.19.8</cachedb.version>
 </properties>
 
 <dependencyManagement>
