@@ -120,6 +120,7 @@ class GeneratedInitialProtectedVirtualThreadRedisTest {
                     assertBlocked(f, park.clientId.get());
                     assertFalse(park.exited.get());
                     assertFalse(io.task.isDone());
+                    park.awaitMinimumDuration(Duration.ofMillis(25));
                     f.redis.rpush(park.key, "release");
                     io.rejected();
                     assertTrue(park.exited.get());
@@ -249,6 +250,18 @@ class GeneratedInitialProtectedVirtualThreadRedisTest {
         final CountDownLatch dispatched = new CountDownLatch(1);
         final AtomicBoolean exited = new AtomicBoolean();
         final AtomicLong clientId = new AtomicLong();
+        volatile long startedNanos;
+
+        void awaitMinimumDuration(Duration minDuration) {
+            long started = startedNanos;
+            if (started == 0L) return;
+            long deadline = started + minDuration.toNanos();
+            long remaining = deadline - System.nanoTime();
+            while (remaining > 0L) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining);
+                remaining = deadline - System.nanoTime();
+            }
+        }
 
         ActualRedisPark(GeneratedInitialNativeFixture f, Queue<RedisParkEvent> parkEvents) {
             fixture = f;
@@ -264,7 +277,7 @@ class GeneratedInitialProtectedVirtualThreadRedisTest {
             List<String> frames = StackWalker.getInstance().walk(stream -> stream
                     .map(frame -> frame.getClassName() + "#" + frame.getMethodName())
                     .toList());
-            long startedNanos = 0L;
+            long localStarted = 0L;
             try {
                 connection = fixture.redis.getPool().borrowObject(Duration.ofMillis(1000));
                 connection.setHandlingPool(null);
@@ -274,7 +287,8 @@ class GeneratedInitialProtectedVirtualThreadRedisTest {
                 assertNotNull(connection.getOne());
                 connection.sendCommand(new CommandArguments(Protocol.Command.CLIENT).add("ID"));
                 clientId.set(((Number) connection.getOne()).longValue());
-                startedNanos = System.nanoTime();
+                localStarted = System.nanoTime();
+                startedNanos = localStarted;
                 connection.sendCommand(new CommandArguments(Protocol.Command.BLPOP).add(key).add("1.5"));
                 dispatched.countDown();
                 Object result = connection.getOne();
@@ -288,7 +302,7 @@ class GeneratedInitialProtectedVirtualThreadRedisTest {
                     else { connection.setBroken(); fixture.redis.getPool().returnBrokenResource(connection); }
                 }
                 exited.set(true);
-                Duration elapsed = startedNanos == 0L ? Duration.ZERO : Duration.ofNanos(System.nanoTime() - startedNanos);
+                Duration elapsed = localStarted == 0L ? Duration.ZERO : Duration.ofNanos(System.nanoTime() - localStarted);
                 parkEvents.add(new RedisParkEvent(virtual, true, clientId.get(), elapsed, frames));
             }
         }
