@@ -33,8 +33,11 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
     private final OracleWriteBehindOptions options;
     private final int transactionBatchSize;
     private final int adaptiveBatchCeiling;
+    private static final int ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT = 32_000;
     private final java.util.concurrent.ConcurrentHashMap<SqlShapeKey, StatementKey> statementKeyCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
+    private final java.util.concurrent.locks.ReentrantLock realOracleLock = new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.WeakHashMap<Connection, Boolean> realOracleCache = new java.util.WeakHashMap<>();
 
     public OracleWriteBehindFlusher(DataSource dataSource, EntityRegistry entityRegistry) {
         this(
@@ -115,10 +118,15 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                 int chunkSize = Math.max(1, Math.min(Math.max(targetBatchSize, transactionBatchSize), adaptiveBatchCeiling));
                 var prepared = prepareWrites(operations);
                 initializeWriteFence(prepared);
-                for (int start = 0; start < operations.size(); start += chunkSize) {
-                    int end = Math.min(operations.size(), start + chunkSize);
-                    executeWithDuplicateRecovery(
-                            operations.subList(start, end), options.duplicateRaceRetries(), prepared.slice(start, end));
+                try (Connection connection = dataSource.getConnection()) {
+                    for (int start = 0; start < operations.size(); start += chunkSize) {
+                        int end = Math.min(operations.size(), start + chunkSize);
+                        executeChunkWithDuplicateRecovery(
+                                connection,
+                                operations.subList(start, end),
+                                options.duplicateRaceRetries(),
+                                prepared.slice(start, end));
+                    }
                 }
             } finally {
                 if (!operations.isEmpty()) {
@@ -136,6 +144,45 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
             return;
         }
         executeWithDuplicateRecovery(operations, retriesRemaining, prepareWrites(operations));
+    }
+
+    private void executeChunkWithDuplicateRecovery(
+            Connection connection,
+            List<QueuedWriteOperation> operations,
+            int retriesRemaining,
+            PreparedWrites prepared) throws SQLException {
+        try {
+            executeInTransaction(connection, prepared);
+        } catch (SQLException failure) {
+            if (!isUniqueConstraintViolation(failure) || retriesRemaining <= 0) {
+                throw failure;
+            }
+            if (operations.size() == 1) {
+                QueuedWriteOperation operation = operations.get(0);
+                if (operation.type() == OperationType.DELETE) {
+                    throw failure;
+                }
+                Long currentVersion = VersionGuardedWriteSupport.currentVersion(
+                        connection, entityRegistry, operation, options.queryTimeoutSeconds());
+                if (currentVersion != null && currentVersion >= operation.version()) {
+                    return;
+                }
+                if (currentVersion == null) {
+                    throw failure;
+                }
+                executeChunkWithDuplicateRecovery(connection, operations, retriesRemaining - 1, prepared);
+                return;
+            }
+            if (operations.size() > 4) {
+                int mid = operations.size() >>> 1;
+                executeChunkWithDuplicateRecovery(connection, operations.subList(0, mid), retriesRemaining, prepared.slice(0, mid));
+                executeChunkWithDuplicateRecovery(connection, operations.subList(mid, operations.size()), retriesRemaining, prepared.slice(mid, operations.size()));
+                return;
+            }
+            for (int i = 0; i < operations.size(); i++) {
+                executeChunkWithDuplicateRecovery(connection, List.of(operations.get(i)), retriesRemaining - 1, prepared.slice(i, i + 1));
+            }
+        }
     }
 
     private void executeWithDuplicateRecovery(List<QueuedWriteOperation> operations, int retriesRemaining,
@@ -228,6 +275,18 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
             Connection connection, StatementKey key, List<QueuedWriteOperation> operations)
             throws SQLException {
         boolean isDelete = key.type() == OperationType.DELETE;
+        if (operations.size() > 1 && isRealOracle(connection)) {
+            if (isDelete && key.deleteJsonTablePlsql() != null && allShortOracleIds(operations, key.idKind())) {
+                executeDeleteJsonTable(connection, key, operations);
+                return;
+            }
+            if (!isDelete
+                    && key.upsertJsonTablePlsql() != null
+                    && canUseUpsertJsonTable(operations, key)) {
+                executeUpsertJsonTable(connection, key, operations);
+                return;
+            }
+        }
         String idType = key.idType();
         JdbcWriteBehindSupport.ColumnKind idKind = key.idKind();
         List<String> colNames = key.colNames();
@@ -242,9 +301,17 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                     statement.setLong(2, operation.version());
                 } else {
                     Map<String, String> cols = operation.columns();
-                    for (int i = 0; i < colNames.size(); i++) {
-                        OracleValueBinder.bind(
-                                statement, i + 1, cols.get(colNames.get(i)), colKinds[i], colTypes[i], emptyPolicy);
+                    if (cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                            && !idx.hasExtraColumns() && idx.columnNames().equals(colNames)) {
+                        for (int i = 0; i < colNames.size(); i++) {
+                            OracleValueBinder.bind(
+                                    statement, i + 1, idx.valueAt(i), colKinds[i], colTypes[i], emptyPolicy);
+                        }
+                    } else {
+                        for (int i = 0; i < colNames.size(); i++) {
+                            OracleValueBinder.bind(
+                                    statement, i + 1, cols.get(colNames.get(i)), colKinds[i], colTypes[i], emptyPolicy);
+                        }
                     }
                 }
                 statement.addBatch();
@@ -382,7 +449,7 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         private static SqlShapeKey of(QueuedWriteOperation operation) {
             List<String> cols = operation.type() == OperationType.DELETE
                     ? List.of()
-                    : List.copyOf(operation.columns().keySet());
+                    : columnNamesList(operation.columns());
             return new SqlShapeKey(
                     operation.type(),
                     operation.entityName(),
@@ -393,9 +460,199 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         }
     }
 
+    private boolean canUseUpsertJsonTable(List<QueuedWriteOperation> operations, StatementKey key) {
+        if (options.emptyStringPolicy() == OracleWriteBehindOptions.EmptyStringPolicy.REJECT) {
+            return false;
+        }
+        java.util.HashSet<String> seenIds = java.util.HashSet.newHashSet(operations.size());
+        List<String> colNames = key.colNames();
+        JdbcWriteBehindSupport.ColumnKind[] colKinds = key.colKinds();
+        for (int r = 0, n = operations.size(); r < n; r++) {
+            QueuedWriteOperation op = operations.get(r);
+            if (!seenIds.add(op.id())) {
+                return false;
+            }
+            Map<String, String> cols = op.columns();
+            for (int c = 0; c < colNames.size(); c++) {
+                if (colKinds[c] == JdbcWriteBehindSupport.ColumnKind.STRING) {
+                    String v = cols.get(colNames.get(c));
+                    if (v != null && (v.isEmpty() || com.reactor.cachedb.core.codec.Utf8Length.of(v) > 4_000)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean allShortOracleIds(
+            List<QueuedWriteOperation> operations, JdbcWriteBehindSupport.ColumnKind idKind) {
+        if (idKind != JdbcWriteBehindSupport.ColumnKind.STRING) {
+            return true;
+        }
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            String id = operations.get(i).id();
+            if (id != null && (id.isEmpty() || com.reactor.cachedb.core.codec.Utf8Length.of(id) > 4_000)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void executeUpsertJsonTable(
+            Connection connection, StatementKey key, List<QueuedWriteOperation> operations) throws SQLException {
+        List<String> colNames = key.colNames();
+        JdbcWriteBehindSupport.ColumnKind[] kinds = key.colKinds();
+        int colCount = colNames.size();
+        StringBuilder json = new StringBuilder(operations.size() * (colCount * 16 + 8) + 2);
+        json.append('[');
+        for (int r = 0, n = operations.size(); r < n; r++) {
+            if (r > 0) json.append(',');
+            json.append('{');
+            Map<String, String> cols = operations.get(r).columns();
+            com.reactor.cachedb.core.model.IndexedColumnMap idx =
+                    cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap icm
+                            && !icm.hasExtraColumns() && icm.columnNames().equals(colNames) ? icm : null;
+            for (int c = 0; c < colCount; c++) {
+                if (c > 0) json.append(',');
+                json.append("\"c").append(c).append("\":");
+                String val = idx != null ? idx.valueAt(c) : cols.get(colNames.get(c));
+                if (val == null) {
+                    json.append("null");
+                } else {
+                    switch (kinds[c]) {
+                        case INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BIG_DECIMAL -> json.append(val);
+                        case BOOLEAN -> json.append(Boolean.parseBoolean(val) ? '1' : '0');
+                        default -> appendJsonString(json, val);
+                    }
+                }
+            }
+            json.append('}');
+        }
+        json.append(']');
+        String payload = json.toString();
+        try (java.sql.CallableStatement statement = connection.prepareCall(key.upsertJsonTablePlsql())) {
+            statement.setQueryTimeout(options.queryTimeoutSeconds());
+            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                statement.setString(1, payload);
+            } else {
+                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            }
+            statement.execute();
+        }
+    }
+
+    private void executeDeleteJsonTable(
+            Connection connection, StatementKey key, List<QueuedWriteOperation> operations) throws SQLException {
+        boolean numericId = key.idKind() != JdbcWriteBehindSupport.ColumnKind.STRING;
+        StringBuilder json = new StringBuilder(operations.size() * 40 + 2);
+        json.append('[');
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            if (i > 0) json.append(',');
+            QueuedWriteOperation op = operations.get(i);
+            json.append("{\"id\":");
+            if (numericId) json.append(op.id());
+            else appendJsonString(json, op.id());
+            json.append(",\"v\":").append(op.version()).append('}');
+        }
+        json.append(']');
+        String payload = json.toString();
+        int affected;
+        try (java.sql.CallableStatement statement = connection.prepareCall(key.deleteJsonTablePlsql())) {
+            statement.setQueryTimeout(options.queryTimeoutSeconds());
+            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                statement.setString(1, payload);
+            } else {
+                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            }
+            statement.registerOutParameter(2, java.sql.Types.INTEGER);
+            statement.execute();
+            affected = statement.getInt(2);
+        }
+        VersionGuardedWriteSupport.verifyAggregateOutcome(
+                connection, entityRegistry, operations, affected, options.queryTimeoutSeconds());
+    }
+
+    private static void appendJsonString(StringBuilder out, String value) {
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+            }
+        }
+        out.append('"');
+    }
+
+    private Connection physicalConnection(Connection connection) {
+        try {
+            var md = connection.getMetaData();
+            return md == null ? connection : (md.getConnection() != null ? md.getConnection() : connection);
+        } catch (SQLException | RuntimeException ignored) {
+            return connection;
+        }
+    }
+
+    private boolean isRealOracle(Connection connection) {
+        Connection physical = physicalConnection(connection);
+        realOracleLock.lock();
+        try {
+            Boolean cached = realOracleCache.get(physical);
+            if (cached != null) return cached;
+        } finally {
+            realOracleLock.unlock();
+        }
+        boolean result = false;
+        try {
+            var md = connection.getMetaData();
+            String product = md == null ? null : md.getDatabaseProductName();
+            if (product != null && product.toLowerCase(java.util.Locale.ROOT).contains("oracle")) {
+                result = (physical != null && physical.getClass().getName().contains("oracle"))
+                        || connection.getClass().getName().contains("oracle");
+            }
+        } catch (SQLException ignored) {
+            result = false;
+        }
+        realOracleLock.lock();
+        try {
+            realOracleCache.put(physical, result);
+        } finally {
+            realOracleLock.unlock();
+        }
+        return result;
+    }
+
+    private static String oracleJsonTableType(JdbcWriteBehindSupport.ColumnKind kind) {
+        if (kind == null) return null;
+        return switch (kind) {
+            case STRING -> "VARCHAR2(4000)";
+            case INT -> "NUMBER(10)";
+            case LONG -> "NUMBER(19)";
+            case SHORT -> "NUMBER(5)";
+            case BYTE -> "NUMBER(3)";
+            case BOOLEAN -> "NUMBER(1)";
+            case DOUBLE -> "BINARY_DOUBLE";
+            case FLOAT -> "BINARY_FLOAT";
+            case BIG_DECIMAL -> "NUMBER";
+            default -> null;
+        };
+    }
+
     private record StatementKey(
             OperationType type,
             String sql,
+            String upsertJsonTablePlsql,
+            String deleteJsonTablePlsql,
             String idType,
             JdbcWriteBehindSupport.ColumnKind idKind,
             List<String> colNames,
@@ -408,22 +665,34 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                 JdbcWriteBehindSupport.ColumnKind idKind = idType == null
                         ? null
                         : JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType);
+                String idJsonType = oracleJsonTableType(idKind);
+                String deletePlsql = idJsonType != null ? dialect.deleteJsonTablePlsql(operation, idJsonType) : null;
                 return new StatementKey(
-                        operation.type(), dialect.deleteSql(operation), idType, idKind, List.of(), null, null);
+                        operation.type(), dialect.deleteSql(operation), null, deletePlsql, idType, idKind, List.of(), null, null);
             }
             List<Map.Entry<String, String>> entries =
                     new ArrayList<>(operation.columns().entrySet());
-            List<String> colNames = List.copyOf(operation.columns().keySet());
+            List<String> colNames = columnNamesList(operation.columns());
             String[] colTypes = new String[colNames.size()];
             JdbcWriteBehindSupport.ColumnKind[] colKinds = new JdbcWriteBehindSupport.ColumnKind[colNames.size()];
+            String[] jsonTypes = new String[colNames.size()];
+            boolean jsonEligible = operation.versionColumn() != null;
             for (int i = 0; i < colNames.size(); i++) {
                 String t = JdbcWriteBehindSupport.columnType(registry, operation, colNames.get(i));
                 colTypes[i] = t;
                 colKinds[i] = t == null ? null : JdbcWriteBehindSupport.ColumnKind.fromTypeName(t);
+                if (jsonEligible) {
+                    String jt = oracleJsonTableType(colKinds[i]);
+                    if (jt == null) jsonEligible = false;
+                    else jsonTypes[i] = jt;
+                }
             }
+            String upsertPlsql = jsonEligible ? dialect.upsertJsonTablePlsql(operation, colNames, jsonTypes) : null;
             return new StatementKey(
                     operation.type(),
                     dialect.upsertSql(operation, entries),
+                    upsertPlsql,
+                    null,
                     null,
                     null,
                     colNames,

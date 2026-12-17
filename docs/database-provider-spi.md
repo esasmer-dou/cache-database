@@ -98,7 +98,7 @@ not force a driver version transitively; the application owns the `DataSource`.
 <dependency>
   <groupId>com.reactor.cachedb</groupId>
   <artifactId>cachedb-storage-mssql</artifactId>
-  <version>0.19.8</version>
+  <version>0.19.9</version>
 </dependency>
 
 <dependency>

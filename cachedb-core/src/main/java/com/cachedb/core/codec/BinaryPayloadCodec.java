@@ -535,22 +535,69 @@ public final class BinaryPayloadCodec {
         }
 
         private void writeStringLong(String value, int charLen) {
-            long utf8Len = Utf8Length.of(value);
-            if (utf8Len > MAX_WIRE_BYTES) {
+            if (charLen > MAX_WIRE_BYTES) {
                 releaseScratchOnly();
                 throw new CacheCodecException("String field exceeds wire limit");
             }
-            int byteLen = (int) utf8Len;
-            writeUnsignedVarInt(byteLen);
-            ensureCapacity(byteLen);
-            if (byteLen == charLen) {
-                for (int i = 0; i < byteLen; i++) {
-                    buf[pos + i] = (byte) value.charAt(i);
-                }
-                pos += byteLen;
-                return;
-            }
+            // Optimistic single-pass ASCII encoding directly into buf, falling back to UTF-8 only on first char >= 0x80.
+            int varLen = varIntSize(charLen);
+            ensureCapacity(varLen + charLen);
+            int lenPos = pos;
+            int start = pos + varLen;
+            int p = start;
             for (int i = 0; i < charLen; i++) {
+                char c = value.charAt(i);
+                if (c >= 0x80) {
+                    writeStringLongUtf8Fallback(value, lenPos, varLen, p, i, charLen);
+                    return;
+                }
+                buf[p++] = (byte) c;
+            }
+            pos = lenPos;
+            writeUnsignedVarInt(charLen);
+            pos = p;
+        }
+
+        private static int varIntSize(int value) {
+            if (value < 128) return 1;
+            if (value < 16_384) return 2;
+            if (value < 2_097_152) return 3;
+            if (value < 268_435_456) return 4;
+            return 5;
+        }
+
+        private void writeStringLongUtf8Fallback(
+                String value, int lenPos, int reservedVarLen, int p, int firstNonAscii, int charLen) {
+            int prefixBytes = p - (lenPos + reservedVarLen);
+            long remainingUtf8 = 0L;
+            for (int i = firstNonAscii; i < charLen; i++) {
+                char c = value.charAt(i);
+                if (c < 0x80) remainingUtf8++;
+                else if (c < 0x800) remainingUtf8 += 2;
+                else if (Character.isHighSurrogate(c) && i + 1 < charLen
+                        && Character.isLowSurrogate(value.charAt(i + 1))) {
+                    remainingUtf8 += 4;
+                    i++;
+                } else {
+                    remainingUtf8 += 3;
+                }
+            }
+            long totalUtf8 = prefixBytes + remainingUtf8;
+            if (totalUtf8 > MAX_WIRE_BYTES) {
+                releaseScratchOnly();
+                throw new CacheCodecException("String field exceeds wire limit");
+            }
+            int byteLen = (int) totalUtf8;
+            int actualVarLen = varIntSize(byteLen);
+            int extraVar = actualVarLen - reservedVarLen;
+            pos = lenPos;
+            ensureCapacity(actualVarLen + byteLen);
+            if (extraVar > 0 && prefixBytes > 0) {
+                System.arraycopy(buf, lenPos + reservedVarLen, buf, lenPos + actualVarLen, prefixBytes);
+            }
+            writeUnsignedVarInt(byteLen);
+            pos = lenPos + actualVarLen + prefixBytes;
+            for (int i = firstNonAscii; i < charLen; i++) {
                 char c = value.charAt(i);
                 if (c < 0x80) {
                     buf[pos++] = (byte) c;

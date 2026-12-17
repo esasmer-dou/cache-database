@@ -1,83 +1,103 @@
 -- Explicit canonical UPSERT/PATCH body shared by native producers.
-local function cachedb_upsert(keys, args)
-    local entityKey = keys[1]
-    local versionKey = keys[2]
-    local tombstoneKey = keys[3]
-    local streamKey = keys[4]
-    local compactionPayloadKey = keys[5]
-    local compactionPendingKey = keys[6]
-    local compactionStreamKey = keys[7]
-    local compactionStatsKey = keys[8]
-    local payload = args[1]
-    local cacheEntity = args[2] == '1'
-    local ttl = tonumber(args[3])
-    local compactionPayloadTtl = tonumber(args[4])
-    local compactionPendingTtl = tonumber(args[5])
-    local versionKeyTtl = tonumber(args[6])
-    local compactFlag = args[8]
+local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
+    local function argAt(idx)
+        if idx <= ac then return args[aOff + idx] end
+        return nil
+    end
+    local entityKey = keys[kOff + 1]
+    local versionKey = keys[kOff + 2]
+    local tombstoneKey = keys[kOff + 3]
+    local streamKey = keys[kOff + 4]
+    local compactionPayloadKey = keys[kOff + 5]
+    local compactionPendingKey = keys[kOff + 6]
+    local compactionStreamKey = keys[kOff + 7]
+    local compactionStatsKey = keys[kOff + 8]
+    local payload = args[aOff + 1]
+    local cacheEntity = args[aOff + 2] == '1'
+    local ttl = tonumber(args[aOff + 3])
+    local compactionPayloadTtl = tonumber(args[aOff + 4])
+    local compactionPendingTtl = tonumber(args[aOff + 5])
+    local versionKeyTtl = tonumber(args[aOff + 6])
+    local compactFlag = args[aOff + 8]
     local compactMode = compactFlag == '1C' or compactFlag == '0C'
     local durableCompaction = compactFlag == '1' or compactFlag == '1C'
-    local observationTag = args[9]
-    local operationType = args[10]
-    local entityName = args[11]
-    local tableName = args[12]
-    local namespace = args[13]
-    local idColumn = args[14]
-    local versionColumn = args[15]
-    local deletedColumn = args[16]
-    local activeMarkerValue = args[17]
-    local id = args[18]
-    local createdAt = args[19]
-    local columnCount = tonumber(args[20])
+    local observationTag = args[aOff + 9]
+    local operationType = args[aOff + 10]
+    local entityName = args[aOff + 11]
+    local tableName = args[aOff + 12]
+    local namespace = args[aOff + 13]
+    local idColumn = args[aOff + 14]
+    local versionColumn = args[aOff + 15]
+    local deletedColumn = args[aOff + 16]
+    local activeMarkerValue = args[aOff + 17]
+    local id = args[aOff + 18]
+    local createdAt = args[aOff + 19]
+    local columnCount = tonumber(args[aOff + 20])
     local trailerIndex = 21 + (columnCount * 2)
-    local expectedVersion = tonumber(args[trailerIndex] or '-1')
-    local dependencyNamespace = args[trailerIndex + 1] or ''
-    local dependencyId = args[trailerIndex + 2] or ''
-    local dependencyVersion = tonumber(args[trailerIndex + 3] or '0')
-    local traceMetadata = args[trailerIndex + 4] or ''
-    local invalidationChannel = args[trailerIndex + 5] or ''
-    local invalidationMessage = args[trailerIndex + 6] or ''
-    if invalidationChannel ~= '' and not redis.acl_check_cmd('PUBLISH', invalidationChannel, invalidationMessage) then
-        return redis.error_reply('Near-cache requires PUBLISH permission before write acceptance')
+    local expectedVersion = tonumber(argAt(trailerIndex) or '-1')
+    local dependencyNamespace = argAt(trailerIndex + 1) or ''
+    local dependencyId = argAt(trailerIndex + 2) or ''
+    local dependencyVersion = tonumber(argAt(trailerIndex + 3) or '0')
+    local traceMetadata = argAt(trailerIndex + 4) or ''
+    local invalidationChannel = argAt(trailerIndex + 5) or ''
+    local invalidationMessage = argAt(trailerIndex + 6) or ''
+    if invalidationChannel ~= '' then
+        local pubOk = batchCtx and batchCtx.pubAcl and batchCtx.pubAcl[invalidationChannel]
+        if not pubOk then
+            if not redis.acl_check_cmd('PUBLISH', invalidationChannel, invalidationMessage) then
+                return redis.error_reply('Near-cache requires PUBLISH permission before write acceptance')
+            end
+            if batchCtx and batchCtx.pubAcl then batchCtx.pubAcl[invalidationChannel] = true end
+        end
     end
     local generation, tenantToken, generationScope
     local gi, ai, ci
-    if args[trailerIndex + 9] ~= nil and args[trailerIndex + 9] ~= '' then
-        gi = tonumber(args[trailerIndex + 10])
-        generation = args[trailerIndex + 11]
-        tenantToken = args[trailerIndex + 12]
-        generationScope = args[trailerIndex + 13]
-        ai = tonumber(args[trailerIndex + 15])
-        ci = tonumber(args[trailerIndex + 16])
-        if args[trailerIndex + 9] ~= 'cachedb:generation:v1'
-            or args[trailerIndex + 14] ~= 'cachedb:version-range:v1'
+    local genMarker = argAt(trailerIndex + 9)
+    if genMarker ~= nil and genMarker ~= '' then
+        gi = tonumber(argAt(trailerIndex + 10))
+        generation = argAt(trailerIndex + 11)
+        tenantToken = argAt(trailerIndex + 12)
+        generationScope = argAt(trailerIndex + 13)
+        ai = tonumber(argAt(trailerIndex + 15))
+        ci = tonumber(argAt(trailerIndex + 16))
+        if genMarker ~= 'cachedb:generation:v1'
+            or argAt(trailerIndex + 14) ~= 'cachedb:version-range:v1'
             or not gi or not ai or not ci or gi % 1 ~= 0 or ai % 1 ~= 0 or ci % 1 ~= 0
-            or gi < 9 or ai < 9 or ci < 9 or gi >= #keys or ai >= #keys or ci >= #keys
+            or gi < 9 or ai < 9 or ci < 9 or gi >= kc or ai >= kc or ci >= kc
             or gi == ai or gi == ci or ai == ci
             or not generation or not string.match(generation, '^[1-9][0-9]*$') or #generation > 19
             or (#generation == 19 and generation > '9223372036854775807')
             or not tenantToken or #tenantToken ~= 64 or not string.match(tenantToken, '^[0-9a-f]+$')
             or not generationScope or #generationScope ~= 64 or not string.match(generationScope, '^[0-9a-f]+$')
-            or args[trailerIndex + 7] ~= 'cachedb:tenant:v1' then
+            or argAt(trailerIndex + 7) ~= 'cachedb:tenant:v1' then
             return redis.error_reply('CacheDB generation protocol invalid')
         end
-        if redis.call('HGET', keys[gi], 'state') ~= 'OPEN'
-            or redis.call('HGET', keys[gi], 'generation') ~= generation then
-            return redis.error_reply('CacheDB generation closed or changed')
+        local gKey = keys[kOff + gi]
+        local genMemo = batchCtx and batchCtx.gen and batchCtx.gen[gKey]
+        if genMemo ~= generation then
+            local gVals = redis.call('HMGET', gKey, 'state', 'generation')
+            if gVals[1] ~= 'OPEN' or gVals[2] ~= generation then
+                return redis.error_reply('CacheDB generation closed or changed')
+            end
+            if batchCtx and batchCtx.gen then batchCtx.gen[gKey] = generation end
         end
     end
     local currentVersion = 0
     if generation or (expectedVersion ~= nil and expectedVersion >= 0) then
         currentVersion = tonumber(redis.call('GET', versionKey) or '0')
     end
-    local cachedRunId
-    if args[trailerIndex+17]~=nil then
-        local ri=tonumber(args[trailerIndex+18] or '')
-        if not generation or args[trailerIndex+17]~='cachedb:runtime:v1' or not ri
-            or ri%1~=0 or ri<9 or ri>=#keys or ri==gi or ri==ai or ri==ci
-            or #args~=trailerIndex+19 then return redis.error_reply('CDB_RUNTIME_INCOMPLETE') end
-        cachedRunId=cachedb_version_run_id()
-        cachedb_runtime_admit(keys[ri],args[trailerIndex+19],cachedRunId)
+    local cachedRunId = batchCtx and batchCtx.runId or nil
+    local runtimeMarker = argAt(trailerIndex + 17)
+    if runtimeMarker ~= nil then
+        local ri = tonumber(argAt(trailerIndex + 18) or '')
+        if not generation or runtimeMarker ~= 'cachedb:runtime:v1' or not ri
+            or ri % 1 ~= 0 or ri < 9 or ri >= kc or ri == gi or ri == ai or ri == ci
+            or ac ~= trailerIndex + 19 then return redis.error_reply('CDB_RUNTIME_INCOMPLETE') end
+        if not cachedRunId then
+            cachedRunId = cachedb_version_run_id()
+            if batchCtx then batchCtx.runId = cachedRunId end
+        end
+        cachedb_runtime_admit(keys[kOff + ri], argAt(trailerIndex + 19), cachedRunId, batchCtx)
     end
     if expectedVersion ~= nil and expectedVersion >= 0 and currentVersion ~= expectedVersion then
         return -(currentVersion + 1)
@@ -85,16 +105,16 @@ local function cachedb_upsert(keys, args)
     if operationType == 'PATCH' and redis.call('EXISTS', tombstoneKey) == 1 then
         return redis.error_reply('PATCH cannot recreate a deleted entity')
     end
-    if args[trailerIndex + 7] == 'cachedb:tenant:v1' then
-        local tenant = args[trailerIndex + 8]
-        if tenant == nil or redis.call('GET', keys[#keys]) ~= tenant then
+    if argAt(trailerIndex + 7) == 'cachedb:tenant:v1' then
+        local tenant = argAt(trailerIndex + 8)
+        if tenant == nil or redis.call('GET', keys[kOff + kc]) ~= tenant then
             return redis.error_reply('CacheDB tenant access denied')
         end
     end
     local versionText
     if generation then
-        versionText = cachedb_version_next(keys[gi], keys[ai], keys[ci], generation,
-            tostring(currentVersion), cachedRunId)
+        versionText = cachedb_version_next(keys[kOff + gi], keys[kOff + ai], keys[kOff + ci], generation,
+            tostring(currentVersion), cachedRunId, batchCtx)
         redis.call('SET', versionKey, versionText)
     else
         local nextVer = redis.call('INCR', versionKey)
@@ -102,8 +122,8 @@ local function cachedb_upsert(keys, args)
     end
     local version = tonumber(versionText)
 
-    if operationType == 'PATCH' and keys[9] ~= nil then
-        redis.call('SET', keys[9], 'patch')
+    if operationType == 'PATCH' and kc >= 9 and keys[kOff + 9] ~= nil then
+        redis.call('SET', keys[kOff + 9], 'patch')
     end
 
     if not generation and versionKeyTtl ~= nil and versionKeyTtl > 0 then
@@ -124,24 +144,24 @@ local function cachedb_upsert(keys, args)
     local fields
     if compactMode then
         fields = {
-            '_b', args[22],
+            '_b', args[aOff + 22],
             'namespace', namespace,
             'id', id,
             'entity', entityName,
             'version', versionText
         }
         if operationType == 'PATCH' then
-            table.insert(fields, 'type')
-            table.insert(fields, 'PATCH')
+            fields[#fields + 1] = 'type'
+            fields[#fields + 1] = 'PATCH'
         end
         if operationType ~= 'PATCH' and deletedColumn ~= nil and deletedColumn ~= '' then
-            table.insert(fields, 'col:' .. deletedColumn)
-            table.insert(fields, activeMarkerValue)
+            fields[#fields + 1] = 'col:' .. deletedColumn
+            fields[#fields + 1] = activeMarkerValue
         end
         if generation then
-            table.insert(fields, 'tenantGeneration'); table.insert(fields, generation)
-            table.insert(fields, 'tenantToken'); table.insert(fields, tenantToken)
-            table.insert(fields, 'generationScope'); table.insert(fields, generationScope)
+            fields[#fields + 1] = 'tenantGeneration'; fields[#fields + 1] = generation
+            fields[#fields + 1] = 'tenantToken'; fields[#fields + 1] = tenantToken
+            fields[#fields + 1] = 'generationScope'; fields[#fields + 1] = generationScope
         end
     else
         fields = {
@@ -155,44 +175,40 @@ local function cachedb_upsert(keys, args)
             'deletedColumn', deletedColumn,
             'id', id,
             'version', versionText,
-            'createdAt', createdAt
+            'createdAt', createdAt,
+            'col:' .. versionColumn, versionText
         }
 
-        table.insert(fields, 'col:' .. versionColumn)
-        table.insert(fields, versionText)
-
         if operationType ~= 'PATCH' and deletedColumn ~= nil and deletedColumn ~= '' then
-            table.insert(fields, 'col:' .. deletedColumn)
-            table.insert(fields, activeMarkerValue)
+            fields[#fields + 1] = 'col:' .. deletedColumn
+            fields[#fields + 1] = activeMarkerValue
         end
 
         if dependencyNamespace ~= '' and dependencyId ~= '' and dependencyVersion > 0 then
-            table.insert(fields, 'dependencyNamespace')
-            table.insert(fields, dependencyNamespace)
-            table.insert(fields, 'dependencyId')
-            table.insert(fields, dependencyId)
-            table.insert(fields, 'dependencyVersion')
-            table.insert(fields, args[trailerIndex + 3])
+            fields[#fields + 1] = 'dependencyNamespace'
+            fields[#fields + 1] = dependencyNamespace
+            fields[#fields + 1] = 'dependencyId'
+            fields[#fields + 1] = dependencyId
+            fields[#fields + 1] = 'dependencyVersion'
+            fields[#fields + 1] = argAt(trailerIndex + 3)
         end
 
-        local index = 21
+        local index = aOff + 21
         for i = 1, columnCount do
-            local columnName = args[index]
-            local columnValue = args[index + 1]
-            table.insert(fields, 'col:' .. columnName)
-            table.insert(fields, columnValue)
+            fields[#fields + 1] = 'col:' .. args[index]
+            fields[#fields + 1] = args[index + 1]
             index = index + 2
         end
 
         if generation then
-            table.insert(fields, 'tenantGeneration'); table.insert(fields, generation)
-            table.insert(fields, 'tenantToken'); table.insert(fields, tenantToken)
-            table.insert(fields, 'generationScope'); table.insert(fields, generationScope)
+            fields[#fields + 1] = 'tenantGeneration'; fields[#fields + 1] = generation
+            fields[#fields + 1] = 'tenantToken'; fields[#fields + 1] = tenantToken
+            fields[#fields + 1] = 'generationScope'; fields[#fields + 1] = generationScope
         end
 
         if traceMetadata ~= '' then
-            table.insert(fields, 'traceMetadata')
-            table.insert(fields, traceMetadata)
+            fields[#fields + 1] = 'traceMetadata'
+            fields[#fields + 1] = traceMetadata
         end
     end
 
@@ -222,9 +238,9 @@ local function cachedb_upsert(keys, args)
             local notification = {'namespace', namespace, 'id', id, 'version', versionText,
                 'entity', entityName, 'observationTag', observationTag}
             if generation then
-                table.insert(notification, 'tenantGeneration'); table.insert(notification, generation)
-                table.insert(notification, 'tenantToken'); table.insert(notification, tenantToken)
-                table.insert(notification, 'generationScope'); table.insert(notification, generationScope)
+                notification[#notification + 1] = 'tenantGeneration'; notification[#notification + 1] = generation
+                notification[#notification + 1] = 'tenantToken'; notification[#notification + 1] = tenantToken
+                notification[#notification + 1] = 'generationScope'; notification[#notification + 1] = generationScope
             end
             redis.call('XADD', compactionStreamKey, '*', unpack(notification))
         end
@@ -233,4 +249,7 @@ local function cachedb_upsert(keys, args)
     end
     if invalidationChannel ~= '' then redis.call('PUBLISH', invalidationChannel, invalidationMessage) end
     return version
+end
+local function cachedb_upsert(keys, args)
+    return cachedb_upsert_slice(keys, 0, #keys, args, 0, #args, nil)
 end

@@ -7,49 +7,127 @@ import java.util.*;
 final class SnapshotDelta {
     static final String APPLY =
             """
-            if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
-            if redis.call('GET',KEYS[2]) ~= ARGV[2] then return 0 end
+            local hdr=redis.call('MGET',KEYS[1],KEYS[2],KEYS[7])
+            if hdr[1] ~= ARGV[1] then return 0 end
+            if hdr[2] ~= ARGV[2] then return 0 end
             local ttl=redis.call('PTTL',KEYS[2])
             if ttl <= 0 then return 0 end
-            if (redis.call('GET',KEYS[7]) or 'json') ~= ARGV[4] then return 0 end
+            if (hdr[3] or 'json') ~= ARGV[4] then return 0 end
             for i=5,#ARGV,6 do
               local content=tonumber(ARGV[i+4])
               if content > 0 and ARGV[i+1] == '' and redis.call('EXISTS',KEYS[content]) == 0 then return -1 end
             end
             local prefix=string.match(KEYS[3],'^(.*):data:')
+            local isContent=(ARGV[4] == 'content')
+            local staging=nil
             local changed={}
+            local delIds={}
+            local dataHset={}
+            local metaHset={}
+            local timesHset={}
+            local sremDigests={}
+            local saddDigests={}
+            local idxKeys={}
+            local idxSeen={}
+            local zaddByIdx={}
+            local zaddCountByIdx={}
+            local zremByIdx={}
+            local staleDigests={}
+            local addedSet={}
             for i=5,#ARGV,6 do
-              local oldDigest=redis.call('HGET',KEYS[3],ARGV[i])
-              if ARGV[4] == 'content' and oldDigest then redis.call('SREM',KEYS[9],oldDigest) end
-              local oldIndex=redis.call('HGET',KEYS[4],ARGV[i])
-              if oldIndex then redis.call('ZREM',oldIndex,ARGV[i]); changed[oldIndex]=true end
-              if ARGV[i+1] == '' and tonumber(ARGV[i+4]) == 0 then
-                redis.call('HDEL',KEYS[3],ARGV[i])
-                redis.call('HDEL',KEYS[4],ARGV[i])
-                redis.call('HDEL',KEYS[5],ARGV[i])
+              local id=ARGV[i]
+              local oldDigest=redis.call('HGET',KEYS[3],id)
+              if isContent and oldDigest then sremDigests[#sremDigests+1]=oldDigest end
+              local oldIndex=redis.call('HGET',KEYS[4],id)
+              if oldIndex then
+                local zr=zremByIdx[oldIndex]
+                if not zr then zr={}; zremByIdx[oldIndex]=zr end
+                zr[#zr+1]=id
+                changed[oldIndex]=true
+              end
+              local content=tonumber(ARGV[i+4])
+              if ARGV[i+1] == '' and content == 0 then
+                delIds[#delIds+1]=id
               else
-                local content=tonumber(ARGV[i+4])
                 if content > 0 then
-                  if ARGV[i+1] ~= '' then redis.call('SET',KEYS[content],ARGV[i+1],'NX','PX',ttl) end
-                  redis.call('PEXPIRE',KEYS[content],ttl)
-                  redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+5])
-                  redis.call('SADD',KEYS[9],ARGV[i+5])
-                else redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+1]) end
-                redis.call('HSET',KEYS[5],ARGV[i],ARGV[3])
+                  if ARGV[i+1] ~= '' then
+                    if not redis.call('SET',KEYS[content],ARGV[i+1],'NX','PX',ttl) then
+                      redis.call('PEXPIRE',KEYS[content],ttl)
+                    end
+                  else
+                    redis.call('PEXPIRE',KEYS[content],ttl)
+                  end
+                  local d=ARGV[i+5]
+                  dataHset[#dataHset+1]=id; dataHset[#dataHset+1]=d
+                  saddDigests[#saddDigests+1]=d
+                  addedSet[d]=true
+                else
+                  dataHset[#dataHset+1]=id; dataHset[#dataHset+1]=ARGV[i+1]
+                end
+                timesHset[#timesHset+1]=id; timesHset[#timesHset+1]=ARGV[3]
                 local index=tonumber(ARGV[i+3])
                 if index > 0 then
-                  redis.call('ZADD',KEYS[index],ARGV[i+2],ARGV[i])
-                  redis.call('PEXPIRE',KEYS[index],ttl)
-                  redis.call('HSET',KEYS[4],ARGV[i],KEYS[index])
-                  redis.call('SADD',KEYS[8],KEYS[index])
-                  changed[KEYS[index]]=true
+                  local idxKey=KEYS[index]
+                  local zb=zaddByIdx[index]
+                  if not zb then
+                    zb={}; zaddByIdx[index]=zb; zaddCountByIdx[index]=0
+                    if not idxSeen[index] then
+                      idxSeen[index]=true
+                      idxKeys[#idxKeys+1]=idxKey
+                    end
+                  end
+                  local zn=zaddCountByIdx[index]+2
+                  zb[zn-1]=ARGV[i+2]; zb[zn]=id; zaddCountByIdx[index]=zn
+                  metaHset[#metaHset+1]=id; metaHset[#metaHset+1]=idxKey
+                  changed[idxKey]=true
                 end
               end
-              if ARGV[4] == 'content' and oldDigest and oldDigest ~= ARGV[i+5] then
-                local staging=redis.call('GET',prefix..':staging') or ''
-                if redis.call('SISMEMBER',prefix..':digests:'..staging,oldDigest) == 0 then
-                  redis.call('UNLINK',prefix..':content:'..oldDigest)
+              if isContent and oldDigest and oldDigest ~= ARGV[i+5] then
+                staleDigests[#staleDigests+1]=oldDigest
+              end
+            end
+            local function flushPairs(cmd,key,arr,n)
+              local step=1000
+              for s=1,n,step do
+                redis.call(cmd,key,unpack(arr,s,math.min(n,s+step-1)))
+              end
+            end
+            local function flushSingles(cmd,key,arr,n)
+              local step=500
+              for s=1,n,step do
+                redis.call(cmd,key,unpack(arr,s,math.min(n,s+step-1)))
+              end
+            end
+            if #sremDigests > 0 then flushSingles('SREM',KEYS[9],sremDigests,#sremDigests) end
+            for idxKey,zr in pairs(zremByIdx) do flushSingles('ZREM',idxKey,zr,#zr) end
+            if #delIds > 0 then
+              flushSingles('HDEL',KEYS[3],delIds,#delIds)
+              flushSingles('HDEL',KEYS[4],delIds,#delIds)
+              flushSingles('HDEL',KEYS[5],delIds,#delIds)
+            end
+            if #dataHset > 0 then flushPairs('HSET',KEYS[3],dataHset,#dataHset) end
+            if #saddDigests > 0 then flushSingles('SADD',KEYS[9],saddDigests,#saddDigests) end
+            if #timesHset > 0 then flushPairs('HSET',KEYS[5],timesHset,#timesHset) end
+            if #metaHset > 0 then flushPairs('HSET',KEYS[4],metaHset,#metaHset) end
+            if #idxKeys > 0 then
+              flushSingles('SADD',KEYS[8],idxKeys,#idxKeys)
+              for index,zb in pairs(zaddByIdx) do
+                flushPairs('ZADD',KEYS[index],zb,zaddCountByIdx[index])
+                redis.call('PEXPIRE',KEYS[index],ttl)
+              end
+            end
+            if #staleDigests > 0 then
+              staging=redis.call('GET',prefix..':staging') or ''
+              local stagingDigestsKey=prefix..':digests:'..staging
+              local toUnlink={}
+              for k=1,#staleDigests do
+                local d=staleDigests[k]
+                if not addedSet[d] and redis.call('SISMEMBER',stagingDigestsKey,d) == 0 then
+                  toUnlink[#toUnlink+1]=prefix..':content:'..d
                 end
+              end
+              for s=1,#toUnlink,500 do
+                redis.call('UNLINK',unpack(toUnlink,s,math.min(#toUnlink,s+499)))
               end
             end
             for key,_ in pairs(changed) do redis.call('HINCRBY',KEYS[10],key,1) end

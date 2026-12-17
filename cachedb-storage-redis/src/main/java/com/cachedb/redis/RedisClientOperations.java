@@ -480,6 +480,8 @@ public interface RedisClientOperations extends AutoCloseable {
 
     record OrderedPayload(String payload, long ttlMillis) {}
 
+    record OrderedBinaryPayload(byte[] payload, long ttlMillis) {}
+
     /** Unknown TTL (0) deliberately prevents local caching for legacy/custom adapters. */
     default Optional<List<OrderedPayload>> orderedPayloadWindow(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit) {
@@ -487,14 +489,29 @@ public interface RedisClientOperations extends AutoCloseable {
                 .map(values -> values.stream().map(value -> new OrderedPayload(value, 0)).toList());
     }
 
+    default Optional<List<OrderedPayload>> orderedPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return orderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);
+    }
+
+    default Optional<List<OrderedBinaryPayload>> orderedBinaryPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return Optional.empty();
+    }
+
     default Optional<List<String>> fetchOrderedPayloads(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit) {
-        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit)
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, false)
                 .map(values -> values.stream().map(OrderedPayload::payload).toList());
     }
 
     default Optional<List<OrderedPayload>> fetchOrderedPayloadWindow(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit) {
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, true);
+    }
+
+    default Optional<List<OrderedPayload>> fetchOrderedPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
         if (offset < 0 || offset > 10_000 || limit < 1 || limit > 1000) return Optional.empty();
         if (clustered()) {
             int start = entityPrefix.indexOf('{'), end = entityPrefix.indexOf('}', start + 1);
@@ -504,38 +521,9 @@ public interface RedisClientOperations extends AutoCloseable {
             try { requireSameSlot(List.of(indexKey, tombstonePrefix, entityPrefix)); }
             catch (IllegalArgumentException crossSlot) { return Optional.empty(); }
         }
-        Object raw = eval("""
-                local kind=redis.call('TYPE',KEYS[1]).ok
-                if kind=='none' then return false end
-                if kind~='zset' and kind~='list' then return redis.error_reply('Invalid ordered index type') end
-                local offset=tonumber(ARGV[1]); local limit=tonumber(ARGV[2]); local result={}; local bytes=0
-                if kind=='list' and redis.call('LLEN',KEYS[1])>limit then return false end
-                local rank=offset; local scanned=0; local budget=math.min(10000,limit*16+128)
-                while #result<limit and scanned<budget do
-                  local finish=rank+math.min(127,budget-scanned-1)
-                  local ids
-                  if kind=='list' then ids=redis.call('LRANGE',KEYS[1],rank,finish)
-                  elseif ARGV[3]=='1' then ids=redis.call('ZREVRANGE',KEYS[1],rank,finish)
-                  else ids=redis.call('ZRANGE',KEYS[1],rank,finish) end
-                  if #ids==0 then return result end
-                  for _,id in ipairs(ids) do
-                    scanned=scanned+1
-                    if redis.call('EXISTS',KEYS[2]..id)==0 then
-                      local payload=redis.call('GET',KEYS[3]..id)
-                      if payload then
-                        bytes=bytes+#payload
-                        if bytes>16777216 then return redis.error_reply('Ordered payload byte budget exceeded') end
-                        table.insert(result,{payload,redis.call('PTTL',KEYS[3]..id)})
-                        if #result==limit then return result end
-                      elseif kind=='list' then return false end
-                    elseif kind=='list' then return false end
-                  end
-                  rank=finish+1
-                end
-                if #result<limit and scanned>=budget then return redis.error_reply('Ordered payload scan budget exceeded') end
-                return result
-                """, List.of(indexKey, tombstonePrefix, entityPrefix),
-                List.of(String.valueOf(offset), String.valueOf(limit), reverse ? "1" : "0"));
+        Object raw = eval(RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW,
+                List.of(indexKey, tombstonePrefix, entityPrefix),
+                List.of(String.valueOf(offset), String.valueOf(limit), reverse ? "1" : "0", includeTtl ? "1" : "0"));
         if (raw == null || Boolean.FALSE.equals(raw)) return Optional.empty();
         if (!(raw instanceof List<?> values)) throw new IllegalStateException("Invalid ordered payload response");
         var result = new ArrayList<OrderedPayload>(values.size());
@@ -543,6 +531,52 @@ public interface RedisClientOperations extends AutoCloseable {
             if (!(value instanceof List<?> pair) || pair.size() != 2 || !(pair.get(1) instanceof Number ttl))
                 throw new IllegalStateException("Invalid ordered payload/TTL response");
             result.add(new OrderedPayload(String.valueOf(pair.get(0)), ttl.longValue()));
+        }
+        return Optional.of(List.copyOf(result));
+    }
+
+    default Optional<List<OrderedBinaryPayload>> fetchOrderedBinaryPayloadWindow(String indexKey,
+            String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        if (!supportsBinaryTransport() || offset < 0 || offset > 10_000 || limit < 1 || limit > 1000) {
+            return Optional.empty();
+        }
+        if (clustered()) {
+            int start = entityPrefix.indexOf('{'), end = entityPrefix.indexOf('}', start + 1);
+            if (start < 0 || end <= start + 1) return Optional.empty();
+            String tag = entityPrefix.substring(start, end + 1);
+            if (!indexKey.contains(tag) || !tombstonePrefix.contains(tag)) return Optional.empty();
+            try { requireSameSlot(List.of(indexKey, tombstonePrefix, entityPrefix)); }
+            catch (IllegalArgumentException crossSlot) { return Optional.empty(); }
+        }
+        byte[] one = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("1");
+        byte[] zero = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("0");
+        Object raw;
+        try {
+            raw = commands().eval(
+                    RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW_BYTES,
+                    List.of(
+                            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(indexKey),
+                            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstonePrefix),
+                            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(entityPrefix)),
+                    List.of(
+                            RedisBinaryKeyPrefixes.encodeLongAscii(offset),
+                            RedisBinaryKeyPrefixes.encodeLongAscii(limit),
+                            reverse ? one : zero,
+                            includeTtl ? one : zero));
+        } catch (UnsupportedOperationException unsupported) {
+            return Optional.empty();
+        }
+        if (raw == null || Boolean.FALSE.equals(raw)) return Optional.empty();
+        if (!(raw instanceof List<?> values)) throw new IllegalStateException("Invalid ordered binary payload response");
+        var result = new ArrayList<OrderedBinaryPayload>(values.size());
+        for (Object value : values) {
+            if (!(value instanceof List<?> pair) || pair.size() != 2 || !(pair.get(1) instanceof Number ttl))
+                throw new IllegalStateException("Invalid ordered binary payload/TTL response");
+            Object first = pair.get(0);
+            byte[] payload = first instanceof byte[] b
+                    ? b
+                    : String.valueOf(first).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            result.add(new OrderedBinaryPayload(payload, ttl.longValue()));
         }
         return Optional.of(List.copyOf(result));
     }
@@ -817,6 +851,53 @@ final class RedisFacetIndexScripts {
             if exceeded then return {'cachedb-facet-phase-budget-v1',n,budget} end
             return {positions,pairs}
             """;
+
+    static final String ORDERED_PAYLOAD_WINDOW = """
+            local kind=redis.call('TYPE',KEYS[1]).ok
+            if kind=='none' then return false end
+            if kind~='zset' and kind~='list' then return redis.error_reply('Invalid ordered index type') end
+            local offset=tonumber(ARGV[1]); local limit=tonumber(ARGV[2]); local includeTtl=ARGV[4]~='0'
+            local result={}; local bytes=0
+            if kind=='list' and redis.call('LLEN',KEYS[1])>limit then return false end
+            local rank=offset; local scanned=0; local budget=math.min(10000,limit*16+128)
+            while #result<limit and scanned<budget do
+              local remaining=limit-#result
+              local step=math.min(128,remaining,budget-scanned)
+              if step<1 then break end
+              local finish=rank+step-1
+              local ids
+              if kind=='list' then ids=redis.call('LRANGE',KEYS[1],rank,finish)
+              elseif ARGV[3]=='1' then ids=redis.call('ZREVRANGE',KEYS[1],rank,finish)
+              else ids=redis.call('ZRANGE',KEYS[1],rank,finish) end
+              local n=#ids
+              if n==0 then return result end
+              local mkeys={}
+              for i=1,n do
+                local id=ids[i]
+                mkeys[i]=KEYS[2]..id
+                mkeys[n+i]=KEYS[3]..id
+              end
+              local vals=redis.call('MGET',unpack(mkeys))
+              for i=1,n do
+                scanned=scanned+1
+                if vals[i]==false then
+                  local payload=vals[n+i]
+                  if payload then
+                    bytes=bytes+#payload
+                    if bytes>16777216 then return redis.error_reply('Ordered payload byte budget exceeded') end
+                    local ttl=includeTtl and redis.call('PTTL',mkeys[n+i]) or -1
+                    result[#result+1]={payload,ttl}
+                    if #result==limit then return result end
+                  elseif kind=='list' then return false end
+                elseif kind=='list' then return false end
+              end
+              rank=rank+n
+            end
+            if #result<limit and scanned>=budget then return redis.error_reply('Ordered payload scan budget exceeded') end
+            return result
+            """;
+    static final byte[] ORDERED_PAYLOAD_WINDOW_BYTES =
+            ORDERED_PAYLOAD_WINDOW.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
     static String script(boolean compact) { return compact ? COMPACT : ROWS; }
 

@@ -65,9 +65,6 @@ public final class DirectEntityColumnMap<T> extends AbstractMap<String, Object> 
         if (!(key instanceof String name)) {
             return null;
         }
-        if (!containsKey(name)) {
-            return null;
-        }
         return codec.entityColumnValue(entity, name);
     }
 

@@ -12,7 +12,8 @@ redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
         return redis.error_reply('Invalid batched upsert request')
     end
     local k, p = 1, 2
-    local rows = {}
+    local kOffs, kcs, aOffs, acs = {}, {}, {}, {}
+    local totalKeys, totalArgs = #keys, #args
     for i = 1, n do
         local kc = tonumber(args[p])
         local ac = tonumber(args[p + 1])
@@ -20,23 +21,22 @@ redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
         if not kc or not ac or kc < 8 or kc > 16 or ac < 20 or ac > 1024 then
             return redis.error_reply('Invalid batched upsert row')
         end
-        local rk, ra = {}, {}
-        for j = 1, kc do
-            if not keys[k] then return redis.error_reply('Missing batched upsert key') end
-            rk[j] = keys[k]; k = k + 1
-        end
-        for j = 1, ac do
-            if not args[p] then return redis.error_reply('Missing batched upsert argument') end
-            ra[j] = args[p]; p = p + 1
-        end
-        rows[i] = {keys = rk, args = ra}
+        if k + kc - 1 > totalKeys then return redis.error_reply('Missing batched upsert key') end
+        if p + ac - 1 > totalArgs then return redis.error_reply('Missing batched upsert argument') end
+        kOffs[i] = k - 1
+        kcs[i] = kc
+        aOffs[i] = p - 1
+        acs[i] = ac
+        k = k + kc
+        p = p + ac
     end
-    if k ~= #keys + 1 or p ~= #args + 1 then
+    if k ~= totalKeys + 1 or p ~= totalArgs + 1 then
         return redis.error_reply('Trailing batched upsert data')
     end
+    local batchCtx = {gen = {}, alloc = {}, runtime = {}, runtimeCounts = {}, pubAcl = {}, runId = nil}
     local versions = {}
     for i = 1, n do
-        local res = cachedb_upsert(rows[i].keys, rows[i].args)
+        local res = cachedb_upsert_slice(keys, kOffs[i], kcs[i], args, aOffs[i], acs[i], batchCtx)
         if type(res) == 'table' and res.err then
             return res
         end
@@ -105,14 +105,15 @@ redis.register_function('__DELETE_FUNCTION___bulk', function(keys, args)
     end
     if k~=#keys+1 or p~=#args+1 then return redis.error_reply('Trailing bounded delete data') end
     local output, stopped, bulkRunId={},false,nil
+    local batchCtx={gen={},alloc={},runtime={},runtimeCounts={},pubAcl={},runId=nil}
     for i,row in ipairs(rows) do
         if stopped then output[i]={'N','0','N'}
         else
             if bulkRunId == nil and row.args[22] ~= nil and row.args[22] ~= '' then
                 local okRun, resolvedRun = pcall(cachedb_version_run_id)
-                if okRun then bulkRunId = resolvedRun end
+                if okRun then bulkRunId = resolvedRun; batchCtx.runId = resolvedRun end
             end
-            local ok,value=pcall(cachedb_delete,row.keys,row.args,bulkRunId)
+            local ok,value=pcall(cachedb_delete,row.keys,row.args,bulkRunId,batchCtx)
             if not ok then output[i]={'U','0','N'}; stopped=true
             elseif type(value)=='table' and value.err then output[i]={'R','0','N'}; stopped=true
             elseif type(value)~='number' or value<=0 then output[i]={'R','0','N'}; stopped=true
@@ -237,4 +238,105 @@ redis.register_function('__COMPACTION_COMPLETE_FUNCTION___batch', function(keys,
         end
     end
     return outcomes
+end)
+
+redis.register_function('__COMPACTION_COMPLETE_FUNCTION___finalize', function(keys, args)
+    local durCount = tonumber(args[1])
+    local compCount = tonumber(args[2])
+    local streamCount = tonumber(args[3])
+    local groupName = args[4]
+    if not durCount or durCount < 0 or durCount > 128 or durCount % 1 ~= 0
+        or not compCount or compCount < 0 or compCount > 128 or compCount % 1 ~= 0
+        or not streamCount or streamCount < 0 or streamCount > 32 or streamCount % 1 ~= 0
+        or not groupName or groupName == '' then
+        return redis.error_reply('Invalid flush finalize request')
+    end
+    local compKeyOffset = durCount + (compCount > 0 and 1 or 0)
+    local streamKeyOffset = compKeyOffset + (compCount * 3)
+    if #keys ~= streamKeyOffset + streamCount then
+        return redis.error_reply('Invalid flush finalize key count')
+    end
+    local advanced = 0
+    local aPos = 5
+    if durCount > 0 then
+        local durKeys = {}
+        for i = 1, durCount do durKeys[i] = keys[i] end
+        local curVals = redis.call('MGET', unpack(durKeys))
+        local toSet = {}
+        local sLen = 0
+        for i = 1, durCount do
+            local cand = tonumber(args[aPos])
+            local cur = tonumber(curVals[i] or '0')
+            if cand and cand > cur then
+                sLen = sLen + 1; toSet[sLen] = durKeys[i]
+                sLen = sLen + 1; toSet[sLen] = args[aPos]
+                advanced = advanced + 1
+            end
+            aPos = aPos + 1
+        end
+        if sLen > 0 then redis.call('MSET', unpack(toSet)) end
+    end
+    if compCount > 0 then
+        local compactionStatsKey = keys[durCount + 1]
+        local pendingKeys = {}
+        for i = 1, compCount do
+            pendingKeys[i] = keys[compKeyOffset + ((i - 1) * 3) + 1]
+        end
+        local pendingValues = redis.call('MGET', unpack(pendingKeys))
+        local pendingToDelete, payloadToDelete = {}, {}
+        local seenPending, seenPayload = {}, {}
+        for i = 1, compCount do
+            local kBase = compKeyOffset + ((i - 1) * 3)
+            local pKey = keys[kBase + 1]
+            local payKey = keys[kBase + 2]
+            local sKey = keys[kBase + 3]
+            local ns = args[aPos]
+            local id = args[aPos + 1]
+            local flushedVersion = tonumber(args[aPos + 2])
+            aPos = aPos + 3
+            local pendingVersion = tonumber(pendingValues[i])
+            if pendingVersion == nil then
+                if not seenPayload[payKey] then
+                    seenPayload[payKey] = true
+                    payloadToDelete[#payloadToDelete + 1] = payKey
+                end
+            elseif pendingVersion <= flushedVersion then
+                if not seenPending[pKey] then
+                    seenPending[pKey] = true
+                    pendingToDelete[#pendingToDelete + 1] = pKey
+                end
+                if not seenPayload[payKey] then
+                    seenPayload[payKey] = true
+                    payloadToDelete[#payloadToDelete + 1] = payKey
+                end
+            else
+                redis.call('XADD', sKey, '*', 'namespace', ns, 'id', id, 'version', tostring(pendingVersion))
+            end
+        end
+        if #pendingToDelete > 0 then
+            local removed = redis.call('DEL', unpack(pendingToDelete))
+            if removed > 0 then redis.call('HINCRBY', compactionStatsKey, 'pendingCount', -removed) end
+        end
+        if #payloadToDelete > 0 then
+            local removed = redis.call('DEL', unpack(payloadToDelete))
+            if removed > 0 then redis.call('HINCRBY', compactionStatsKey, 'payloadCount', -removed) end
+        end
+    end
+    for s = 1, streamCount do
+        local sKey = keys[streamKeyOffset + s]
+        local idCount = tonumber(args[aPos]); aPos = aPos + 1
+        if not idCount or idCount < 1 or idCount > 512 or aPos + idCount - 1 > #args then
+            return redis.error_reply('Invalid flush finalize ack ids')
+        end
+        local ids = {}
+        for j = 1, idCount do
+            ids[j] = args[aPos]; aPos = aPos + 1
+        end
+        redis.call('XACK', sKey, groupName, unpack(ids))
+        redis.call('XDEL', sKey, unpack(ids))
+    end
+    if aPos ~= #args + 1 then
+        return redis.error_reply('Trailing flush finalize args')
+    end
+    return {advanced, compCount}
 end)

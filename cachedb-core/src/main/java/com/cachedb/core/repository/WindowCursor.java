@@ -195,42 +195,159 @@ public final class WindowCursor {
         }
     }
 
+    private static final String VERSION_PREFIX = LengthPrefixedPayloadCodec.fieldPrefix(VERSION_KEY);
+    private static final String CONTRACT_PREFIX = LengthPrefixedPayloadCodec.fieldPrefix(CONTRACT_KEY);
+    private static final String REDIS_SCORE_PREFIX = LengthPrefixedPayloadCodec.fieldPrefix("redis_score");
+    private static final String REDIS_LONG_PREFIX = LengthPrefixedPayloadCodec.fieldPrefix("redis_long");
+    private static final String REDIS_ID_PREFIX = LengthPrefixedPayloadCodec.fieldPrefix("redis_id");
+
+    private static String encodeRawPayload(String encoded) {
+        String token = URL_ENCODER.encodeToString(encoded.getBytes(StandardCharsets.UTF_8));
+        if (token.length() > MAX_TOKEN_LENGTH) {
+            throw new IllegalArgumentException("cursor exceeds " + MAX_TOKEN_LENGTH + " characters");
+        }
+        return token;
+    }
+
+    private static String decodeStrictUtf8(byte[] bytes) {
+        for (int i = 0; i < bytes.length; i++) {
+            if (bytes[i] < 0) {
+                try {
+                    return StandardCharsets.UTF_8.newDecoder()
+                            .decode(java.nio.ByteBuffer.wrap(bytes))
+                            .toString();
+                } catch (java.nio.charset.CharacterCodingException invalid) {
+                    throw new IllegalArgumentException("Invalid Redis cursor UTF-8", invalid);
+                }
+            }
+        }
+        return new String(bytes, StandardCharsets.US_ASCII);
+    }
+
     /** Distinct wire contract; legacy typed cursors must never be reinterpreted as Redis order. */
     public static String encodeRedisLexical(double score, String id, String contract) {
         RedisLexicalPosition position = new RedisLexicalPosition(score, id);
-        var fields = LinkedHashMap.<String, String>newLinkedHashMap(4);
-        fields.put(VERSION_KEY, REDIS_LEXICAL_VERSION);
-        fields.put(CONTRACT_KEY, fingerprint(contract));
-        fields.put("redis_score", encodeValue(position.score()));
-        fields.put("redis_id", encodeValue(position.id()));
-        return encodePayload(fields);
+        String fp = fingerprint(contract);
+        String scoreVal = "D:" + position.score();
+        String idVal = "S:" + position.id();
+        StringBuilder sb = new StringBuilder(128 + idVal.length());
+        LengthPrefixedPayloadCodec.appendField(sb, VERSION_PREFIX, REDIS_LEXICAL_VERSION);
+        LengthPrefixedPayloadCodec.appendField(sb, CONTRACT_PREFIX, fp);
+        LengthPrefixedPayloadCodec.appendField(sb, REDIS_SCORE_PREFIX, scoreVal);
+        LengthPrefixedPayloadCodec.appendField(sb, REDIS_ID_PREFIX, idVal);
+        return encodeRawPayload(sb.toString());
     }
 
     public static RedisLexicalPosition decodeRedisLexical(String token, String contract) {
-        Map<String, Object> values = decodePayload(token, fingerprint(contract), true, REDIS_LEXICAL_VERSION);
-        if (values.size() != 2 || !(values.get("redis_score") instanceof Double score)
-                || !(values.get("redis_id") instanceof String id))
-            throw new IllegalArgumentException("Redis lexical cursor requires a Double score and String ID");
-        return new RedisLexicalPosition(score, id);
+        String expectedFp = fingerprint(contract);
+        if (token == null || token.isBlank() || token.length() > MAX_TOKEN_LENGTH) {
+            throw new IllegalArgumentException("cursor is blank or too large");
+        }
+        try {
+            String payload = decodeStrictUtf8(URL_DECODER.decode(token));
+            String version = null;
+            String actualFp = null;
+            String scoreRaw = null;
+            String idRaw = null;
+            int valueFields = 0;
+            var cursor = LengthPrefixedPayloadCodec.cursor(payload);
+            while (cursor.next()) {
+                if (cursor.nameEquals(VERSION_KEY)) {
+                    version = cursor.value();
+                } else if (cursor.nameEquals(CONTRACT_KEY)) {
+                    actualFp = cursor.value();
+                } else if (cursor.nameEquals("redis_score")) {
+                    if (scoreRaw == null) valueFields++;
+                    scoreRaw = cursor.value();
+                } else if (cursor.nameEquals("redis_id")) {
+                    if (idRaw == null) valueFields++;
+                    idRaw = cursor.value();
+                } else {
+                    requireKey(cursor.name());
+                    decodeValue(cursor.value());
+                    valueFields++;
+                }
+            }
+            if (!REDIS_LEXICAL_VERSION.equals(version) || actualFp == null
+                    || !constantTimeEquals(expectedFp, actualFp)) {
+                throw new CursorContractMismatchException(expectedFp, actualFp);
+            }
+            if (valueFields != 2 || scoreRaw == null || idRaw == null
+                    || !(decodeValue(scoreRaw) instanceof Double score)
+                    || !(decodeValue(idRaw) instanceof String id)) {
+                throw new IllegalArgumentException("Redis lexical cursor requires a Double score and String ID");
+            }
+            return new RedisLexicalPosition(score, id);
+        } catch (CursorContractMismatchException failure) {
+            throw failure;
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException("Invalid CacheDB cursor", failure);
+        }
     }
 
     /** Exact Long position; never encode a rounded Redis double as a Long continuation. */
     public static String encodeRedisLongLexical(long sortValue, String id, String contract) {
         RedisLongPosition position = new RedisLongPosition(sortValue, id);
-        var fields = LinkedHashMap.<String, String>newLinkedHashMap(4);
-        fields.put(VERSION_KEY, REDIS_LONG_LEXICAL_VERSION);
-        fields.put(CONTRACT_KEY, fingerprint(contract));
-        fields.put("redis_long", encodeValue(position.sortValue()));
-        fields.put("redis_id", encodeValue(position.id()));
-        return encodePayload(fields);
+        String fp = fingerprint(contract);
+        String longVal = "L:" + position.sortValue();
+        String idVal = "S:" + position.id();
+        StringBuilder sb = new StringBuilder(128 + idVal.length());
+        LengthPrefixedPayloadCodec.appendField(sb, VERSION_PREFIX, REDIS_LONG_LEXICAL_VERSION);
+        LengthPrefixedPayloadCodec.appendField(sb, CONTRACT_PREFIX, fp);
+        LengthPrefixedPayloadCodec.appendField(sb, REDIS_LONG_PREFIX, longVal);
+        LengthPrefixedPayloadCodec.appendField(sb, REDIS_ID_PREFIX, idVal);
+        return encodeRawPayload(sb.toString());
     }
 
     public static RedisLongPosition decodeRedisLongLexical(String token, String contract) {
-        Map<String, Object> values = decodePayload(token, fingerprint(contract), true, REDIS_LONG_LEXICAL_VERSION);
-        if (values.size() != 2 || !(values.get("redis_long") instanceof Long value)
-                || !(values.get("redis_id") instanceof String id))
-            throw new IllegalArgumentException("Redis Long cursor requires an exact Long value and String ID");
-        return new RedisLongPosition(value, id);
+        String expectedFp = fingerprint(contract);
+        if (token == null || token.isBlank() || token.length() > MAX_TOKEN_LENGTH) {
+            throw new IllegalArgumentException("cursor is blank or too large");
+        }
+        try {
+            String payload = decodeStrictUtf8(URL_DECODER.decode(token));
+            String version = null;
+            String actualFp = null;
+            String longRaw = null;
+            String idRaw = null;
+            int valueFields = 0;
+            var cursor = LengthPrefixedPayloadCodec.cursor(payload);
+            while (cursor.next()) {
+                if (cursor.nameEquals(VERSION_KEY)) {
+                    if (version != null) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    version = cursor.value();
+                } else if (cursor.nameEquals(CONTRACT_KEY)) {
+                    if (actualFp != null) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    actualFp = cursor.value();
+                } else if (cursor.nameEquals("redis_long")) {
+                    if (longRaw != null) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    longRaw = cursor.value();
+                    valueFields++;
+                } else if (cursor.nameEquals("redis_id")) {
+                    if (idRaw != null) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    idRaw = cursor.value();
+                    valueFields++;
+                } else {
+                    throw new IllegalArgumentException("Redis Long cursor requires an exact Long value and String ID");
+                }
+            }
+            if (!REDIS_LONG_LEXICAL_VERSION.equals(version) || actualFp == null
+                    || !constantTimeEquals(expectedFp, actualFp)) {
+                throw new CursorContractMismatchException(expectedFp, actualFp);
+            }
+            if (valueFields != 2 || longRaw == null || idRaw == null
+                    || longRaw.length() < 3 || longRaw.charAt(0) != 'L' || longRaw.charAt(1) != ':'
+                    || idRaw.length() < 2 || idRaw.charAt(0) != 'S' || idRaw.charAt(1) != ':') {
+                throw new IllegalArgumentException("Redis Long cursor requires an exact Long value and String ID");
+            }
+            long sortVal = parseCanonicalLong(longRaw);
+            String id = idRaw.substring(2);
+            return new RedisLongPosition(sortVal, id);
+        } catch (CursorContractMismatchException failure) {
+            throw failure;
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException("Invalid CacheDB cursor", failure);
+        }
     }
 
     public record RedisLongPosition(long sortValue, String id) {

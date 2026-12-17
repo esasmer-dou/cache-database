@@ -192,14 +192,68 @@ final class CryptoSupport {
     }
 
     static int updateBlindDomain(Mac mac, String keyRing, String namespace, String column, byte[] scratch) {
-        mac.update(BLIND_PREFIX);
-        int dirty = updateMacUtf8(mac, keyRing, scratch);
-        mac.update(PIPE);
-        dirty = Math.max(dirty, updateMacUtf8(mac, namespace, scratch));
-        mac.update(PIPE);
-        dirty = Math.max(dirty, updateMacUtf8(mac, column, scratch));
-        mac.update(PIPE);
-        return dirty;
+        int pos = BLIND_PREFIX.length;
+        System.arraycopy(BLIND_PREFIX, 0, scratch, 0, pos);
+        int maxUsed = pos;
+        pos = writeMacUtf8(mac, keyRing, scratch, pos);
+        if (pos > maxUsed) maxUsed = pos;
+        if (pos == scratch.length) {
+            mac.update(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        int afterNs = writeMacUtf8(mac, namespace, scratch, pos);
+        if (afterNs < pos) maxUsed = scratch.length;
+        else if (afterNs > maxUsed) maxUsed = afterNs;
+        pos = afterNs;
+        if (pos == scratch.length) {
+            mac.update(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        int afterCol = writeMacUtf8(mac, column, scratch, pos);
+        if (afterCol < pos) maxUsed = scratch.length;
+        else if (afterCol > maxUsed) maxUsed = afterCol;
+        pos = afterCol;
+        if (pos == scratch.length) {
+            mac.update(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        mac.update(scratch, 0, pos);
+        return maxUsed;
+    }
+
+    private static int writeMacUtf8(Mac mac, String value, byte[] scratch, int used) {
+        for (int i = 0; i < value.length(); i++) {
+            if (used > scratch.length - 4) {
+                mac.update(scratch, 0, used);
+                used = 0;
+            }
+            char c = value.charAt(i);
+            if (c < 0x80) scratch[used++] = (byte) c;
+            else if (c < 0x800) {
+                scratch[used++] = (byte) (0xc0 | c >>> 6);
+                scratch[used++] = (byte) (0x80 | c & 0x3f);
+            } else if (Character.isHighSurrogate(c)) {
+                int cp = Character.toCodePoint(c, value.charAt(++i));
+                scratch[used++] = (byte) (0xf0 | cp >>> 18);
+                scratch[used++] = (byte) (0x80 | cp >>> 12 & 0x3f);
+                scratch[used++] = (byte) (0x80 | cp >>> 6 & 0x3f);
+                scratch[used++] = (byte) (0x80 | cp & 0x3f);
+            } else {
+                scratch[used++] = (byte) (0xe0 | c >>> 12);
+                scratch[used++] = (byte) (0x80 | c >>> 6 & 0x3f);
+                scratch[used++] = (byte) (0x80 | c & 0x3f);
+            }
+        }
+        return used;
     }
 
     static int updateMacUtf8(Mac mac, String value, byte[] scratch) {

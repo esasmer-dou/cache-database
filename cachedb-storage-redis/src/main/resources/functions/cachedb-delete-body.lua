@@ -1,5 +1,5 @@
 -- Shared DELETE producer. Both FCALL and bounded retention call this exact function.
-local function cachedb_delete(keys, args, allocatorRunId)
+local function cachedb_delete(keys, args, allocatorRunId, batchCtx)
     local entityKey = keys[1]
     local versionKey = keys[2]
     local tombstoneKey = keys[3]
@@ -44,9 +44,13 @@ local function cachedb_delete(keys, args, allocatorRunId)
             return redis.error_reply('CacheDB generation protocol invalid')
         end
         local generationKey = keys[generationIndex]
-        if redis.call('HGET', generationKey, 'state') ~= 'OPEN'
-                or redis.call('HGET', generationKey, 'generation') ~= generation then
-            return redis.error_reply('CacheDB generation closed or changed')
+        local genMemo = batchCtx and batchCtx.gen and batchCtx.gen[generationKey]
+        if genMemo ~= generation then
+            local gVals = redis.call('HMGET', generationKey, 'state', 'generation')
+            if gVals[1] ~= 'OPEN' or gVals[2] ~= generation then
+                return redis.error_reply('CacheDB generation closed or changed')
+            end
+            if batchCtx and batchCtx.gen then batchCtx.gen[generationKey] = generation end
         end
     end
     local currentVersion = 0
@@ -58,7 +62,7 @@ local function cachedb_delete(keys, args, allocatorRunId)
         if not generation or args[30]~='cachedb:runtime:v1' or not ri or ri%1~=0
             or ri<9 or ri>=#keys or ri==tonumber(args[23]) or ri==tonumber(args[28])
             or ri==tonumber(args[29]) or #args~=32 then return redis.error_reply('CDB_RUNTIME_INCOMPLETE') end
-        cachedb_runtime_admit(keys[ri],args[32],allocatorRunId)
+        cachedb_runtime_admit(keys[ri],args[32],allocatorRunId,batchCtx)
     end
     if expectedVersion ~= nil and expectedVersion >= 0 and currentVersion ~= expectedVersion then
         return -(currentVersion + 1)
@@ -69,8 +73,14 @@ local function cachedb_delete(keys, args, allocatorRunId)
             return redis.error_reply('CacheDB tenant access denied')
         end
     end
-    if invalidationChannel ~= '' and not redis.acl_check_cmd('PUBLISH', invalidationChannel, invalidationMessage) then
-        return redis.error_reply('Near-cache requires PUBLISH permission before write acceptance')
+    if invalidationChannel ~= '' then
+        local pubOk = batchCtx and batchCtx.pubAcl and batchCtx.pubAcl[invalidationChannel]
+        if not pubOk then
+            if not redis.acl_check_cmd('PUBLISH', invalidationChannel, invalidationMessage) then
+                return redis.error_reply('Near-cache requires PUBLISH permission before write acceptance')
+            end
+            if batchCtx and batchCtx.pubAcl then batchCtx.pubAcl[invalidationChannel] = true end
+        end
     end
     local versionText
     if generation ~= nil then
@@ -82,7 +92,7 @@ local function cachedb_delete(keys, args, allocatorRunId)
             return redis.error_reply('CDB_VERSION_MIGRATION_REQUIRED')
         end
         versionText=cachedb_version_next(keys[tonumber(args[23])],keys[allocatorIndex],keys[counterIndex],
-            generation,tostring(currentVersion),allocatorRunId)
+            generation,tostring(currentVersion),allocatorRunId,batchCtx)
         redis.call('SET',versionKey,versionText)
     else
         local nextVer = redis.call('INCR',versionKey)
@@ -114,17 +124,17 @@ local function cachedb_delete(keys, args, allocatorRunId)
         'col:' .. versionColumn, versionText
     }
     if deletedColumn ~= nil and deletedColumn ~= '' then
-        table.insert(fields, 'col:' .. deletedColumn)
-        table.insert(fields, deletedMarkerValue)
+        fields[#fields + 1] = 'col:' .. deletedColumn
+        fields[#fields + 1] = deletedMarkerValue
     end
     if generation ~= nil then
-        table.insert(fields, 'tenantGeneration'); table.insert(fields, generation)
-        table.insert(fields, 'tenantToken'); table.insert(fields, tenantToken)
-        table.insert(fields, 'generationScope'); table.insert(fields, generationScope)
+        fields[#fields + 1] = 'tenantGeneration'; fields[#fields + 1] = generation
+        fields[#fields + 1] = 'tenantToken'; fields[#fields + 1] = tenantToken
+        fields[#fields + 1] = 'generationScope'; fields[#fields + 1] = generationScope
     end
     if traceMetadata ~= '' then
-        table.insert(fields, 'traceMetadata')
-        table.insert(fields, traceMetadata)
+        fields[#fields + 1] = 'traceMetadata'
+        fields[#fields + 1] = traceMetadata
     end
     if durableCompaction then
         local payloadExists = redis.call('EXISTS', compactionPayloadKey)
@@ -148,9 +158,9 @@ local function cachedb_delete(keys, args, allocatorRunId)
             local notice = {'namespace', namespace, 'id', id, 'version', versionText,
                 'entity', entityName, 'observationTag', observationTag}
             if generation ~= nil then
-                table.insert(notice, 'tenantGeneration'); table.insert(notice, generation)
-                table.insert(notice, 'tenantToken'); table.insert(notice, tenantToken)
-                table.insert(notice, 'generationScope'); table.insert(notice, generationScope)
+                notice[#notice + 1] = 'tenantGeneration'; notice[#notice + 1] = generation
+                notice[#notice + 1] = 'tenantToken'; notice[#notice + 1] = tenantToken
+                notice[#notice + 1] = 'generationScope'; notice[#notice + 1] = generationScope
             end
             redis.call('XADD', compactionStreamKey, '*', unpack(notice))
         end

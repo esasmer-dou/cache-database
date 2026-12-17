@@ -187,9 +187,10 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         PrefixEntry[] sorted = new PrefixEntry[epoch.prefixSnapshot.size()];
         int idx = 0;
         for (var entry : epoch.prefixSnapshot.entrySet()) {
-            sorted[idx++] = new PrefixEntry(entry.getValue(), snapshot.get(entry.getKey()));
+            String p = entry.getValue();
+            sorted[idx++] = new PrefixEntry(p, p.getBytes(StandardCharsets.UTF_8), snapshot.get(entry.getKey()));
         }
-        Arrays.sort(sorted, Comparator.comparing(PrefixEntry::prefix));
+        Arrays.sort(sorted, (a, b) -> Arrays.compareUnsigned(a.prefixBytes(), b.prefixBytes()));
         epoch.sortedPrefixes = sorted;
         return List.copyOf(prefixes);
     }
@@ -352,7 +353,7 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         var snapshot = stores.get();
         acceptTrackingPayload(payload, snapshot, keys.entityKeyPrefixes(snapshot.keySet()));
     }
-    private record PrefixEntry(String prefix, RedisNearCacheCoordinator.Store store) {}
+    private record PrefixEntry(String prefix, byte[] prefixBytes, RedisNearCacheCoordinator.Store store) {}
     private final java.util.concurrent.ConcurrentHashMap<String, String> legacyNamespaceCache =
             new java.util.concurrent.ConcurrentHashMap<>(32);
 
@@ -363,28 +364,39 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         } else acceptTrackingKeySorted(payload, sortedPrefixes);
     }
     private void acceptTrackingKeySorted(Object key, PrefixEntry[] sortedPrefixes) {
-        if (key instanceof byte[] bytes && bytes.length > 32768) return;
-        String message = key == null ? null : RedisTrackingTopology.text(key);
-        if (message == null) { clearAll(); return; }
-        if (message.length() > 8192 || sortedPrefixes.length == 0) return;
-        int lo = 0, hi = sortedPrefixes.length - 1, floor = -1;
-        while (lo <= hi) {
-            int mid = (lo + hi) >>> 1;
-            int cmp = sortedPrefixes[mid].prefix().compareTo(message);
-            if (cmp <= 0) { floor = mid; lo = mid + 1; }
-            else hi = mid - 1;
-        }
-        if (floor >= 0) {
-            PrefixEntry candidate = sortedPrefixes[floor];
-            String prefix = candidate.prefix();
-            if (message.startsWith(prefix) && message.length() - prefix.length() <= 4096) {
-                var store = candidate.store();
-                if (store != null) {
-                    invalidations.incrementAndGet();
-                    store.invalidate(message.substring(prefix.length()));
+        if (key == null) { clearAll(); return; }
+        if (sortedPrefixes.length == 0) return;
+        if (key instanceof byte[] bytes) {
+            if (bytes.length > 32768) return;
+            int lo = 0, hi = sortedPrefixes.length - 1, floor = -1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                byte[] pBytes = sortedPrefixes[mid].prefixBytes();
+                int cmp = Arrays.compareUnsigned(pBytes, 0, pBytes.length, bytes, 0, bytes.length);
+                if (cmp <= 0) { floor = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            if (floor >= 0) {
+                PrefixEntry candidate = sortedPrefixes[floor];
+                byte[] pBytes = candidate.prefixBytes();
+                int pLen = pBytes.length;
+                int suffixLen = bytes.length - pLen;
+                if (suffixLen >= 0 && suffixLen <= 4096
+                        && Arrays.equals(pBytes, 0, pLen, bytes, 0, pLen)) {
+                    var store = candidate.store();
+                    if (store != null) {
+                        invalidations.incrementAndGet();
+                        store.invalidateUtf8(bytes, pLen, suffixLen);
+                    }
                 }
             }
+            return;
         }
+        String message = RedisTrackingTopology.text(key);
+        if (message == null) { clearAll(); return; }
+        if (message.length() > 8192) return;
+        byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
+        acceptTrackingKeySorted(bytes, sortedPrefixes);
     }
 
     private void acceptTrackingPayload(Object payload, Map<String, RedisNearCacheCoordinator.Store> snapshot,
@@ -629,9 +641,12 @@ final class RedisTrackingCoordinator implements AutoCloseable {
             boolean first = true;
             long budget = TimeUnit.MILLISECONDS.toNanos(config.healthTimeoutMillis());
             long activeUntil = 0L;
+            long warmUntil = 0L;
             long activeBurstWindowNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(250L, config.heartbeatMillis() * 2L));
-            long idleDrainMillis = Math.max(1L, Math.min(config.heartbeatMillis(), 25L));
-            long burstDrainMillis = Math.max(1L, Math.min(idleDrainMillis, 5L));
+            long warmWindowNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1500L, config.heartbeatMillis() * 6L));
+            long idleDrainMillis = Math.max(25L, Math.min(config.heartbeatMillis(), Math.max(100L, config.heartbeatMillis() / 2L)));
+            long warmDrainMillis = Math.max(1L, Math.min(idleDrainMillis, 25L));
+            long burstDrainMillis = Math.max(1L, Math.min(warmDrainMillis, 5L));
             while (!closed && !stopped.get() && !epoch.failed.get()) {
                 long started = System.nanoTime(), previous = subscriptionUntil;
                 String token = Long.toString(++sequence);
@@ -667,8 +682,11 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                 if (first) { first = false; firstRound.countDown(); }
                 if (drainedMessages > 0) {
                     activeUntil = now + activeBurstWindowNanos;
+                    warmUntil = now + warmWindowNanos;
                 }
-                long pauseMillis = (now - activeUntil) < 0L ? burstDrainMillis : idleDrainMillis;
+                long pauseMillis = (now - activeUntil) < 0L
+                        ? burstDrainMillis
+                        : ((now - warmUntil) < 0L ? warmDrainMillis : idleDrainMillis);
                 pause(pauseMillis);
             }
         }

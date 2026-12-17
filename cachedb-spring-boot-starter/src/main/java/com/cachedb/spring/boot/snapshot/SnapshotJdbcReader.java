@@ -83,6 +83,8 @@ final class SnapshotJdbcReader {
             throws SQLException {
         check.run();
         String product = connection.getMetaData().getDatabaseProductName();
+        boolean isOracle = "Oracle".equals(product);
+        boolean isPostgres = "PostgreSQL".equals(product);
         var command = table.command(product);
         if ("Microsoft SQL Server".equals(product) && command.parameters().size() > 2100)
             throw new IllegalArgumentException(
@@ -90,12 +92,12 @@ final class SnapshotJdbcReader {
         try (PreparedStatement statement = connection.prepareStatement(command.sql())) {
             for (int i = 0; i < command.parameters().size(); i++) {
                 Object value = command.parameters().get(i);
-                if ("Oracle".equals(product) && value instanceof Boolean flag) value = flag ? 1 : 0;
+                if (isOracle && value instanceof Boolean flag) value = flag ? 1 : 0;
                 if (value instanceof java.time.Instant instant)
                     value = java.sql.Timestamp.from(instant);
                 if (value instanceof java.math.BigInteger integer)
                     value = new java.math.BigDecimal(integer);
-                if (value instanceof java.util.UUID && !"PostgreSQL".equals(product))
+                if (value instanceof java.util.UUID && !isPostgres)
                     value = value.toString();
                 statement.setObject(i + 1, value);
             }
@@ -116,13 +118,18 @@ final class SnapshotJdbcReader {
                 for (int i = 0; i < columns.length; i++)
                     columns[i] = metadata.getColumnLabel(i + 1);
                 int[] types = new int[columns.length];
-                for (int i = 0; i < types.length; i++) types[i] = metadata.getColumnType(i + 1);
-                RowLayout layout = new RowLayout(columns);
+                boolean[] maybeLob = new boolean[columns.length];
+                for (int i = 0; i < types.length; i++) {
+                    int t = metadata.getColumnType(i + 1);
+                    types[i] = t;
+                    maybeLob[i] = !isKnownScalarJdbcType(t);
+                }
                 var decoder = table.decoder();
                 com.reactor.cachedb.core.model.SourceMapping.DirectRowDecoder<T> directDecoder =
                         (decoder instanceof com.reactor.cachedb.core.model.SourceMapping.DirectRowDecoder<T> direct)
                                 ? direct
                                 : null;
+                RowLayout layout = directDecoder == null ? new RowLayout(columns) : null;
                 int[] directOrdinals = directDecoder != null ? directDecoder.resolveOrdinals(columns) : null;
                 Object[] reusableValues = directDecoder != null ? new Object[columns.length] : null;
                 while (result.next()) {
@@ -143,11 +150,12 @@ final class SnapshotJdbcReader {
                                     case Types.TIME -> result.getTime(i + 1);
                                     default -> result.getObject(i + 1);
                                 };
-                        if (value instanceof Blob
-                                || value instanceof Clob
-                                || value instanceof SQLXML
-                                || value instanceof java.sql.Array
-                                || value instanceof Struct)
+                        if (maybeLob[i]
+                                && (value instanceof Blob
+                                        || value instanceof Clob
+                                        || value instanceof SQLXML
+                                        || value instanceof java.sql.Array
+                                        || value instanceof Struct))
                             throw new IllegalArgumentException(
                                     "Snapshot sources require scalar columns; cast or omit"
                                             + " LOB/structured column: "
@@ -168,6 +176,17 @@ final class SnapshotJdbcReader {
             }
             check.run();
         }
+    }
+
+    private static boolean isKnownScalarJdbcType(int jdbcType) {
+        return switch (jdbcType) {
+            case Types.BIT, Types.BOOLEAN, Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT,
+                    Types.FLOAT, Types.REAL, Types.DOUBLE, Types.NUMERIC, Types.DECIMAL,
+                    Types.CHAR, Types.VARCHAR, Types.NCHAR, Types.NVARCHAR,
+                    Types.DATE, Types.TIME, Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE,
+                    -101, -102, -155 -> true;
+            default -> false;
+        };
     }
 
     /** One shared index per result set, rather than a column scan per decoded field. */

@@ -1728,6 +1728,14 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
             out.append("    private final java.util.function.Function<com.reactor.cachedb.core.query.QuerySpec, java.util.List<")
                     .append(projection.typeName()).append(">> ").append(projection.repositoryFieldName()).append("QueryFn;\n");
         }
+        for (int li = 0; li < model.lookupMethods().size(); li++) {
+            LookupMethod lookup = model.lookupMethods().get(li);
+            if (!lookup.relation().isBlank() && lookup.relationLimit() == null) {
+                out.append("    private final com.reactor.cachedb.core.api.EntityRepository<")
+                        .append(entity.typeName()).append(", ").append(entity.idField().typeName())
+                        .append("> lookupRepo").append(li).append(";\n");
+            }
+        }
         out.append('\n');
         out.append("    public ").append(implementationName)
                 .append("(com.reactor.cachedb.starter.CacheDatabase cacheDatabase) {\n");
@@ -1754,13 +1762,21 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
             out.append("        this.").append(projection.repositoryFieldName()).append("QueryFn = this.")
                     .append(projection.repositoryFieldName()).append("::query;\n");
         }
+        for (int li = 0; li < model.lookupMethods().size(); li++) {
+            LookupMethod lookup = model.lookupMethods().get(li);
+            if (!lookup.relation().isBlank() && lookup.relationLimit() == null) {
+                out.append("        this.lookupRepo").append(li)
+                        .append(" = this.hotRepository.withRelationLimit(")
+                        .append(quote(lookup.relation())).append(", ").append(lookup.fixedRelationLimit()).append(");\n");
+            }
+        }
         out.append("    }\n\n");
 
         renderSourceBindings(out, model);
         renderBaseMethods(out, model);
         out.append("    @Override public com.reactor.cachedb.core.async.CacheAsyncExecutor asyncExecutor() { return hotRepository.asyncExecutor(); }\n");
-        for (LookupMethod lookup : model.lookupMethods()) {
-            renderLookupMethod(out, lookup);
+        for (int li = 0; li < model.lookupMethods().size(); li++) {
+            renderLookupMethod(out, model.lookupMethods().get(li), li);
         }
         for (RouteMethod route : model.routes()) {
             renderRouteMethod(out, model, route);
@@ -1836,16 +1852,16 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         return out.toString();
     }
 
-    private void renderLookupMethod(StringBuilder out, LookupMethod lookup) {
+    private void renderLookupMethod(StringBuilder out, LookupMethod lookup, int index) {
         out.append("    @Override\n    public ").append(lookup.returnType()).append(' ')
                 .append(lookup.name()).append('(').append(renderParameters(lookup.parameters())).append(") {\n");
         if (lookup.relation().isBlank()) {
             out.append("        return hotRepository.findHotById(").append(lookup.id().name()).append(");\n");
+        } else if (lookup.relationLimit() == null) {
+            out.append("        return lookupRepo").append(index)
+                    .append(".findHotById(").append(lookup.id().name()).append(");\n");
         } else {
-            String limit = lookup.relationLimit() == null
-                    ? String.valueOf(lookup.fixedRelationLimit())
-                    : lookup.relationLimit().name();
-            out.append("        int resolvedRelationLimit = ").append(limit).append(";\n")
+            out.append("        int resolvedRelationLimit = ").append(lookup.relationLimit().name()).append(";\n")
                     .append("        if (resolvedRelationLimit <= 0 || resolvedRelationLimit > ")
                     .append(lookup.maxRelationRows()).append(") {\n")
                     .append("            throw new IllegalArgumentException(\"Relation preview ")

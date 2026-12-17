@@ -32,10 +32,12 @@ final class CacheDbCacheStore {
             local mode=ARGV[8]
             if not (mode == 'READ' or mode == 'PUT' or mode == 'NX' or mode == 'EVICT'
                 or mode == 'LOAD' or mode == 'CHECK') then return redis.error_reply('Invalid Spring Cache operation') end
+            -- Batch metadata reads into a single MGET; on READ include KEYS[4] if size check passes later.
+            local snap=redis.call('MGET',KEYS[1],KEYS[2],KEYS[3])
             -- Install the expiring incarnation first: a later command error cannot preserve an old generation identity.
             local fresh=false
-            local generation=redis.call('GET',KEYS[1])
-            local incarnation=redis.call('GET',KEYS[2])
+            local generation=snap[1]
+            local incarnation=snap[2]
             if not generation or not incarnation then
               redis.call('SET',KEYS[2],ARGV[3],'PX',ARGV[5])
               redis.call('SET',KEYS[1],'0','PX',ARGV[5])
@@ -55,7 +57,7 @@ final class CacheDbCacheStore {
             if fresh then redis.call('PUBLISH',ARGV[11],ARGV[13] .. incarnation .. ',' .. generation) end
             if incarnation ~= ARGV[1] or generation ~= ARGV[2] then return {0,incarnation,generation} end
             local revFresh=false
-            local revision=redis.call('GET',KEYS[3])
+            local revision=snap[3]
             if not revision then
               redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[5])
               revision=ARGV[4]
@@ -103,17 +105,22 @@ final class CacheDbCacheStore {
             """;
     private static final String CLEAR = """
             -- Never reset the counter before the new expiring incarnation is installed.
-            if redis.call('EXISTS',KEYS[1]) == 0 or redis.call('EXISTS',KEYS[2]) == 0 then
+            local snap=redis.call('MGET',KEYS[1],KEYS[2])
+            local gen=snap[1]
+            local inc=snap[2]
+            if not gen or not inc then
               redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[1])
               redis.call('SET',KEYS[1],'0','PX',ARGV[1])
+              gen='0'
+              inc=ARGV[2]
             end
-            if redis.call('STRLEN',KEYS[1]) >= 15 or redis.call('STRLEN',KEYS[2]) ~= 36 then
+            if #gen >= 15 or #inc ~= 36 then
               return redis.error_reply('Invalid/exhausted Spring Cache generation')
             end
-            redis.call('INCR',KEYS[1])
+            local nextGen=redis.call('INCR',KEYS[1])
             redis.call('PEXPIRE',KEYS[1],ARGV[1])
             redis.call('PEXPIRE',KEYS[2],ARGV[1])
-            redis.call('PUBLISH',ARGV[3],ARGV[4] .. redis.call('GET',KEYS[2]) .. ',' .. redis.call('GET',KEYS[1]))
+            redis.call('PUBLISH',ARGV[3],ARGV[4] .. inc .. ',' .. tostring(nextGen))
             return 1
             """;
 
@@ -175,9 +182,30 @@ final class CacheDbCacheStore {
             throw new IllegalStateException("Invalid Spring Cache Redis reply");
         return result;
     }
+    private static final char[] LOWER_HEX = "0123456789abcdef".toCharArray();
+
     private static String freshToken() {
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        return new UUID(random.nextLong(), random.nextLong()).toString();
+        long hi = random.nextLong();
+        long lo = random.nextLong();
+        char[] out = new char[36];
+        writeHex(out, 0, hi >>> 32, 8);
+        out[8] = '-';
+        writeHex(out, 9, hi >>> 16, 4);
+        out[13] = '-';
+        writeHex(out, 14, hi, 4);
+        out[18] = '-';
+        writeHex(out, 19, lo >>> 48, 4);
+        out[23] = '-';
+        writeHex(out, 24, lo, 12);
+        return new String(out);
+    }
+
+    private static void writeHex(char[] out, int offset, long value, int digits) {
+        for (int i = digits - 1; i >= 0; i--) {
+            out[offset + i] = LOWER_HEX[(int) (value & 0xFL)];
+            value >>>= 4;
+        }
     }
     private static boolean token(String value) {
         if (value.length() != 36) return false;

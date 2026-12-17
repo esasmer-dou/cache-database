@@ -20,12 +20,22 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
     private final DataSource dataSource;
     private final EntityCodec<T> codec;
     private final JdbcQueryDialect dialect;
+    private final boolean postgresDialect;
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedSqlMapping> mappingCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+
+    private record CachedSqlMapping(
+            int columnCount,
+            int[] ordinals,
+            JdbcEntitySourceLoader.RowSchema rowSchema) {}
 
     public JdbcSourceSqlRepository(DataSource dataSource, EntityCodec<T> codec) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         this.codec = Objects.requireNonNull(codec, "codec");
         requireOpaqueSourceSupport(codec);
         this.dialect = JdbcQueryDialects.resolve(dataSource);
+        this.postgresDialect = this.dialect.name() != null
+                && this.dialect.name().toLowerCase(java.util.Locale.ROOT).contains("postgres");
     }
 
     @Override
@@ -35,14 +45,20 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
         String sql = validateReadOnlySql(query.sql());
         int probeLimit = Math.min(10_001, query.maxRows() + 1);
         try (Connection connection = dataSource.getConnection()) {
-            boolean pgStream = query.maxRows() > 256 && isRealPostgres(connection) && connection.getAutoCommit();
+            boolean isPg = postgresDialect || isRealPostgres(connection);
+            boolean pgStream = query.maxRows() > 256 && isPg && connection.getAutoCommit();
             if (pgStream) {
                 connection.setAutoCommit(false);
             }
-            boolean previousReadOnly = connection.isReadOnly();
-            boolean readOnlyChanged = !previousReadOnly;
-            if (readOnlyChanged) {
-                connection.setReadOnly(true);
+            // On PostgreSQL, setReadOnly(true/false) issues 2 extra SET SESSION CHARACTERISTICS RTTs per query;
+            // SourceSqlValidator already enforces read-only SQL, so avoid the 2 extra PG round trips.
+            boolean readOnlyChanged = false;
+            if (!isPg) {
+                boolean previousReadOnly = connection.isReadOnly();
+                readOnlyChanged = !previousReadOnly;
+                if (readOnlyChanged) {
+                    connection.setReadOnly(true);
+                }
             }
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setQueryTimeout(query.queryTimeoutSeconds());
@@ -53,21 +69,33 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
                 }
                 try (ResultSet resultSet = statement.executeQuery()) {
                     ArrayList<T> rows = new ArrayList<>(Math.min(query.maxRows(), 128));
-                    String[] labels = null;
                     boolean directRs = codec.directResultSetAccess();
                     int[] ordinals = null;
                     JdbcEntitySourceLoader.RowSchema rowSchema = null;
+                    boolean mappingResolved = false;
                     while (resultSet.next()) {
                         if (rows.size() >= query.maxRows()) {
                             throw new IllegalStateException("Source SQL exceeded maxRows=" + query.maxRows());
                         }
-                        if (labels == null) {
-                            labels = extractLabels(resultSet.getMetaData());
-                            if (directRs) {
-                                ordinals = codec.resolveResultSetOrdinals(labels);
+                        if (!mappingResolved) {
+                            ResultSetMetaData meta = resultSet.getMetaData();
+                            int colCount = meta.getColumnCount();
+                            CachedSqlMapping cached = mappingCache.get(sql);
+                            if (cached != null && cached.columnCount() == colCount) {
+                                ordinals = cached.ordinals();
+                                rowSchema = cached.rowSchema();
                             } else {
-                                rowSchema = JdbcEntitySourceLoader.RowSchema.of(labels);
+                                String[] labels = extractLabels(meta);
+                                if (directRs) {
+                                    ordinals = codec.resolveResultSetOrdinals(labels);
+                                } else {
+                                    rowSchema = JdbcEntitySourceLoader.RowSchema.of(labels);
+                                }
+                                if (mappingCache.size() < 128) {
+                                    mappingCache.putIfAbsent(sql, new CachedSqlMapping(colCount, ordinals, rowSchema));
+                                }
                             }
+                            mappingResolved = true;
                         }
                         rows.add(directRs
                                 ? codec.fromResultSet(resultSet, ordinals)

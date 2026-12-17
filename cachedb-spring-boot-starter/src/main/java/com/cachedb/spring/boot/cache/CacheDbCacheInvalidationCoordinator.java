@@ -30,6 +30,7 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         private final long softExpires;
         private final long bytes;
         private volatile Object decodedScalar;
+        private volatile org.springframework.cache.Cache.ValueWrapper cachedWrapper;
 
         Cached(CacheDbCacheStore.State state, String payload, long expires, long softExpires, long bytes) {
             this.state = state;
@@ -45,6 +46,8 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         long bytes() { return bytes; }
         Object decodedScalar() { return decodedScalar; }
         void cacheDecodedScalar(Object value) { this.decodedScalar = value; }
+        org.springframework.cache.Cache.ValueWrapper cachedWrapper() { return cachedWrapper; }
+        void cacheWrapper(org.springframework.cache.Cache.ValueWrapper wrapper) { this.cachedWrapper = wrapper; }
     }
     private record NearKey(ScopeStamp scope, String encoded) {}
     private static final class ScopeStamp {
@@ -271,19 +274,34 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             long soft = policy.softTtlSeconds() == 0 ? expires
                     : Math.min(expires, now + TimeUnit.SECONDS.toNanos(policy.softTtlSeconds()));
             Cached inserted = new Cached(state, payload, expires, soft, weight);
-            entries.put(key, inserted);
             if (scope.entriesByKey != null) {
                 scope.entriesByKey.put(ticket.encoded, inserted);
+                // Dekker fence against lock-free key() invalidation: volatile write to entriesByKey
+                // followed by volatile read of epochs[stripe] ensures either key() sees the entry
+                // and acquires lock to remove it, or we see the incremented epoch and reject fill.
+                if (epochs.get(stripe(ticket.encoded)) != ticket.epoch) {
+                    scope.entriesByKey.remove(ticket.encoded, inserted);
+                    rejectedFills.increment();
+                    return null;
+                }
             }
+            entries.put(key, inserted);
             bytes += weight;
             return inserted;
         }
         void key(String hash, String encoded) {
             if (!policy.enabled()) return;
+            int stripe = stripe(encoded);
+            long nextEpoch = epochs.incrementAndGet(stripe);
+            if (nextEpoch != Long.MIN_VALUE) {
+                ScopeStamp fast = fastScopes.get(hash);
+                if (fast == null || fast.entriesByKey == null || !fast.entriesByKey.containsKey(encoded)) {
+                    return;
+                }
+            }
             lock.lock();
             try {
-                int stripe = stripe(encoded);
-                if (epochs.incrementAndGet(stripe) == Long.MIN_VALUE) resetLocked();
+                if (nextEpoch == Long.MIN_VALUE) resetLocked();
                 ScopeStamp scope = scopes.get(hash);
                 if (scope != null) removeEntry(new NearKey(scope, encoded));
             } finally { lock.unlock(); }
@@ -409,21 +427,30 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
     }
     private void notification(String message) {
         if (message == null || message.length() > 4096) { flush(); return; }
-        String[] fields = message.split("\\|", 6);
-        if (fields.length != 5 || !fields[0].equals("sc1") || fields[3].length() != 64 || !hex(fields[3])) {
-            flush(); return;
-        }
-        Partition partition = partitions.get(fields[2]);
-        if (fields[1].equals("K")) {
-            if (fields[4].isEmpty() || fields[4].length() > 1024 || !encoded(fields[4])) { flush(); return; }
-            if (partition != null) partition.key(fields[3], fields[4]);
-        } else if (fields[1].equals("C")) {
-            if (fields[4].isEmpty()) {
-                if (partition != null) partition.scope(fields[3]);
+        int p1 = message.indexOf('|');
+        if (p1 != 3 || !message.startsWith("sc1|")) { flush(); return; }
+        int p2 = message.indexOf('|', p1 + 1);
+        if (p2 != p1 + 2) { flush(); return; }
+        int p3 = message.indexOf('|', p2 + 1);
+        if (p3 < 0) { flush(); return; }
+        int p4 = message.indexOf('|', p3 + 1);
+        if (p4 < 0 || p4 - (p3 + 1) != 64 || message.indexOf('|', p4 + 1) >= 0) { flush(); return; }
+        String scopeHash = message.substring(p3 + 1, p4);
+        if (!hex(scopeHash)) { flush(); return; }
+        String cacheName = message.substring(p2 + 1, p3);
+        Partition partition = partitions.get(cacheName);
+        char kind = message.charAt(p1 + 1);
+        String tail = message.substring(p4 + 1);
+        if (kind == 'K') {
+            if (tail.isEmpty() || tail.length() > 1024 || !encoded(tail)) { flush(); return; }
+            if (partition != null) partition.key(scopeHash, tail);
+        } else if (kind == 'C') {
+            if (tail.isEmpty()) {
+                if (partition != null) partition.scope(scopeHash);
             } else {
-                CacheDbCacheStore.Generation generation = generation(fields[4]);
+                CacheDbCacheStore.Generation generation = generation(tail);
                 if (generation == null) { flush(); return; }
-                if (partition != null) partition.generation(fields[3], generation);
+                if (partition != null) partition.generation(scopeHash, generation);
             }
         } else { flush(); return; }
         if (partition != null) notifications.increment();

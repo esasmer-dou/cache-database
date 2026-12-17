@@ -16,7 +16,7 @@ public final class CacheReactorContext {
     static <V> CompletableFuture<V> call(ContextView context, Supplier<CompletableFuture<V>> operation) {
         String tenant = string(context, TENANT);
         String token = string(context, CAUSAL_TOKEN);
-        boolean ambientTenantActive = CacheTenantContext.currentTenant().isPresent() || CacheTenantContext.isAdministrative();
+        boolean ambientTenantActive = !CacheTenantContext.isEmpty();
         boolean ambientCausalActive = CacheCausalContext.hasRequirements();
         if (tenant == null && token == null && !ambientTenantActive && !ambientCausalActive) {
             return Objects.requireNonNull(operation.get(), "async repository returned null future");
@@ -31,8 +31,8 @@ public final class CacheReactorContext {
     }
 
     private static String string(ContextView context, String key) {
-        if (!context.hasKey(key)) return null;
-        Object value = context.get(key);
+        Object value = context.getOrDefault(key, null);
+        if (value == null) return null;
         if (!(value instanceof String string)) throw new IllegalArgumentException("Expected String Reactor context: " + key);
         return string;
     }

@@ -93,15 +93,13 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
         int count = columns.size();
         BinaryPayloadCodec.Reader reader = BinaryPayloadCodec.reader(wire, offset, length, count);
         String[] values = new String[count];
-        boolean[] present = new boolean[count];
-        java.util.Arrays.fill(present, true);
         for (int i = 0; i < count; i++) {
             if (reader.isPresent(i)) {
                 values[i] = reader.readString(i);
             }
         }
         reader.finish();
-        return decoder.apply(new ProjectionRow(positions, values, present, null, 0));
+        return decoder.apply(new ProjectionRow(positions, values, null, null, 0));
     }
 
     @Override
@@ -129,15 +127,13 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
         int count = columns.size();
         BinaryPayloadCodec.StringReader reader = BinaryPayloadCodec.stringReader(encoded, count);
         String[] values = new String[count];
-        boolean[] present = new boolean[count];
-        java.util.Arrays.fill(present, true);
         for (int i = 0; i < count; i++) {
             if (reader.isPresent(i)) {
                 values[i] = reader.readString(i);
             }
         }
         reader.finish();
-        return decoder.apply(new ProjectionRow(positions, values, present, null, 0));
+        return decoder.apply(new ProjectionRow(positions, values, null, null, 0));
     }
 
     @Override

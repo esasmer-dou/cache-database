@@ -228,6 +228,16 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
 
     @Override public java.util.Optional<java.util.List<OrderedPayload>> orderedPayloadWindow(String indexKey,
             String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit) {
-        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, true);
+    }
+
+    @Override public java.util.Optional<java.util.List<OrderedPayload>> orderedPayloadWindow(String indexKey,
+            String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, includeTtl);
+    }
+
+    @Override public java.util.Optional<java.util.List<OrderedBinaryPayload>> orderedBinaryPayloadWindow(String indexKey,
+            String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return fetchOrderedBinaryPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, includeTtl);
     }
 }

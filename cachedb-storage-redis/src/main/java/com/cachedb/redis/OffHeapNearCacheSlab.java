@@ -41,11 +41,16 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
     private static final long EMPTY_HASH = 0L;
     private static final int MAX_KEY_BYTES = 4096;
     private static final int SCRATCH_BUF_SIZE = 4096;
-    private static final int VT_SCRATCH_SLOTS = 64;
+    private static final int VT_SCRATCH_SLOTS = Math.min(
+            1024, nextPowerOfTwo(Math.max(64, Runtime.getRuntime().availableProcessors() * 4)));
     private static final int VT_SCRATCH_MASK = VT_SCRATCH_SLOTS - 1;
     private static final int VT_SCRATCH_STRIDE_SHIFT = 4;
+    private static final int VT_SCRATCH_PROBES = 4;
+    private static final int MAX_CLOCK_PROMOTIONS_PER_PUT = 4;
     private static final java.lang.invoke.VarHandle LONG_LE =
             java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final java.lang.invoke.VarHandle BYTE_ARRAY =
+            java.lang.invoke.MethodHandles.arrayElementVarHandle(byte[].class);
 
     private static final class ReadScratchHolder {
         byte[] buf;
@@ -56,28 +61,28 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             ThreadLocal.withInitial(ReadScratchHolder::new);
     private static final java.util.concurrent.atomic.AtomicReferenceArray<byte[]> VT_READ_SCRATCH =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_SCRATCH_SLOTS << VT_SCRATCH_STRIDE_SHIFT);
-    private static final java.util.concurrent.atomic.AtomicLong VT_READ_SCRATCH_SEEDED =
-            new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLongArray VT_READ_SCRATCH_SEEDED =
+            new java.util.concurrent.atomic.AtomicLongArray((VT_SCRATCH_SLOTS + 63) >>> 6);
 
     @FunctionalInterface
     public interface OffHeapDecoder<R> {
         R decode(byte[] payload, int offset, int length, long version, boolean softExpired);
     }
 
-    private static int vtScratchStripe() {
+    private static int vtScratchBaseIndex() {
         long tid = Thread.currentThread().threadId();
-        return ((int) ((tid ^ (tid >>> 6)) & VT_SCRATCH_MASK)) << VT_SCRATCH_STRIDE_SHIFT;
+        return (int) ((tid ^ (tid >>> 7) ^ (tid >>> 13)) & VT_SCRATCH_MASK);
     }
 
-    private static byte[] trySeedVtScratch(int slot) {
-        int rawIdx = slot >>> VT_SCRATCH_STRIDE_SHIFT;
-        long bit = 1L << rawIdx;
-        long seen = VT_READ_SCRATCH_SEEDED.get();
+    private static byte[] trySeedVtScratch(int rawIdx) {
+        int wordIdx = rawIdx >>> 6;
+        long bit = 1L << (rawIdx & 63);
+        long seen = VT_READ_SCRATCH_SEEDED.get(wordIdx);
         while ((seen & bit) == 0L) {
-            if (VT_READ_SCRATCH_SEEDED.compareAndSet(seen, seen | bit)) {
+            if (VT_READ_SCRATCH_SEEDED.compareAndSet(wordIdx, seen, seen | bit)) {
                 return new byte[SCRATCH_BUF_SIZE];
             }
-            seen = VT_READ_SCRATCH_SEEDED.get();
+            seen = VT_READ_SCRATCH_SEEDED.get(wordIdx);
         }
         return null;
     }
@@ -272,8 +277,18 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             return;
         }
         byte[] keyBytes = encodeKey(id);
-        long hash64 = hash64(keyBytes);
-        stripeFor(hash64).invalidate(keyBytes, hash64);
+        long hash64 = hash64(keyBytes, 0, keyBytes.length);
+        stripeFor(hash64).invalidate(keyBytes, 0, keyBytes.length, hash64);
+    }
+
+    /** Zero-allocation invalidation directly from a raw UTF-8 byte slice (e.g. RESP tracking key). */
+    public void invalidateSlice(byte[] buf, int offset, int length) {
+        if (closed || buf == null || offset < 0 || length <= 0 || length > MAX_KEY_BYTES
+                || offset + length > buf.length) {
+            return;
+        }
+        long hash64 = hash64(buf, offset, length);
+        stripeFor(hash64).invalidate(buf, offset, length, hash64);
     }
 
     public void clear() {
@@ -355,11 +370,14 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
     }
 
     private static long hash64(byte[] key) {
-        long h = 0x9E3779B97F4A7C15L ^ (key.length * 0xBF58476D1CE4E5B9L);
+        return hash64(key, 0, key.length);
+    }
+
+    private static long hash64(byte[] key, int offset, int len) {
+        long h = 0x9E3779B97F4A7C15L ^ (len * 0xBF58476D1CE4E5B9L);
         int i = 0;
-        int len = key.length;
         for (; i + 8 <= len; i += 8) {
-            long k = (long) LONG_LE.get(key, i);
+            long k = (long) LONG_LE.get(key, offset + i);
             k *= 0xBF58476D1CE4E5B9L;
             k ^= k >>> 27;
             k *= 0x94D049BB133111EBL;
@@ -368,7 +386,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
         }
         long tail = 0L;
         for (int shift = 0; i < len; i++, shift += 8) {
-            tail |= ((long) key[i] & 0xFFL) << shift;
+            tail |= ((long) key[offset + i] & 0xFFL) << shift;
         }
         h ^= tail;
         h ^= h >>> 30;
@@ -404,6 +422,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
 
         private ByteBuffer indexBuf;
         private ByteBuffer slabBuf;
+        private final byte[] clockBits;
         private long headLogical;
         private long tailLogical;
         private long writeGen;
@@ -421,6 +440,13 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             this.maxSingleRecordBytes = slabCap >>> 1;
             this.indexBuf = ByteBuffer.allocateDirect(tableSlots * SLOT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
             this.slabBuf = ByteBuffer.allocateDirect(slabCap).order(ByteOrder.LITTLE_ENDIAN);
+            this.clockBits = new byte[tableSlots];
+        }
+
+        private void markAccessed(int slot) {
+            if ((byte) BYTE_ARRAY.getOpaque(clockBits, slot) == 0) {
+                BYTE_ARRAY.setOpaque(clockBits, slot, (byte) 1);
+            }
         }
 
         <R> R lookupDecodedAscii(String id, long hash64, long minVersion, long nowNanos, OffHeapDecoder<R> decoder) {
@@ -436,12 +462,17 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     scratch = h.buf;
                 }
             } else {
-                int s = vtScratchStripe();
-                byte[] p = VT_READ_SCRATCH.getOpaque(s) != null ? VT_READ_SCRATCH.getAndSet(s, null) : null;
-                if (p == null) p = trySeedVtScratch(s);
-                if (p != null) {
-                    vtSlot = s;
-                    scratch = p;
+                int base = vtScratchBaseIndex();
+                for (int probe = 0; probe < VT_SCRATCH_PROBES; probe++) {
+                    int rawIdx = (base + probe) & VT_SCRATCH_MASK;
+                    int s = rawIdx << VT_SCRATCH_STRIDE_SHIFT;
+                    byte[] p = VT_READ_SCRATCH.getOpaque(s) != null ? VT_READ_SCRATCH.getAndSet(s, null) : null;
+                    if (p == null) p = trySeedVtScratch(rawIdx);
+                    if (p != null) {
+                        vtSlot = s;
+                        scratch = p;
+                        break;
+                    }
                 }
             }
             try {
@@ -496,6 +527,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                                                 version = ver;
                                                 softExpiresAt = softExp;
                                                 hit = true;
+                                                markAccessed(slot);
                                             }
                                             break;
                                         }
@@ -547,6 +579,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                                             version = ver;
                                             softExpiresAt = softExp;
                                             hit = true;
+                                            markAccessed(slot);
                                             break;
                                         }
                                     }
@@ -644,6 +677,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                             if (payloadLen > 0) {
                                 slab.get(payloadOff, out, 0, payloadLen);
                             }
+                            markAccessed(slot);
                             return new LookupResult(out, expiresAt, softExpiresAt, version);
                         }
                     }
@@ -675,7 +709,38 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             return true;
         }
 
+        private boolean optimisticallyAbsent(long hash64) {
+            if (liveEntries == 0) {
+                return true;
+            }
+            long opt = lock.tryOptimisticRead();
+            if (opt == 0L) {
+                return false;
+            }
+            ByteBuffer idx = this.indexBuf;
+            if (idx == null || closed) {
+                return true;
+            }
+            int slot = (int) hash64 & tableMask;
+            int probes = 0;
+            while (probes < tableSlots) {
+                long h = idx.getLong(slot * SLOT_BYTES + OFF_HASH);
+                if (h == EMPTY_HASH) {
+                    return lock.validate(opt);
+                }
+                if (h == hash64) {
+                    return false;
+                }
+                slot = (slot + 1) & tableMask;
+                probes++;
+            }
+            return lock.validate(opt);
+        }
+
         void invalidateAscii(String id, long hash64) {
+            if (optimisticallyAbsent(hash64)) {
+                return;
+            }
             long stamp = lock.writeLock();
             try {
                 if (closed || indexBuf == null || slabBuf == null) {
@@ -788,6 +853,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                             if (payloadLen > 0) {
                                 slab.get(payloadOff, out, 0, payloadLen);
                             }
+                            markAccessed(slot);
                             return new LookupResult(out, expiresAt, softExpiresAt, version);
                         }
                     }
@@ -799,13 +865,17 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
         }
 
         private static boolean keysEqual(ByteBuffer slab, int offset, byte[] expected) {
-            int len = expected.length;
+            return keysEqualSlice(slab, offset, expected, 0, expected.length);
+        }
+
+        private static boolean keysEqualSlice(
+                ByteBuffer slab, int slabOff, byte[] expected, int expOff, int len) {
             int i = 0;
             for (; i + 8 <= len; i += 8) {
-                if (slab.getLong(offset + i) != (long) LONG_LE.get(expected, i)) return false;
+                if (slab.getLong(slabOff + i) != (long) LONG_LE.get(expected, expOff + i)) return false;
             }
             for (; i < len; i++) {
-                if (slab.get(offset + i) != expected[i]) return false;
+                if (slab.get(slabOff + i) != expected[expOff + i]) return false;
             }
             return true;
         }
@@ -839,20 +909,32 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     liveEntries--;
                     livePayloadBytes -= oldPayloadLen;
                 }
+                int clockPromotions = 0;
                 while (liveEntries >= maxEntries && tailLogical < headLogical) {
-                    evictOneFromTailLocked(evictions);
+                    if (evictOneFromTailLocked(evictions, clockPromotions < MAX_CLOCK_PROMOTIONS_PER_PUT)) {
+                        clockPromotions++;
+                    }
                 }
                 int headPhys = (int) (headLogical & slabMask);
                 int remainingAtEnd = slabCap - headPhys;
                 if (recordLen > remainingAtEnd) {
-                    ensureRingSpaceLocked(remainingAtEnd, evictions);
+                    clockPromotions = ensureRingSpaceLocked(remainingAtEnd, evictions, clockPromotions);
                     slabBuf.putInt(headPhys, -remainingAtEnd);
                     headLogical += remainingAtEnd;
                     headPhys = 0;
                 }
-                ensureRingSpaceLocked(recordLen, evictions);
+                ensureRingSpaceLocked(recordLen, evictions, clockPromotions);
                 while (liveEntries >= maxEntries && tailLogical < headLogical) {
-                    evictOneFromTailLocked(evictions);
+                    evictOneFromTailLocked(evictions, false);
+                }
+                headPhys = (int) (headLogical & slabMask);
+                if (recordLen > slabCap - headPhys) {
+                    int rem = slabCap - headPhys;
+                    ensureRingSpaceLocked(rem, evictions, MAX_CLOCK_PROMOTIONS_PER_PUT);
+                    slabBuf.putInt(headPhys, -rem);
+                    headLogical += rem;
+                    headPhys = 0;
+                    ensureRingSpaceLocked(recordLen, evictions, MAX_CLOCK_PROMOTIONS_PER_PUT);
                 }
                 int targetSlot = findEmptySlotLocked(hash64);
                 if (targetSlot < 0) {
@@ -892,6 +974,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 indexBuf.putLong(slotOff + OFF_VERSION, version);
                 indexBuf.putInt(slotOff + OFF_PHYS, headPhys);
                 indexBuf.putInt(slotOff + OFF_PAYLOAD_LEN, payload.length);
+                BYTE_ARRAY.setOpaque(clockBits, targetSlot, (byte) 0);
                 liveEntries++;
                 livePayloadBytes += payload.length;
                 return true;
@@ -918,7 +1001,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     return false;
                 }
                 // Check existing entry: enforce monotonic version guard and reclaim old table slot.
-                int existingSlot = findSlotLocked(keyBytes, hash64);
+                int existingSlot = findSlotLocked(keyBytes, 0, keyBytes.length, hash64);
                 if (existingSlot >= 0) {
                     long existingVer = indexBuf.getLong(existingSlot * SLOT_BYTES + OFF_VERSION);
                     if (existingVer > version) {
@@ -930,26 +1013,38 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     livePayloadBytes -= oldPayloadLen;
                 }
 
-                // Enforce maxEntries cap via FIFO ring-tail eviction before inserting.
+                // Enforce maxEntries cap via ring-tail eviction before inserting.
+                int clockPromotions = 0;
                 while (liveEntries >= maxEntries && tailLogical < headLogical) {
-                    evictOneFromTailLocked(evictions);
+                    if (evictOneFromTailLocked(evictions, clockPromotions < MAX_CLOCK_PROMOTIONS_PER_PUT)) {
+                        clockPromotions++;
+                    }
                 }
 
                 // Wrap ring cleanly if contiguous space at end of physical buffer is insufficient.
                 int headPhys = (int) (headLogical & slabMask);
                 int remainingAtEnd = slabCap - headPhys;
                 if (recordLen > remainingAtEnd) {
-                    ensureRingSpaceLocked(remainingAtEnd, evictions);
+                    clockPromotions = ensureRingSpaceLocked(remainingAtEnd, evictions, clockPromotions);
                     // Write negative sentinel length so tail evictor skips straight to offset 0.
                     slabBuf.putInt(headPhys, -remainingAtEnd);
                     headLogical += remainingAtEnd;
                     headPhys = 0;
                 }
 
-                ensureRingSpaceLocked(recordLen, evictions);
+                ensureRingSpaceLocked(recordLen, evictions, clockPromotions);
                 // Re-check maxEntries in case space check didn't evict enough slots
                 while (liveEntries >= maxEntries && tailLogical < headLogical) {
-                    evictOneFromTailLocked(evictions);
+                    evictOneFromTailLocked(evictions, false);
+                }
+                headPhys = (int) (headLogical & slabMask);
+                if (recordLen > slabCap - headPhys) {
+                    int rem = slabCap - headPhys;
+                    ensureRingSpaceLocked(rem, evictions, MAX_CLOCK_PROMOTIONS_PER_PUT);
+                    slabBuf.putInt(headPhys, -rem);
+                    headLogical += rem;
+                    headPhys = 0;
+                    ensureRingSpaceLocked(recordLen, evictions, MAX_CLOCK_PROMOTIONS_PER_PUT);
                 }
 
                 int targetSlot = findEmptySlotLocked(hash64);
@@ -980,6 +1075,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 indexBuf.putLong(slotOff + OFF_VERSION, version);
                 indexBuf.putInt(slotOff + OFF_PHYS, headPhys);
                 indexBuf.putInt(slotOff + OFF_PAYLOAD_LEN, payload.length);
+                BYTE_ARRAY.setOpaque(clockBits, targetSlot, (byte) 0);
 
                 liveEntries++;
                 livePayloadBytes += payload.length;
@@ -989,13 +1085,16 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             }
         }
 
-        void invalidate(byte[] keyBytes, long hash64) {
+        void invalidate(byte[] keyBytes, int offset, int length, long hash64) {
+            if (optimisticallyAbsent(hash64)) {
+                return;
+            }
             long stamp = lock.writeLock();
             try {
                 if (closed || indexBuf == null || slabBuf == null) {
                     return;
                 }
-                int slot = findSlotLocked(keyBytes, hash64);
+                int slot = findSlotLocked(keyBytes, offset, length, hash64);
                 if (slot >= 0) {
                     int oldPayloadLen = indexBuf.getInt(slot * SLOT_BYTES + OFF_PAYLOAD_LEN);
                     deleteSlotBackwardShiftLocked(slot);
@@ -1015,6 +1114,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 }
                 for (int s = 0; s < tableSlots; s++) {
                     indexBuf.putLong(s * SLOT_BYTES + OFF_HASH, EMPTY_HASH);
+                    clockBits[s] = 0;
                 }
                 headLogical = 0L;
                 tailLogical = 0L;
@@ -1038,23 +1138,28 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
             }
         }
 
-        private void ensureRingSpaceLocked(int neededBytes, LongAdder evictions) {
+        private int ensureRingSpaceLocked(int neededBytes, LongAdder evictions, int clockPromotions) {
             while ((headLogical + neededBytes) - tailLogical > slabCap && tailLogical < headLogical) {
-                evictOneFromTailLocked(evictions);
+                boolean allowSecondChance = clockPromotions < MAX_CLOCK_PROMOTIONS_PER_PUT;
+                if (evictOneFromTailLocked(evictions, allowSecondChance)) {
+                    clockPromotions++;
+                }
             }
+            return clockPromotions;
         }
 
-        private void evictOneFromTailLocked(LongAdder evictions) {
+        /** Returns {@code true} if the tail record received a CLOCK second-chance promotion instead of eviction. */
+        private boolean evictOneFromTailLocked(LongAdder evictions, boolean allowSecondChance) {
             int tailPhys = (int) (tailLogical & slabMask);
             int recLen = slabBuf.getInt(tailPhys);
             if (recLen < 0) {
                 tailLogical += (-recLen);
-                return;
+                return false;
             }
             if (recLen == 0) {
                 // Defensive guard against unexpected empty tail state.
                 tailLogical = headLogical;
-                return;
+                return false;
             }
             int slot = slabBuf.getInt(tailPhys + 4);
             long recGen = slabBuf.getLong(tailPhys + 16);
@@ -1062,6 +1167,33 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 int slotOff = slot * SLOT_BYTES;
                 if (indexBuf.getLong(slotOff + OFF_HASH) != EMPTY_HASH
                         && indexBuf.getLong(slotOff + OFF_GEN) == recGen) {
+                    if (allowSecondChance && (byte) BYTE_ARRAY.getOpaque(clockBits, slot) != 0) {
+                        int headPhys = (int) (headLogical & slabMask);
+                        boolean fitsWithoutWrap = recLen <= slabCap - headPhys;
+                        if (fitsWithoutWrap) {
+                            BYTE_ARRAY.setOpaque(clockBits, slot, (byte) 0);
+                            long newGen = ++writeGen;
+                            if (headPhys == tailPhys) {
+                                // Ring is full and record already sits at headPhys: logical O(1) zero-copy promotion.
+                                slabBuf.putLong(headPhys + 16, newGen);
+                            } else if ((headLogical - tailLogical) + recLen <= slabCap) {
+                                // Non-overlapping region: direct native-to-native bulk copy.
+                                slabBuf.put(headPhys, slabBuf, tailPhys, recLen);
+                                slabBuf.putLong(headPhys + 16, newGen);
+                            } else {
+                                // Partial overlap with tail region being vacated: stage through bounded array.
+                                byte[] staged = new byte[recLen];
+                                slabBuf.get(tailPhys, staged, 0, recLen);
+                                slabBuf.put(headPhys, staged, 0, recLen);
+                                slabBuf.putLong(headPhys + 16, newGen);
+                            }
+                            indexBuf.putLong(slotOff + OFF_GEN, newGen);
+                            indexBuf.putInt(slotOff + OFF_PHYS, headPhys);
+                            headLogical += recLen;
+                            tailLogical += recLen;
+                            return true;
+                        }
+                    }
                     int oldPayloadLen = indexBuf.getInt(slotOff + OFF_PAYLOAD_LEN);
                     deleteSlotBackwardShiftLocked(slot);
                     liveEntries--;
@@ -1070,9 +1202,10 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 }
             }
             tailLogical += recLen;
+            return false;
         }
 
-        private int findSlotLocked(byte[] keyBytes, long hash64) {
+        private int findSlotLocked(byte[] keyBytes, int offset, int length, long hash64) {
             int slot = (int) hash64 & tableMask;
             for (int probes = 0; probes < tableSlots; probes++) {
                 int slotOff = slot * SLOT_BYTES;
@@ -1083,8 +1216,8 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 if (h == hash64) {
                     int physOff = indexBuf.getInt(slotOff + OFF_PHYS);
                     int storedKeyLen = slabBuf.getInt(physOff + 8);
-                    if (storedKeyLen == keyBytes.length
-                            && keysEqual(slabBuf, physOff + RECORD_HEADER_BYTES, keyBytes)) {
+                    if (storedKeyLen == length
+                            && keysEqualSlice(slabBuf, physOff + RECORD_HEADER_BYTES, keyBytes, offset, length)) {
                         return slot;
                     }
                 }
@@ -1113,6 +1246,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                 long nextHash = indexBuf.getLong(probeOff + OFF_HASH);
                 if (nextHash == EMPTY_HASH) {
                     indexBuf.putLong(cur * SLOT_BYTES + OFF_HASH, EMPTY_HASH);
+                    BYTE_ARRAY.setOpaque(clockBits, cur, (byte) 0);
                     break;
                 }
                 int ideal = (int) nextHash & tableMask;
@@ -1126,6 +1260,7 @@ public final class OffHeapNearCacheSlab implements AutoCloseable {
                     int movedPhysOff = indexBuf.getInt(probeOff + OFF_PHYS);
                     indexBuf.putInt(curOff + OFF_PHYS, movedPhysOff);
                     indexBuf.putInt(curOff + OFF_PAYLOAD_LEN, indexBuf.getInt(probeOff + OFF_PAYLOAD_LEN));
+                    BYTE_ARRAY.setOpaque(clockBits, cur, (byte) BYTE_ARRAY.getOpaque(clockBits, probe));
                     // Keep ring-slab back-pointer synchronized with the shifted hash-table slot.
                     slabBuf.putInt(movedPhysOff + 4, cur);
                     cur = probe;

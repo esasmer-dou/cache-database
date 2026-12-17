@@ -10,6 +10,47 @@ import java.util.Objects;
 
 /** Kept off the decode-only initialization path. One UTF-8 encoder is shared across roots. */
 final class JsonArrayEncoding {
+    private static final int MAX_POOLED_SLOTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+    private static final int MAX_RETAINED_CAPACITY = 16_384;
+    private static final java.util.concurrent.atomic.AtomicReference<SingleEncodeSlot> SLOT_POOL =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicInteger SLOT_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static final class SingleEncodeSlot {
+        final BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(0, true);
+        JsonTokenWriter tokenWriter;
+        SingleEncodeSlot next;
+    }
+
+    private static SingleEncodeSlot borrowSlot() {
+        while (true) {
+            SingleEncodeSlot head = SLOT_POOL.get();
+            if (head == null) return new SingleEncodeSlot();
+            if (SLOT_POOL.compareAndSet(head, head.next)) {
+                SLOT_COUNT.decrementAndGet();
+                head.next = null;
+                return head;
+            }
+        }
+    }
+
+    private static void releaseSlot(SingleEncodeSlot slot) {
+        if (slot.bounded.sb.capacity() > MAX_RETAINED_CAPACITY) {
+            return;
+        }
+        slot.bounded.reset(0);
+        if (SLOT_COUNT.incrementAndGet() <= MAX_POOLED_SLOTS) {
+            while (true) {
+                SingleEncodeSlot head = SLOT_POOL.get();
+                slot.next = head;
+                if (SLOT_POOL.compareAndSet(head, slot)) return;
+            }
+        } else {
+            SLOT_COUNT.decrementAndGet();
+        }
+    }
+
     private JsonArrayEncoding() {}
 
     static <V> String encodeSingle(StreamingJsonCodec<V> codec, JsonCodecLimits limits, V value)
@@ -17,13 +58,24 @@ final class JsonArrayEncoding {
         Objects.requireNonNull(value, "value");
         if (codec instanceof GeneratedJsonWriter<?> direct) {
             // JsonTokenWriter already validates every Unicode surrogate before writing.
-            BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(limits.maxDocumentChars(), true);
-            @SuppressWarnings("unchecked")
-            GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
-            try (var writer = new JsonTokenWriter(bounded, limits)) {
+            SingleEncodeSlot slot = borrowSlot();
+            try {
+                slot.bounded.reset(limits.maxDocumentChars());
+                JsonTokenWriter writer = slot.tokenWriter;
+                if (writer == null || !writer.usesLimits(limits)) {
+                    writer = new JsonTokenWriter(slot.bounded, limits);
+                    slot.tokenWriter = writer;
+                } else {
+                    writer.reset();
+                }
+                @SuppressWarnings("unchecked")
+                GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
                 generated.writeValue(writer, value, limits);
+                writer.close();
+                return slot.bounded.finishString();
+            } finally {
+                releaseSlot(slot);
             }
-            return bounded.finishString();
         }
         BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(limits.maxDocumentChars(), false);
         JsonWriter writer = new DepthLimitedWriter(bounded, limits.maxDepth());
@@ -35,14 +87,20 @@ final class JsonArrayEncoding {
     }
 
     private static final class BoundedStringBuilderWriter extends Writer {
-        private final StringBuilder sb = new StringBuilder(128);
-        private final int maxChars;
+        private final StringBuilder sb = new StringBuilder(256);
+        private int maxChars;
         private final boolean prevalidatedSurrogates;
         private char highSurrogate;
 
         BoundedStringBuilderWriter(int maxChars, boolean prevalidatedSurrogates) {
             this.maxChars = maxChars;
             this.prevalidatedSurrogates = prevalidatedSurrogates;
+        }
+
+        void reset(int nextMaxChars) {
+            sb.setLength(0);
+            maxChars = nextMaxChars;
+            highSurrogate = 0;
         }
 
         private void account(int length) throws IOException {
@@ -156,7 +214,7 @@ final class JsonArrayEncoding {
             Runnable checkpoint) {
         Objects.requireNonNull(target, "target");
         Objects.requireNonNull(checkpoint, "checkpoint");
-        Writer utf8 = new JsonUtf8Writer(target);
+        JsonUtf8Writer utf8 = new JsonUtf8Writer(target);
         return new JsonArrayCodec.ArrayEncoder<>() {
             private boolean closed, failed;
             private long chars;
@@ -262,7 +320,8 @@ final class JsonArrayEncoding {
             public void close() throws IOException {
                 if (!closed) {
                     closed = true;
-                    if (!failed) utf8.flush();
+                    if (!failed) utf8.close();
+                    else utf8.releaseOnly();
                 }
             }
         };

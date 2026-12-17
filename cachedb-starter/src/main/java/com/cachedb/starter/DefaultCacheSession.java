@@ -168,6 +168,8 @@ public final class DefaultCacheSession implements CacheSession {
 
     private final ConcurrentHashMap<RepositoryKey, EntityRepository<?, ?>> repositories =
             new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, EntityRepository<?, ?>> defaultRepositories =
+            new ConcurrentHashMap<>();
 
     public DefaultCacheSession(
             JedisPooled foregroundJedis,
@@ -257,19 +259,26 @@ public final class DefaultCacheSession implements CacheSession {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public <T, ID> EntityRepository<T, ID> repository(
             EntityMetadata<T, ID> metadata, EntityCodec<T> codec) {
-        EntityBinding<T, ID> binding =
-                resolveBinding(metadata, codec, config.resourceLimits().defaultCachePolicy());
+        String entityName = java.util.Objects.requireNonNull(metadata, "metadata").entityName();
+        EntityRepository<?, ?> cached = defaultRepositories.get(entityName);
+        if (cached != null) {
+            return (EntityRepository<T, ID>) cached;
+        }
+        CachePolicy defaultPolicy = config.resourceLimits().defaultCachePolicy();
+        EntityBinding<T, ID> binding = resolveBinding(metadata, codec, defaultPolicy);
         CachePolicy resolvedCachePolicy =
-                binding.cachePolicy() == null
-                        ? config.resourceLimits().defaultCachePolicy()
-                        : binding.cachePolicy();
-        return repository(metadata, codec, resolvedCachePolicy);
+                binding.cachePolicy() == null ? defaultPolicy : binding.cachePolicy();
+        EntityRepository<T, ID> repo = repositoryInternal(metadata, codec, binding, resolvedCachePolicy);
+        if (binding.metadata() == metadata && binding.codec() == codec) {
+            defaultRepositories.putIfAbsent(entityName, repo);
+        }
+        return repo;
     }
 
     @Override
-    @SuppressWarnings("unchecked") // The registered entity and policy select this typed factory result.
     public <T, ID> EntityRepository<T, ID> repository(
             EntityMetadata<T, ID> metadata, EntityCodec<T> codec, CachePolicy cachePolicy) {
         CachePolicy defaultPolicy = config.resourceLimits().defaultCachePolicy();
@@ -279,6 +288,15 @@ public final class DefaultCacheSession implements CacheSession {
                 cachePolicy != null
                         ? cachePolicy
                         : (binding.cachePolicy() == null ? defaultPolicy : binding.cachePolicy());
+        return repositoryInternal(metadata, codec, binding, resolvedCachePolicy);
+    }
+
+    @SuppressWarnings("unchecked") // The registered entity and policy select this typed factory result.
+    private <T, ID> EntityRepository<T, ID> repositoryInternal(
+            EntityMetadata<T, ID> metadata,
+            EntityCodec<T> codec,
+            EntityBinding<T, ID> binding,
+            CachePolicy resolvedCachePolicy) {
         RepositoryKey repositoryKey = new RepositoryKey(metadata.entityName(), resolvedCachePolicy);
         var existing = repositories.get(repositoryKey);
         if (existing != null) return (EntityRepository<T, ID>) existing;

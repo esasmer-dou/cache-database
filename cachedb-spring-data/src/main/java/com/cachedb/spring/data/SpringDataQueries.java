@@ -41,9 +41,34 @@ public final class SpringDataQueries {
 
     public static QuerySpec bounded(QuerySpec query) {
         Objects.requireNonNull(query, "query");
-        var pending = new ArrayDeque<QueryNode>();
-        pending.add(query.rootGroup());
-        int nodes = 0; long bytes = 0;
+        QueryGroup root = query.rootGroup();
+        int nodes = 1;
+        // Fast path: unwrap single nested root group (e.g. QuerySpec.allOf(...)) without ArrayDeque.
+        while (root.nodes().size() == 1 && root.nodes().get(0) instanceof QueryGroup nested) {
+            if (++nodes > 4096) throw new IllegalArgumentException("Derived query exceeds 4096 predicate nodes");
+            root = nested;
+        }
+        List<QueryNode> children = root.nodes();
+        if (children.size() > 4096) throw new IllegalArgumentException("Derived query node budget exceeded");
+        long bytes = 0;
+        ArrayDeque<QueryNode> pending = null;
+        for (int i = 0; i < children.size(); i++) {
+            QueryNode child = children.get(i);
+            if (child instanceof QueryFilter filter) {
+                if (++nodes > 4096) throw new IllegalArgumentException("Derived query exceeds 4096 predicate nodes");
+                bytes += valueBytes(filter.value());
+                List<Object> vals = filter.values();
+                if (vals.size() > MAX_IN_VALUES) throw new IllegalArgumentException("IN supports at most 512 values");
+                for (int j = 0; j < vals.size(); j++) bytes += valueBytes(vals.get(j));
+                if (bytes > 16L * 1024 * 1024) throw new IllegalArgumentException("Derived query operand budget exceeds 16 MiB");
+            } else {
+                if (pending == null) pending = new ArrayDeque<>();
+                pending.add(child);
+            }
+        }
+        if (pending == null) {
+            return query;
+        }
         while (!pending.isEmpty()) {
             if (++nodes > 4096) throw new IllegalArgumentException("Derived query exceeds 4096 predicate nodes");
             var node = pending.removeFirst();
@@ -52,8 +77,9 @@ public final class SpringDataQueries {
                 pending.addAll(group.nodes());
             } else if (node instanceof QueryFilter filter) {
                 bytes += valueBytes(filter.value());
-                if (filter.values().size() > MAX_IN_VALUES) throw new IllegalArgumentException("IN supports at most 512 values");
-                for (Object value : filter.values()) bytes += valueBytes(value);
+                List<Object> vals = filter.values();
+                if (vals.size() > MAX_IN_VALUES) throw new IllegalArgumentException("IN supports at most 512 values");
+                for (int j = 0; j < vals.size(); j++) bytes += valueBytes(vals.get(j));
                 if (bytes > 16L * 1024 * 1024) throw new IllegalArgumentException("Derived query operand budget exceeds 16 MiB");
             } else throw new IllegalArgumentException("Unknown query node");
         }

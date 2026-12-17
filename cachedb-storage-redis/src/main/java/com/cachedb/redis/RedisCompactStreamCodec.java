@@ -47,15 +47,21 @@ final class RedisCompactStreamCodec {
 
     private static final class SchemaLayout {
         final String[] names;
+        final List<String> columnNamesList;
+        final Set<String> keySetView;
         final HashMap<String, Integer> indexByName;
 
         SchemaLayout(List<String> columns) {
             int n = columns.size();
             this.names = columns.toArray(String[]::new);
+            this.columnNamesList = List.copyOf(columns);
+            java.util.LinkedHashSet<String> orderedKeys = java.util.LinkedHashSet.newLinkedHashSet(n);
             this.indexByName = HashMap.newHashMap(n);
             for (int i = 0; i < n; i++) {
                 this.indexByName.put(names[i], i);
+                orderedKeys.add(names[i]);
             }
+            this.keySetView = java.util.Collections.unmodifiableSet(orderedKeys);
         }
     }
 
@@ -76,7 +82,8 @@ final class RedisCompactStreamCodec {
      * Compact array-backed column map for schema-ordinal ({@code ~SC2:}) decoded stream rows.
      * Avoids allocating a {@link LinkedHashMap} table + per-column {@code Node} wrappers per row.
      */
-    static final class OrdinalColumnMap extends AbstractMap<String, String> {
+    static final class OrdinalColumnMap extends AbstractMap<String, String>
+            implements com.reactor.cachedb.core.model.IndexedColumnMap {
         private final SchemaLayout layout;
         private final String[] values;
         private Map<String, String> extra;
@@ -84,6 +91,31 @@ final class RedisCompactStreamCodec {
         OrdinalColumnMap(SchemaLayout layout, String[] values) {
             this.layout = layout;
             this.values = values;
+        }
+
+        @Override
+        public List<String> columnNames() {
+            return extra == null ? layout.columnNamesList : List.copyOf(keySet());
+        }
+
+        @Override
+        public Object layoutToken() {
+            return extra == null ? layout : null;
+        }
+
+        @Override
+        public String valueAt(int ordinal) {
+            return values[ordinal];
+        }
+
+        @Override
+        public boolean hasExtraColumns() {
+            return extra != null;
+        }
+
+        @Override
+        public Set<String> keySet() {
+            return extra == null ? layout.keySetView : super.keySet();
         }
 
         @Override
@@ -363,11 +395,19 @@ final class RedisCompactStreamCodec {
                     operation.hasDependency() ? operation.dependencyId() : null,
                     operation.hasDependency() ? operation.dependencyVersion() : 0L,
                     operation.transactionGroupId());
-            for (int i = 0; i < schemaCols.size(); i++) {
-                String colName = schemaCols.get(i);
-                if (cols.containsKey(colName)) {
-                    String v = cols.get(colName);
+            if (cols instanceof OrdinalColumnMap ocm && !ocm.hasExtraColumns()
+                    && ocm.layout.columnNamesList.equals(schemaCols)) {
+                for (int i = 0, n = ocm.values.length; i < n; i++) {
+                    String v = ocm.values[i];
                     w.writeString(HEADER_FIELDS + i, v == null ? "__NULL__" : v);
+                }
+            } else {
+                for (int i = 0; i < schemaCols.size(); i++) {
+                    String colName = schemaCols.get(i);
+                    if (cols.containsKey(colName)) {
+                        String v = cols.get(colName);
+                        w.writeString(HEADER_FIELDS + i, v == null ? "__NULL__" : v);
+                    }
                 }
             }
             return PREFIX_ORDINAL + w.toString();
@@ -475,9 +515,17 @@ final class RedisCompactStreamCodec {
                 throw new IllegalStateException(
                         "Compact schema-ordinal stream decoding requires an EntityRegistry for " + entity);
             }
-            EntityBinding<?, ?> binding = registry.find(entity).orElseThrow(() ->
-                    new IllegalStateException("Unknown entity for compact stream payload: " + entity));
-            List<String> schemaCols = binding.metadata().columns();
+            final String lookupEntity = entity;
+            EntityBinding<?, ?> binding = registry.find(lookupEntity).orElseThrow(() ->
+                    new IllegalStateException("Unknown entity for compact stream payload: " + lookupEntity));
+            EntityMetadata<?, ?> meta = binding.metadata();
+            if (entity.equals(meta.entityName())) entity = meta.entityName();
+            if (table != null && table.equals(meta.tableName())) table = meta.tableName();
+            if (namespace != null && namespace.equals(meta.redisNamespace())) namespace = meta.redisNamespace();
+            if (idColumn != null && idColumn.equals(meta.idColumn())) idColumn = meta.idColumn();
+            if (versionColumn != null && versionColumn.equals(meta.versionColumn())) versionColumn = meta.versionColumn();
+            if (deletedColumn != null && deletedColumn.equals(meta.deletedColumn())) deletedColumn = meta.deletedColumn();
+            List<String> schemaCols = meta.columns();
             SchemaLayout layout = layoutFor(schemaCols);
             int colCount = layout.names.length;
             String[] values = new String[colCount];

@@ -19,32 +19,55 @@ local function cachedb_version_fail(generationKey,reason)
     error(reason)
 end
 local function cachedb_version_assert(generationKey,allocatorKey,counterKey,generation,runId)
-    if redis.call('HGET',generationKey,'generation')~=generation
-        or redis.call('HGET',allocatorKey,'generation')~=generation
-        or redis.call('HGET',allocatorKey,'control_epoch')~=redis.call('HGET',generationKey,'epoch')
-        or redis.call('HGET',allocatorKey,'run_id')~=runId
+    local gVals=redis.call('HMGET',generationKey,'generation','epoch')
+    local aVals=redis.call('HMGET',allocatorKey,'generation','control_epoch','run_id','floor','ceiling')
+    if gVals[1]~=generation
+        or aVals[1]~=generation
+        or aVals[2]~=gVals[2]
+        or aVals[3]~=runId
         or redis.call('HSTRLEN',allocatorKey,'inventory')~=64
         or redis.call('PTTL',allocatorKey)~=-1 or redis.call('PTTL',counterKey)~=-1 then
         cachedb_version_fail(generationKey,'CDB_VERSION_RECOVERY_REQUIRED')
     end
     local current=redis.call('GET',counterKey)
-    local floor=redis.call('HGET',allocatorKey,'floor')
-    local ceiling=redis.call('HGET',allocatorKey,'ceiling')
+    local floor=aVals[4]
+    local ceiling=aVals[5]
     if not cachedb_decimal(current) or not cachedb_decimal(floor) or not cachedb_decimal(ceiling)
         or cachedb_decimal_less(current,floor) or cachedb_decimal_less(ceiling,current) then
         cachedb_version_fail(generationKey,'CDB_VERSION_RECOVERY_REQUIRED')
     end
-    return current
+    return current,ceiling
 end
-local function cachedb_version_next(generationKey,allocatorKey,counterKey,generation,minimum,runId)
-    if redis.call('HGET',generationKey,'state')~='OPEN'
-        or redis.call('HGET',generationKey,'generation')~=generation then error('TENANT_GENERATION_REJECTED') end
-    local current=cachedb_version_assert(generationKey,allocatorKey,counterKey,generation,runId or cachedb_version_run_id())
+local function cachedb_version_next(generationKey,allocatorKey,counterKey,generation,minimum,runId,batchCtx)
+    local current,ceiling,memoEntry
+    if batchCtx and batchCtx.alloc then
+        local memoKey=generationKey..'\0'..allocatorKey..'\0'..counterKey..'\0'..generation
+        memoEntry=batchCtx.alloc[memoKey]
+        if memoEntry then
+            current,ceiling=memoEntry.current,memoEntry.ceiling
+        else
+            local gVals=redis.call('HMGET',generationKey,'state','generation')
+            if gVals[1]~='OPEN' or gVals[2]~=generation then error('TENANT_GENERATION_REJECTED') end
+            local resolvedRun=runId or batchCtx.runId
+            if not resolvedRun then
+                resolvedRun=cachedb_version_run_id()
+                batchCtx.runId=resolvedRun
+            end
+            current,ceiling=cachedb_version_assert(generationKey,allocatorKey,counterKey,generation,resolvedRun)
+            memoEntry={current=current,ceiling=ceiling}
+            batchCtx.alloc[memoKey]=memoEntry
+        end
+    else
+        local gVals=redis.call('HMGET',generationKey,'state','generation')
+        if gVals[1]~='OPEN' or gVals[2]~=generation then error('TENANT_GENERATION_REJECTED') end
+        current,ceiling=cachedb_version_assert(generationKey,allocatorKey,counterKey,generation,runId or cachedb_version_run_id())
+    end
     if not cachedb_decimal(minimum) or cachedb_decimal_less(current,minimum) then
         cachedb_version_fail(generationKey,'CDB_VERSION_HIGHWATER_MISMATCH')
     end
-    local ceiling=redis.call('HGET',allocatorKey,'ceiling')
     if not cachedb_decimal_less(current,ceiling) then error('CDB_VERSION_RANGE_EXHAUSTED') end
-    redis.call('INCR',counterKey)
-    return redis.call('GET',counterKey)
+    local nextVer=redis.call('INCR',counterKey)
+    local nextText=nextVer<100000000000000 and tostring(nextVer) or redis.call('GET',counterKey)
+    if memoEntry then memoEntry.current=nextText end
+    return nextText
 end

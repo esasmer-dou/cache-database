@@ -66,6 +66,16 @@ public interface EntityRegistry {
     Optional<EntityProjectionBinding<?, ?, ?>> findProjection(String entityName, String projectionName);
     Collection<EntityProjectionBinding<?, ?, ?>> projections(String entityName);
     Collection<EntityBinding<?, ?>> all();
+    /** Optional O(1) hint indicating whether any registered entity uses field-level encryption. */
+    default boolean hasEncryptedEntities() {
+        for (EntityBinding<?, ?> binding : all()) {
+            if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(binding.metadata())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Administrative opt-in bindings; custom registries must preserve the explicit 10000 bound. */
     default Collection<EntityBinding<?,?>> tenantProtectedBindings(){
         var result=new java.util.ArrayList<EntityBinding<?,?>>();int examined=0;

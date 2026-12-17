@@ -4,13 +4,14 @@
 
 Yayımlanan tüm CacheDB paketlerine kimlik doğrulaması gerektirmeyen genel Maven deposundan (`https://esasmer-dou.github.io/cache-database/maven2`) ve [GitHub Sürümleri](https://github.com/esasmer-dou/cache-database/releases) sayfasındaki dağıtım arşivlerinden ulaşabilirsiniz.
 
-- **Java 21+ uygulamaları:** **`0.19.x`** sürüm hattını kullanın (güncel sürüm: **[0.19.8](releases/v0.19.8.md)**). Ayrıntılar için [0.19 Geçiş Rehberi](upgrading-to-0.19.md) sayfasına bakın.
+- **Java 21+ uygulamaları:** **`0.19.x`** sürüm hattını kullanın (güncel sürüm: **[0.19.9](releases/v0.19.9.md)**). Ayrıntılar için [0.19 Geçiş Rehberi](upgrading-to-0.19.md) sayfasına bakın.
 - **Java 17 uygulamaları:** `0.18.x` bakım hattındaki **[0.18.1](releases/v0.18.1.md)** sürümünü kullanın.
 
 ## Sürümler
 
 | Sürüm | Tarih | Java | Öne Çıkanlar |
 | --- | --- | --- | --- |
+| **[0.19.9](releases/v0.19.9.md)** | 2026-12-17 | 21+ | CLOCK off-heap tahliyesi ve tahsissiz izleme (2,0–2,6×), tek-RTT indeksli AND/OR sorguları ve 44,7× top-K sıralama, sıfır-kopya Lua toplu yazma (-%99,6 kabul), tek-RTT write-behind tamamlama ve Oracle/SQL Server yazımları, tek operatörlü Reactor (1,5–2,3×) ve daha hafif Spring/JSON/şifreleme/snapshot |
 | **[0.19.8](releases/v0.19.8.md)** | 2026-12-16 | 21+ | Daha hızlı off-heap L1 ve ikili okumalar (2,1–3,2×), 2-RTT toplu yazma, varsayılan kompakt stream (-%59 RAM), tek-RTT Oracle/SQL Server yazımları, kilitsiz Spring/Micrometer (-%71 Spring Cache heap) ve daha hızlı JSON/şifreleme/snapshot |
 | **[0.19.7](releases/v0.19.7.md)** | 2026-12-14 | 21+ | Daha hızlı ikili projection'lar (6,7×, -%87 heap), havuzlu sıkıştırma/şifreleme, fark tabanlı metin indeksleri (-%83 komut), eşzamanlı çok kiracılı yazma (2,0×), 5–25 ms L1 eşitleme ve toplu Cluster/SQL yazımları |
 | **[0.19.6](releases/v0.19.6.md)** | 2026-12-13 | 21+ | Kompakt write-behind kuyrukları (-%38–53 Redis RAM), tek-RTT Cluster toplu tamamlama, asenkron sorgu istatistiği, sınırlı aralık taraması (-%99 öğe), toplu asenkron/sayfa okumaları ve hızlı SQL/warm-up |

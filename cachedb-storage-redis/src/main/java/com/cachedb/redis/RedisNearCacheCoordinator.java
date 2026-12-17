@@ -110,6 +110,11 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         if (!refreshing.add(key)) { refreshBudget.release(); return; }
         var work = new RefreshTask(key, task);
         try {
+            ExecutorService existing = this.refreshes;
+            if (existing != null && !closed) {
+                existing.execute(work);
+                return;
+            }
             lifecycleLock.lock();
             try {
                 if (closed) { work.release(); return; }
@@ -254,6 +259,8 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         private final Segment[] segments;
         private final AtomicLong epoch = new AtomicLong();
         private final AtomicLong clearEpoch = new AtomicLong();
+        private volatile boolean legacyEpochObserved;
+        private volatile boolean heapPopulated;
         private volatile OffHeapNearCacheSlab offHeapSlab;
 
         public Store attachOffHeap(com.reactor.cachedb.core.cache.OffHeapNearCacheConfig config) {
@@ -319,7 +326,8 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         }
         private final int segmentMask;
         private Segment segment(String id) { return segments[id.hashCode() & segmentMask]; }
-        public long epoch() { return epoch.get(); }
+        boolean hasHeapEntries() { return heapPopulated; }
+        public long epoch() { legacyEpochObserved = true; return epoch.get(); }
         public record Stamp(long clearEpoch, long segmentEpoch) {}
         public Stamp capture(String id) {
             if (id == null || id.length() > 4096) throw new IllegalArgumentException("Invalid near-cache identity");
@@ -428,6 +436,7 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 segment.entries.put(id, inserted);
                 segment.linkTail(inserted);
                 segment.bytes += bytes;
+                if (!heapPopulated) heapPopulated = true;
             } finally {
                 segment.lock.unlock();
             }
@@ -438,7 +447,9 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             }
         }
         public void invalidate(String id) {
-            epoch.incrementAndGet();
+            if (legacyEpochObserved) {
+                epoch.incrementAndGet();
+            }
             OffHeapNearCacheSlab slab = this.offHeapSlab;
             if (slab != null) {
                 slab.invalidate(id);
@@ -452,9 +463,62 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 segment.lock.unlock();
             }
         }
+        void invalidateUtf8(byte[] buf, int offset, int length) {
+            if (legacyEpochObserved) {
+                epoch.incrementAndGet();
+            }
+            OffHeapNearCacheSlab slab = this.offHeapSlab;
+            if (slab != null) {
+                slab.invalidateSlice(buf, offset, length);
+            }
+            int hash = 0;
+            boolean ascii = true;
+            for (int i = offset, end = offset + length; i < end; i++) {
+                int b = buf[i];
+                if (b < 0) {
+                    ascii = false;
+                    break;
+                }
+                hash = 31 * hash + b;
+            }
+            if (ascii) {
+                var segment = segments[hash & segmentMask];
+                if (!heapPopulated || segment.entries.isEmpty()) {
+                    segment.lock.lock();
+                    try {
+                        segment.epoch++;
+                        if (!segment.entries.isEmpty()) {
+                            segment.removeLocked(new String(buf, offset, length, StandardCharsets.ISO_8859_1));
+                        }
+                    } finally {
+                        segment.lock.unlock();
+                    }
+                    return;
+                }
+                String id = new String(buf, offset, length, StandardCharsets.ISO_8859_1);
+                segment.lock.lock();
+                try {
+                    segment.epoch++;
+                    segment.removeLocked(id);
+                } finally {
+                    segment.lock.unlock();
+                }
+                return;
+            }
+            String id = new String(buf, offset, length, StandardCharsets.UTF_8);
+            var segment = segment(id);
+            segment.lock.lock();
+            try {
+                segment.epoch++;
+                segment.removeLocked(id);
+            } finally {
+                segment.lock.unlock();
+            }
+        }
         public void clear() {
             clearEpoch.incrementAndGet();
             epoch.incrementAndGet();
+            heapPopulated = false;
             OffHeapNearCacheSlab slab = this.offHeapSlab;
             if (slab != null) {
                 slab.clear();

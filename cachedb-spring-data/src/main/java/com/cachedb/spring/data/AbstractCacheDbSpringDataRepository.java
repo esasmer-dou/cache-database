@@ -19,6 +19,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
     private final EntityMetadata<T, ID> metadata;
     private final EntityCodec<T> codec;
     private final Map<String, String> properties;
+    private final List<QuerySort> defaultIdSort;
+    private final boolean protectedEntity;
 
     protected AbstractCacheDbSpringDataRepository(CacheSession session, EntityMetadata<T, ID> metadata,
             EntityCodec<T> codec, Map<String, String> properties) {
@@ -27,6 +29,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         this.codec = runtimeCodec(session, metadata, codec);
         if (properties.size() > 256) throw new IllegalArgumentException("At most 256 Spring Data properties");
         this.properties = Map.copyOf(properties);
+        this.defaultIdSort = List.of(QuerySort.asc(metadata.idColumn()));
+        this.protectedEntity = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata);
         this.delegate = session.repository(metadata, this.codec);
     }
 
@@ -125,7 +129,7 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         throw new RepositoryCapabilityUnavailableException(RepositoryCapability.BULK_DELETE, delegate.getClass());
     }
 
-    @Override public final void deleteAll() { deleteMatching(QuerySpec.allOf()); }
+    @Override public final void deleteAll() { deleteMatchingCount(QuerySpec.allOf()); }
 
     protected final long countMatching(QuerySpec query) { scope(); return delegate.count(checked(query)); }
     protected final boolean existsMatching(QuerySpec query) {
@@ -143,6 +147,21 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         for (T row : rows) ids.add(id(row));
         deleteIds(ids);
         return rows;
+    }
+
+    protected final long deleteMatchingCount(QuerySpec query) {
+        scope();
+        int limit = completeSelectionLimit(MAX_DELETE + 1, "Derived delete");
+        var rows = read(checked(ordered(query, Sort.unsorted()).limitTo(limit)));
+        if (rows.size() >= limit)
+            throw new IllegalStateException("Derived delete reached its complete-selection capacity (" + limit
+                    + "); the whole match set is unproven. No deletes were attempted; use explicit known IDs or a bounded administrative job");
+        int count = rows.size();
+        if (count == 0) return 0L;
+        var ids = new ArrayList<ID>(count);
+        for (int i = 0; i < count; i++) ids.add(id(rows.get(i)));
+        deleteIds(ids);
+        return count;
     }
 
     protected final T single(QuerySpec query, Sort sort, boolean first) {
@@ -199,16 +218,20 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         if (stable.size() > 16) throw new IllegalArgumentException("Window supports at most 16 sort fields");
         String tenant = TenantAccess.active(metadata);
         String scope = tenant == null ? (com.reactor.cachedb.core.tenant.CacheTenantContext.isAdministrative() ? "administrative" : "global") : "tenant:" + tenant;
-        String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
-        // Compute uncached fingerprint once: prevents per-parameter queries from thrashing
-        // WindowCursor.CONTRACT_FINGERPRINT_CACHE and eliminates double SHA-256 hashing.
-        String expectedFp = WindowCursor.contractFingerprintUncached(expected);
+        boolean eagerFingerprint = !keyset.isInitial() || protectedEntity || codec.encryptedMapping();
+        String eagerFp = null;
+        if (eagerFingerprint) {
+            String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
+            // Compute uncached fingerprint once: prevents per-parameter queries from thrashing
+            // WindowCursor.CONTRACT_FINGERPRINT_CACHE and eliminates double SHA-256 hashing.
+            eagerFp = WindowCursor.contractFingerprintUncached(expected);
+        }
         Map<String, Object> decodedCursor = null;
         if (!keyset.isInitial()) {
             Object token = keyset.getKeys().get(CURSOR);
             if (!(token instanceof String text) || keyset.getKeys().size() != 1)
                 throw new IllegalArgumentException("Use the keyset position returned by this CacheDB Window");
-            var values = WindowCursor.decodeWithFingerprint(text, expectedFp);
+            var values = WindowCursor.decodeWithFingerprint(text, eagerFp);
             if (values.size() != stable.size()) {
                 throw new IllegalArgumentException("Cursor sort fields differ");
             }
@@ -236,12 +259,26 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         var keysetQuery = KeysetPagination.applyDecoded(base, size, scanSorts, decodedCursor);
         var raw = read(decodedCursor == null ? keysetQuery : checked(keysetQuery));
         boolean more = raw.size() > size;
-        var content = new ArrayList<T>(raw.subList(0, Math.min(size, raw.size())));
-        if (keyset.scrollsBackward()) Collections.reverse(content);
+        int take = Math.min(size, raw.size());
+        List<T> immutableContent;
+        if (take == 0) {
+            immutableContent = List.of();
+        } else if (keyset.scrollsBackward()) {
+            @SuppressWarnings("unchecked")
+            T[] reversedArr = (T[]) new Object[take];
+            for (int i = 0; i < take; i++) {
+                reversedArr[i] = raw.get(take - 1 - i);
+            }
+            immutableContent = List.of(reversedArr);
+        } else {
+            immutableContent = List.copyOf(take == raw.size() ? raw : raw.subList(0, take));
+        }
         long estimatedBytes = 0;
-        for (T row : content) {
+        for (int i = 0; i < take; i++) {
+            T row = immutableContent.get(i);
             long rowBytes = 64L;
-            for (var order : stable) {
+            for (int s = 0; s < stable.size(); s++) {
+                var order = stable.get(s);
                 Object value = codec.entityColumnValue(row, order.column());
                 if (value == null) throw new IllegalStateException("Null keyset value: " + order.column());
                 if (!(value instanceof String || value instanceof Integer || value instanceof Long
@@ -251,25 +288,32 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
                         || value instanceof java.time.LocalDateTime || value instanceof java.time.OffsetDateTime
                         || value instanceof java.util.UUID))
                     throw new IllegalArgumentException("Sort value is not reversibly supported by WindowCursor: " + order.column());
-                rowBytes += order.column().length() + (value instanceof String s ? s.length() * 2L : 32L);
+                rowBytes += order.column().length() + (value instanceof String str ? str.length() * 2L : 32L);
             }
             estimatedBytes += 2L * ((rowBytes * 4L + 2L) / 3L);
             if (estimatedBytes > 16L * 1024 * 1024) throw new IllegalStateException("Window position budget exceeds 16 MiB");
         }
-        List<T> immutableContent = List.copyOf(content);
-        ScrollPosition[] lazyPositions = new ScrollPosition[immutableContent.size()];
+        ScrollPosition[] lazyPositions = new ScrollPosition[take];
+        String[] fpHolder = { eagerFp };
         ScrollPosition.Direction direction = keyset.getDirection();
         return Window.from(immutableContent, index -> {
             ScrollPosition cached = lazyPositions[index];
             if (cached != null) {
                 return cached;
             }
+            String fp = fpHolder[0];
+            if (fp == null) {
+                String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
+                fp = WindowCursor.contractFingerprintUncached(expected);
+                fpHolder[0] = fp;
+            }
             T row = immutableContent.get(index);
             var values = LinkedHashMap.<String, Object>newLinkedHashMap(stable.size());
-            for (var order : stable) {
+            for (int s = 0; s < stable.size(); s++) {
+                var order = stable.get(s);
                 values.put(order.column(), codec.entityColumnValue(row, order.column()));
             }
-            String token = WindowCursor.encodeWithFingerprint(values, expectedFp);
+            String token = WindowCursor.encodeWithFingerprint(values, fp);
             ScrollPosition built = ScrollPosition.of(Map.of(CURSOR, token), direction);
             lazyPositions[index] = built;
             return built;
@@ -336,19 +380,47 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
     }
 
     private QuerySpec ordered(QuerySpec query, Sort dynamic) {
-        var orders = new LinkedHashMap<String, QuerySortDirection>();
-        for (var order : query.sorts()) addSort(orders, order.column(), order.direction());
-        if (dynamic != null) for (var order : dynamic) {
+        boolean hasDynamic = dynamic != null && dynamic.isSorted();
+        List<QuerySort> existing = query.sorts();
+        String idCol = metadata.idColumn();
+        if (!hasDynamic) {
+            if (existing.isEmpty()) {
+                return query.orderBy(defaultIdSort).withQueryTimeoutSeconds(30);
+            }
+            int size = existing.size();
+            if (size <= 16 && isValidUniqueOrderWithId(existing, idCol)) {
+                return query.queryTimeoutSeconds() == 30 ? query : query.withQueryTimeoutSeconds(30);
+            }
+        }
+        var orders = LinkedHashMap.<String, QuerySortDirection>newLinkedHashMap(Math.max(4, existing.size() + 2));
+        for (int i = 0; i < existing.size(); i++) {
+            var order = existing.get(i);
+            addSort(orders, order.column(), order.direction());
+        }
+        if (hasDynamic) for (var order : dynamic) {
             if (order.isIgnoreCase() || order.getNullHandling() != Sort.NullHandling.NATIVE)
                 throw new IllegalArgumentException("IgnoreCase and explicit null ordering are not supported");
             String column = properties.get(order.getProperty());
             if (column == null) throw new IllegalArgumentException("Unknown Spring Data sort property");
             addSort(orders, column, order.isAscending() ? QuerySortDirection.ASC : QuerySortDirection.DESC);
         }
-        if (!orders.containsKey(metadata.idColumn())) addSort(orders, metadata.idColumn(), QuerySortDirection.ASC);
+        if (!orders.containsKey(idCol)) addSort(orders, idCol, QuerySortDirection.ASC);
         var builder = QuerySpec.builder().node(query.rootGroup()).queryTimeoutSeconds(30);
         orders.forEach((column, direction) -> builder.sort(new QuerySort(column, direction)));
         return builder.build();
+    }
+
+    private static boolean isValidUniqueOrderWithId(List<QuerySort> sorts, String idCol) {
+        int n = sorts.size();
+        boolean hasId = false;
+        for (int i = 0; i < n; i++) {
+            String col = sorts.get(i).column();
+            if (idCol.equals(col)) hasId = true;
+            for (int j = i + 1; j < n; j++) {
+                if (col.equals(sorts.get(j).column())) return false;
+            }
+        }
+        return hasId;
     }
 
     private void addSort(Map<String, QuerySortDirection> orders, String column, QuerySortDirection direction) {
@@ -359,7 +431,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
 
     private QuerySpec checked(QuerySpec query) {
         com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateQuery(metadata, query);
-        return SpringDataQueries.bounded(query.withQueryTimeoutSeconds(30));
+        QuerySpec bounded = SpringDataQueries.bounded(query);
+        return bounded.queryTimeoutSeconds() == 30 ? bounded : bounded.withQueryTimeoutSeconds(30);
     }
 
     private static <V> List<V> copy(Iterable<? extends V> input, int max) {

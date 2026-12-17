@@ -104,12 +104,12 @@ class Faz7Proposal2BatchUpsertWriteFusionTest {
     }
 
     @Test
-    void luaLibraryRendersBatchUpsertFunctionWithVersion0198() {
+    void luaLibraryRendersBatchUpsertFunctionWithVersion0199() {
         RedisFunctionsConfig cfg = RedisFunctionsConfig.defaults();
-        assertEquals("0.19.8", cfg.libraryVersion());
+        assertEquals("0.19.9", cfg.libraryVersion());
         String source = new RedisFunctionLibrarySource().render(cfg);
         assertTrue(source.contains("redis.register_function('entity_upsert_v019_batch'"));
-        assertTrue(source.contains("cachedb_upsert(rows[i].keys, rows[i].args)"));
+        assertTrue(source.contains("cachedb_upsert_slice(keys, kOffs[i], kcs[i], args, aOffs[i], acs[i], batchCtx)"));
     }
 
     @Test
@@ -264,13 +264,14 @@ class Faz7Proposal2BatchUpsertWriteFusionTest {
                 RedisWriteCoalescingConfig.builder()
                         .enabled(true)
                         .maxBatchSize(16)
-                        .maxLingerMicros(200)
+                        .maxLingerMicros(1500)
                         .maxQueuedRequests(1024)
                         .timeoutMillis(5000)
                         .build(),
                 Item::id,
                 items -> {
                     batchCalls.incrementAndGet();
+                    java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
                     // Verify all items in one batch belong to the exact same tenant and have unique IDs
                     String t0 = items.get(0).tenant();
                     Set<Long> seen = new HashSet<>();

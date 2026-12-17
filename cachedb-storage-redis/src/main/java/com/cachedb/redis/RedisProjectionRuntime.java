@@ -142,10 +142,12 @@ final class RedisProjectionRuntime<P, ID> {
         long ttlSeconds = cachePolicy.entityTtlSeconds();
         int effectiveTtlSeconds =
                 ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
+        boolean prefetchMeta = queryIndexManager.canPrefetchPriorMeta() && jedis.supportsBatchUpsertPipeline();
+        redis.clients.jedis.Response<java.util.Map<String, String>> metaResp = null;
         if (useBinaryWire()) {
-            byte[] keyBytes = payloadKey.getBytes(StandardCharsets.UTF_8);
+            byte[] keyBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(payloadKey);
             byte[] wireBytes = codec.toWireBytes(projection);
-            byte[] tombstoneBytes = tombstoneKey.getBytes(StandardCharsets.UTF_8);
+            byte[] tombstoneBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstoneKey);
             try (AbstractPipeline pipeline = jedis.pipeline()) {
                 if (effectiveTtlSeconds > 0) {
                     pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
@@ -153,6 +155,9 @@ final class RedisProjectionRuntime<P, ID> {
                     pipeline.set(keyBytes, wireBytes);
                 }
                 pipeline.del(tombstoneBytes);
+                if (prefetchMeta) {
+                    metaResp = pipeline.hgetAll(keyStrategy.indexMetaKey(metadata.redisNamespace(), id));
+                }
                 pipeline.sync();
             }
         } else {
@@ -164,10 +169,25 @@ final class RedisProjectionRuntime<P, ID> {
                     pipeline.set(payloadKey, encoded);
                 }
                 pipeline.del(tombstoneKey);
+                if (prefetchMeta) {
+                    metaResp = pipeline.hgetAll(keyStrategy.indexMetaKey(metadata.redisNamespace(), id));
+                }
                 pipeline.sync();
             }
         }
-        queryIndexManager.reindex(projection);
+        if (metaResp != null) {
+            java.util.Map<String, Object> cols =
+                    com.reactor.cachedb.core.model.DirectEntityColumnMap.viewOrColumns(projection, metadata, codec);
+            java.util.HashMap<ID, java.util.Map<String, String>> prior = new java.util.HashMap<>(2);
+            prior.put(id, metaResp.get());
+            queryIndexManager.withCompositeMutation(() -> {
+                queryIndexManager.reindexBatchWithPriorMeta(
+                        java.util.Map.of(id, projection), java.util.Map.of(id, cols), prior, null);
+                return null;
+            });
+        } else {
+            queryIndexManager.reindex(projection);
+        }
         invalidateQueryCache();
     }
 
@@ -189,19 +209,28 @@ final class RedisProjectionRuntime<P, ID> {
         int effectiveTtlSeconds =
                 ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
         boolean binary = useBinaryWire();
+        boolean prefetchMeta = queryIndexManager.canPrefetchPriorMeta()
+                && jedis.supportsBatchUpsertPipeline()
+                && candidates.size() <= 10_000;
+        java.util.LinkedHashMap<ID, P> unique = prefetchMeta ? java.util.LinkedHashMap.newLinkedHashMap(candidates.size()) : null;
+        java.util.LinkedHashMap<ID, java.util.Map<String, Object>> colsById =
+                prefetchMeta ? java.util.LinkedHashMap.newLinkedHashMap(candidates.size()) : null;
+        java.util.LinkedHashMap<ID, redis.clients.jedis.Response<java.util.Map<String, String>>> metaResps =
+                prefetchMeta ? java.util.LinkedHashMap.newLinkedHashMap(candidates.size()) : null;
+        String ns = metadata.redisNamespace();
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (P projection : candidates) {
                 ID id = metadata.idAccessor().apply(projection);
                 String payloadKey = payloadKey(id);
                 if (binary) {
-                    byte[] keyBytes = payloadKey.getBytes(StandardCharsets.UTF_8);
+                    byte[] keyBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(payloadKey);
                     byte[] wireBytes = codec.toWireBytes(projection);
                     if (effectiveTtlSeconds > 0) {
                         pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
                     } else {
                         pipeline.set(keyBytes, wireBytes);
                     }
-                    pipeline.del(tombstoneKey(id).getBytes(StandardCharsets.UTF_8));
+                    pipeline.del(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstoneKey(id)));
                 } else {
                     String encoded = codec.toRedisValue(projection);
                     if (effectiveTtlSeconds > 0) {
@@ -211,10 +240,26 @@ final class RedisProjectionRuntime<P, ID> {
                     }
                     pipeline.del(tombstoneKey(id));
                 }
+                if (prefetchMeta) {
+                    unique.put(id, projection);
+                    colsById.put(id, com.reactor.cachedb.core.model.DirectEntityColumnMap.viewOrColumns(projection, metadata, codec));
+                    metaResps.computeIfAbsent(id, k -> pipeline.hgetAll(keyStrategy.indexMetaKey(ns, k)));
+                }
             }
             pipeline.sync();
         }
-        queryIndexManager.reindexBatch(candidates);
+        if (prefetchMeta) {
+            java.util.HashMap<ID, java.util.Map<String, String>> priorMap = java.util.HashMap.newHashMap(unique.size());
+            for (var entry : metaResps.entrySet()) {
+                priorMap.put(entry.getKey(), entry.getValue().get());
+            }
+            queryIndexManager.withCompositeMutation(() -> {
+                queryIndexManager.reindexBatchWithPriorMeta(unique, colsById, priorMap, null);
+                return null;
+            });
+        } else {
+            queryIndexManager.reindexBatch(candidates);
+        }
         invalidateQueryCache();
     }
 
@@ -236,19 +281,23 @@ final class RedisProjectionRuntime<P, ID> {
         int effectiveTtlSeconds =
                 ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
         boolean binary = useBinaryWire();
+        boolean prefetchMeta = queryIndexManager.canPrefetchPriorMeta() && jedis.supportsBatchUpsertPipeline();
+        ArrayList<redis.clients.jedis.Response<java.util.Map<String, String>>> metaResps =
+                prefetchMeta ? new ArrayList<>(candidates.size()) : null;
+        String ns = metadata.redisNamespace();
         try (AbstractPipeline pipeline = jedis.pipeline()) {
             for (P projection : candidates) {
                 ID id = metadata.idAccessor().apply(projection);
                 String payloadKey = payloadKey(id);
                 if (binary) {
-                    byte[] keyBytes = payloadKey.getBytes(StandardCharsets.UTF_8);
+                    byte[] keyBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(payloadKey);
                     byte[] wireBytes = codec.toWireBytes(projection);
                     if (effectiveTtlSeconds > 0) {
                         pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
                     } else {
                         pipeline.set(keyBytes, wireBytes);
                     }
-                    pipeline.del(tombstoneKey(id).getBytes(StandardCharsets.UTF_8));
+                    pipeline.del(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstoneKey(id)));
                 } else {
                     String encoded = codec.toRedisValue(projection);
                     if (effectiveTtlSeconds > 0) {
@@ -258,10 +307,24 @@ final class RedisProjectionRuntime<P, ID> {
                     }
                     pipeline.del(tombstoneKey(id));
                 }
+                if (prefetchMeta) {
+                    metaResps.add(pipeline.hgetAll(keyStrategy.indexMetaKey(ns, id)));
+                }
             }
             pipeline.sync();
         }
-        queryIndexManager.reindexProjectionWarmBatch(candidates);
+        if (prefetchMeta) {
+            ArrayList<java.util.Map<String, String>> priors = new ArrayList<>(candidates.size());
+            for (int i = 0; i < metaResps.size(); i++) {
+                priors.add(metaResps.get(i).get());
+            }
+            queryIndexManager.withCompositeMutation(() -> {
+                queryIndexManager.reindexProjectionWarmBatchWithPriorMeta(candidates, priors);
+                return null;
+            });
+        } else {
+            queryIndexManager.reindexProjectionWarmBatch(candidates);
+        }
         invalidateQueryCache();
     }
 
@@ -312,8 +375,60 @@ final class RedisProjectionRuntime<P, ID> {
             if (asyncQueue==null) throw new IllegalStateException("Async projection requires its durable refresh queue");
             asyncQueue.enqueueDelete(binding.entityName(),binding.projection().name(),id);return;
         }
-        jedis.commands().del(payloadKey(id), tombstoneKey(id));
-        queryIndexManager.removeById(id);
+        if (jedis.supportsBatchUpsertPipeline()) {
+            String idVal = String.valueOf(id);
+            redis.clients.jedis.Response<java.util.Map<String, String>> metaResp;
+            try (AbstractPipeline pipeline = jedis.pipeline()) {
+                pipeline.del(payloadKey(idVal), tombstoneKey(idVal));
+                metaResp = pipeline.hgetAll(keyStrategy.indexMetaKey(metadata.redisNamespace(), idVal));
+                pipeline.sync();
+            }
+            queryIndexManager.removeByIdsWithPriorMeta(java.util.List.of(idVal), java.util.List.of(metaResp.get()));
+        } else {
+            jedis.commands().del(payloadKey(id), tombstoneKey(id));
+            queryIndexManager.removeById(id);
+        }
+        invalidateQueryCache();
+    }
+
+    void deleteBatch(Collection<ID> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        if (binding.projection().refreshMode().isAsync()) {
+            if (asyncQueue == null) throw new IllegalStateException("Async projection requires its durable refresh queue");
+            for (ID id : ids) {
+                if (id != null) asyncQueue.enqueueDelete(binding.entityName(), binding.projection().name(), id);
+            }
+            return;
+        }
+        ArrayList<String> idVals = new ArrayList<>(ids.size());
+        for (ID id : ids) {
+            if (id != null) idVals.add(String.valueOf(id));
+        }
+        if (idVals.isEmpty()) {
+            return;
+        }
+        if (idVals.size() == 1) {
+            delete(ids.iterator().next());
+            return;
+        }
+        String ns = metadata.redisNamespace();
+        ArrayList<redis.clients.jedis.Response<java.util.Map<String, String>>> metaResps =
+                new ArrayList<>(idVals.size());
+        try (AbstractPipeline pipeline = jedis.pipeline()) {
+            for (int i = 0; i < idVals.size(); i++) {
+                String idVal = idVals.get(i);
+                pipeline.del(payloadKey(idVal), tombstoneKey(idVal));
+                metaResps.add(pipeline.hgetAll(keyStrategy.indexMetaKey(ns, idVal)));
+            }
+            pipeline.sync();
+        }
+        ArrayList<java.util.Map<String, String>> priors = new ArrayList<>(idVals.size());
+        for (int i = 0; i < metaResps.size(); i++) {
+            priors.add(metaResps.get(i).get());
+        }
+        queryIndexManager.removeByIdsWithPriorMeta(idVals, priors);
         invalidateQueryCache();
     }
 

@@ -178,38 +178,32 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
         private final CacheMicrometerObservationContext context;
         private volatile Observation observation;
         private volatile int state = STATE_NEW;
-        private volatile KeyValue dbSystemTag = DB_SYSTEM_REDIS;
-        private volatile KeyValue entityTag = ENTITY_UNKNOWN;
-        private volatile KeyValue routeTag;
         private volatile Outcome outcome;
         private volatile Tier deepestTier;
         private volatile boolean errorReported;
 
         MicrometerScope(CacheOperation operation) {
-            this.context = new CacheMicrometerObservationContext(operation);
+            this.context = new CacheMicrometerObservationContext(
+                    operation, OPERATION_TAGS[operation.ordinal()], DB_SYSTEM_REDIS, ENTITY_UNKNOWN);
         }
 
         @Override public void entity(String entity) {
             if (state == STATE_NEW) {
-                entityTag = entityKeyValue(entity);
+                context.setEntityTag(entityKeyValue(entity));
             }
         }
 
         @Override public void route(String route) {
             if (state == STATE_NEW) {
                 KeyValue kv = routeKeyValue(route);
-                if (kv != null) routeTag = kv;
+                if (kv != null) context.setRouteTag(kv);
             }
         }
 
         @Override public void databaseSystem(String system) {
             if (state >= STATE_CLOSING) return;
             String normalized = CacheObservationTagPolicy.databaseSystem(system);
-            KeyValue kv = dbSystemKeyValue(normalized);
-            dbSystemTag = kv;
-            if (state == STATE_STARTED) {
-                context.addLowCardinalityKeyValue(kv);
-            }
+            context.setDbSystemTag(dbSystemKeyValue(normalized));
         }
 
         @Override public void tier(Tier tier) {
@@ -220,9 +214,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                     return;
                 }
                 if (DEEPEST_TIER_VH.compareAndSet(this, current, tier)) {
-                    if (state == STATE_STARTED) {
-                        context.addLowCardinalityKeyValue(TIER_TAGS[tier.ordinal()]);
-                    }
+                    context.setTierTag(TIER_TAGS[tier.ordinal()]);
                     return;
                 }
             }
@@ -234,9 +226,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                 Outcome current = outcome;
                 if (current == Outcome.ERROR) return;
                 if (OUTCOME_VH.compareAndSet(this, current, value)) {
-                    if (state == STATE_STARTED) {
-                        context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
-                    }
+                    context.setOutcomeTag(OUTCOME_TAGS[value.ordinal()]);
                     return;
                 }
             }
@@ -245,9 +235,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
         @Override public void outcomeIfAbsent(Outcome value) {
             Objects.requireNonNull(value, "outcome");
             if (state < STATE_CLOSING && OUTCOME_VH.compareAndSet(this, null, value)) {
-                if (state == STATE_STARTED) {
-                    context.addLowCardinalityKeyValue(OUTCOME_TAGS[value.ordinal()]);
-                }
+                context.setOutcomeTag(OUTCOME_TAGS[value.ordinal()]);
             }
         }
 
@@ -258,8 +246,8 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                     Outcome current = outcome;
                     if (current == Outcome.ERROR) return;
                     if (OUTCOME_VH.compareAndSet(this, current, Outcome.ERROR)) {
+                        context.setOutcomeTag(OUTCOME_TAGS[Outcome.ERROR.ordinal()]);
                         if (state == STATE_STARTED) {
-                            context.addLowCardinalityKeyValue(OUTCOME_TAGS[Outcome.ERROR.ordinal()]);
                             reportErrorOnce(observation);
                         } else {
                             context.setError(SANITIZED_FAILURE);
@@ -293,18 +281,6 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
             if (state != STATE_NEW) throw new IllegalStateException("Set origins before binding the operation");
         }
 
-        private void flushInitialTags() {
-            context.addLowCardinalityKeyValue(dbSystemTag);
-            context.addLowCardinalityKeyValue(entityTag);
-            context.addLowCardinalityKeyValue(OPERATION_TAGS[context.operation().ordinal()]);
-            KeyValue route = routeTag;
-            if (route != null) context.addLowCardinalityKeyValue(route);
-            Tier tier = deepestTier;
-            if (tier != null) context.addLowCardinalityKeyValue(TIER_TAGS[tier.ordinal()]);
-            Outcome out = outcome;
-            if (out != null) context.addLowCardinalityKeyValue(OUTCOME_TAGS[out.ordinal()]);
-        }
-
         private boolean ensureStarted() {
             while (true) {
                 int s = state;
@@ -315,8 +291,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                     continue;
                 }
                 if (STATE_VH.compareAndSet(this, STATE_NEW, STATE_STARTING)) {
-                    flushInitialTags();
-                    Observation created = Observation.createNotStarted("cachedb.operation", () -> context, registry);
+                    Observation created = Observation.createNotStarted("cachedb.operation", context, registry);
                     if (context.operation() == CacheOperation.FLUSH_BATCH) created.parentObservation(null);
                     this.observation = created;
                     try {
@@ -330,14 +305,8 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                         throw failure;
                     }
                     state = STATE_STARTED;
-                    // Re-sync any tags updated concurrently while in STATE_STARTING.
-                    context.addLowCardinalityKeyValue(dbSystemTag);
-                    Tier t = deepestTier;
-                    if (t != null) context.addLowCardinalityKeyValue(TIER_TAGS[t.ordinal()]);
-                    Outcome o = outcome;
-                    if (o != null) {
-                        context.addLowCardinalityKeyValue(OUTCOME_TAGS[o.ordinal()]);
-                        if (o == Outcome.ERROR) reportErrorOnce(created);
+                    if (outcome == Outcome.ERROR) {
+                        reportErrorOnce(created);
                     }
                     return true;
                 }
@@ -367,7 +336,9 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
         @Override public void close() {
             try {
                 if (state >= STATE_CLOSING) return;
-                OUTCOME_VH.compareAndSet(this, null, Outcome.HIT);
+                if (OUTCOME_VH.compareAndSet(this, null, Outcome.HIT)) {
+                    context.setOutcomeTag(OUTCOME_TAGS[Outcome.HIT.ordinal()]);
+                }
                 if (!ensureStarted()) return;
                 while (true) {
                     int s = state;
@@ -379,15 +350,7 @@ public final class MicrometerCacheObservationRecorder implements CacheObservatio
                     if (STATE_VH.compareAndSet(this, STATE_STARTED, STATE_CLOSING)) {
                         try {
                             Observation obs = this.observation;
-                            // Flush final tags before stopping so any late tier/outcome/dbSystem update is captured.
-                            context.addLowCardinalityKeyValue(dbSystemTag);
-                            Tier t = deepestTier;
-                            if (t != null) context.addLowCardinalityKeyValue(TIER_TAGS[t.ordinal()]);
-                            Outcome o = outcome;
-                            if (o != null) {
-                                context.addLowCardinalityKeyValue(OUTCOME_TAGS[o.ordinal()]);
-                                if (o == Outcome.ERROR) reportErrorOnce(obs);
-                            }
+                            if (outcome == Outcome.ERROR) reportErrorOnce(obs);
                             if (obs != null) obs.stop();
                         } finally {
                             state = STATE_CLOSED;

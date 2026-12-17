@@ -7,6 +7,29 @@ import java.util.*;
 
 /** Post-commit markers cannot recreate erased state from a closed/previous generation. */
 final class RedisGuardedDurability {
+    private static final String SCRIPT = RedisTenantVersionAllocator.library() + """
+            local gVals=redis.call('HMGET',KEYS[1],'state','generation')
+            if gVals[1]~='OPEN' or gVals[2]~=ARGV[1] then return 0 end
+            cachedb_version_assert(KEYS[1],KEYS[2],KEYS[3],ARGV[1],cachedb_version_run_id())
+            local dCount=#KEYS-3
+            if dCount<=0 then return 1 end
+            local durKeys={}
+            for i=1,dCount do durKeys[i]=KEYS[3+i] end
+            local curVals=redis.call('MGET',unpack(durKeys))
+            local toSet={}
+            local sLen=0
+            for i=1,dCount do
+                local current=curVals[i] or '0'
+                if not cachedb_decimal(current) then return redis.error_reply('CDB_VERSION_LIMIT') end
+                local candidate=ARGV[1+i]
+                if cachedb_decimal_less(current,candidate) then
+                    sLen=sLen+1; toSet[sLen]=durKeys[i]
+                    sLen=sLen+1; toSet[sLen]=candidate
+                end
+            end
+            if sLen>0 then redis.call('MSET',unpack(toSet)) end
+            return 1
+            """;
     static Set<QueuedGenerationEnvelope.Identity> advance(RedisClientOperations redis,RedisKeyStrategy keys,
             Collection<QueuedGenerationEnvelope> envelopes) {
         var groups=new LinkedHashMap<Generation,List<QueuedWriteOperation>>();int count=0;
@@ -29,21 +52,8 @@ final class RedisGuardedDurability {
                 if(member.version()<1 || member.version()>TenantVersionRange.MAX_VERSION)throw new ProtectionException(ProtectionException.Code.VERSION_LIMIT);
                 k.add(keys.durabilityKey(ns,member.id()));a.add(Long.toString(member.version()));
             }
-            String script=RedisTenantVersionAllocator.library()+"""
-                if redis.call('HGET',KEYS[1],'state')~='OPEN' or redis.call('HGET',KEYS[1],'generation')~=ARGV[1] then return 0 end
-                cachedb_version_assert(KEYS[1],KEYS[2],KEYS[3],ARGV[1],cachedb_version_run_id())
-                for i=4,#KEYS do
-                    local current=redis.call('GET',KEYS[i]) or '0'
-                    if not cachedb_decimal(current) then return redis.error_reply('CDB_VERSION_LIMIT') end
-                end
-                for i=4,#KEYS do
-                    local candidate=ARGV[i-2];local current=redis.call('GET',KEYS[i]) or '0'
-                    if cachedb_decimal_less(current,candidate) then redis.call('SET',KEYS[i],candidate) end
-                end
-                return 1
-                """;
-            RedisProtectionArguments.validate(script,k,a);redis.requireSameSlot(k);
-            if(((Number)redis.eval(script,k,a)).longValue()==1)for(var member:members)advanced.add(QueuedGenerationEnvelope.identity(member));
+            RedisProtectionArguments.validate(SCRIPT,k,a);redis.requireSameSlot(k);
+            if(((Number)redis.eval(SCRIPT,k,a)).longValue()==1)for(var member:members)advanced.add(QueuedGenerationEnvelope.identity(member));
         }
         return Set.copyOf(advanced);
     }

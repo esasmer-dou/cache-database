@@ -435,15 +435,15 @@ public final class JdbcWriteFence {
 
     private static final String CLAIM_MSSQL_OPENJSON_SQL =
             "MERGE " + TABLE + " WITH (HOLDLOCK) AS t "
-                    + "USING (SELECT k, i, v, d FROM OPENJSON(?) WITH ("
-                    + "k CHAR(64) '$.k', i NVARCHAR(MAX) '$.i', v BIGINT '$.v', d SMALLINT '$.d')) AS s "
+                    + "USING (SELECT o, k, i, v, d FROM OPENJSON(?) WITH ("
+                    + "o INT '$.o', k CHAR(64) '$.k', i NVARCHAR(MAX) '$.i', v BIGINT '$.v', d SMALLINT '$.d')) AS s "
                     + "ON t.fence_key = s.k "
                     + "WHEN NOT MATCHED THEN INSERT (fence_key,identity_value,entity_version,deleted) VALUES (s.k,s.i,s.v,s.d) "
                     + "WHEN MATCHED AND (t.identity_value <> s.i OR t.entity_version IS NULL OR s.v > t.entity_version "
                     + "OR (s.v = t.entity_version AND s.d > t.deleted)) THEN UPDATE SET "
                     + "entity_version = CASE WHEN t.identity_value = s.i THEN s.v ELSE t.entity_version END, "
                     + "deleted = CASE WHEN t.identity_value = s.i THEN s.d ELSE t.deleted END "
-                    + "OUTPUT inserted.fence_key, inserted.identity_value;";
+                    + "OUTPUT s.o, CASE WHEN inserted.identity_value = s.i THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END;";
 
     /**
      * True 1-RTT Oracle write-fence claim:
@@ -491,6 +491,72 @@ public final class JdbcWriteFence {
                     + "END; "
                     + "END; "
                     + "END LOOP; "
+                    + "? := l_bits; "
+                    + "END;";
+
+    /**
+     * Fast-path 1-RTT Oracle write-fence claim for standard identities (<= 4000 UTF-8 bytes):
+     * - Parses JSON identities as VARCHAR2(4000) (zero per-row temp CLOB allocations / DBMS_LOB.COMPARE).
+     * - Locks existing rows returning ROWID and applies all steady-state updates in one bulk FORALL by ROWID.
+     */
+    static final String CLAIM_ORACLE_JSON_TABLE_FAST_PLSQL =
+            "DECLARE "
+                    + "TYPE t_rowid_tab IS TABLE OF ROWID INDEX BY PLS_INTEGER; "
+                    + "TYPE t_num_tab IS TABLE OF NUMBER(19) INDEX BY PLS_INTEGER; "
+                    + "TYPE t_del_tab IS TABLE OF NUMBER(5) INDEX BY PLS_INTEGER; "
+                    + "l_rowids t_rowid_tab; "
+                    + "l_vers t_num_tab; "
+                    + "l_dels t_del_tab; "
+                    + "l_upd_cnt PLS_INTEGER := 0; "
+                    + "l_rowid ROWID; "
+                    + "l_cur_i VARCHAR2(4000); "
+                    + "l_cur_v NUMBER(19); "
+                    + "l_cur_d NUMBER(5); "
+                    + "l_bits VARCHAR2(4000) := ''; "
+                    + "BEGIN "
+                    + "FOR r IN (SELECT idx, k, i, v, d FROM JSON_TABLE(?, '$[*]' COLUMNS ("
+                    + "idx FOR ORDINALITY, k VARCHAR2(64) PATH '$.k', i VARCHAR2(4000) PATH '$.i', v NUMBER(19) PATH '$.v', d NUMBER(5) PATH '$.d')) ORDER BY idx) LOOP "
+                    + "BEGIN "
+                    + "SELECT ROWID, identity_value, entity_version, deleted INTO l_rowid, l_cur_i, l_cur_v, l_cur_d "
+                    + "FROM " + TABLE + " WHERE fence_key=r.k FOR UPDATE; "
+                    + "IF l_cur_i <> r.i THEN "
+                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
+                    + "END IF; "
+                    + "IF l_cur_v IS NULL OR r.v > l_cur_v OR (r.v = l_cur_v AND r.d > l_cur_d) THEN "
+                    + "l_upd_cnt := l_upd_cnt + 1; l_rowids(l_upd_cnt) := l_rowid; l_vers(l_upd_cnt) := r.v; l_dels(l_upd_cnt) := r.d; "
+                    + "l_bits := l_bits || '1'; "
+                    + "ELSE "
+                    + "l_bits := l_bits || '0'; "
+                    + "END IF; "
+                    + "EXCEPTION WHEN VALUE_ERROR THEN "
+                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
+                    + "WHEN NO_DATA_FOUND THEN "
+                    + "BEGIN "
+                    + "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) VALUES (r.k,r.i,r.v,r.d); "
+                    + "l_bits := l_bits || '1'; "
+                    + "EXCEPTION WHEN DUP_VAL_ON_INDEX THEN "
+                    + "BEGIN "
+                    + "SELECT ROWID, identity_value, entity_version, deleted INTO l_rowid, l_cur_i, l_cur_v, l_cur_d "
+                    + "FROM " + TABLE + " WHERE fence_key=r.k FOR UPDATE; "
+                    + "EXCEPTION WHEN VALUE_ERROR THEN "
+                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
+                    + "END; "
+                    + "IF l_cur_i <> r.i THEN "
+                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
+                    + "END IF; "
+                    + "IF l_cur_v IS NULL OR r.v > l_cur_v OR (r.v = l_cur_v AND r.d > l_cur_d) THEN "
+                    + "l_upd_cnt := l_upd_cnt + 1; l_rowids(l_upd_cnt) := l_rowid; l_vers(l_upd_cnt) := r.v; l_dels(l_upd_cnt) := r.d; "
+                    + "l_bits := l_bits || '1'; "
+                    + "ELSE "
+                    + "l_bits := l_bits || '0'; "
+                    + "END IF; "
+                    + "END; "
+                    + "END; "
+                    + "END LOOP; "
+                    + "IF l_upd_cnt > 0 THEN "
+                    + "FORALL j IN 1 .. l_upd_cnt "
+                    + "UPDATE " + TABLE + " SET entity_version=l_vers(j), deleted=l_dels(j) WHERE ROWID=l_rowids(j); "
+                    + "END IF; "
                     + "? := l_bits; "
                     + "END;";
 
@@ -571,14 +637,12 @@ public final class JdbcWriteFence {
     }
 
     private void claimMssqlOpenJson(Connection connection, List<Entry> entries) throws SQLException {
-        StringBuilder json = new StringBuilder(entries.size() * 128 + 2);
+        StringBuilder json = new StringBuilder(entries.size() * 136 + 2);
         json.append('[');
-        Map<String, Entry> byKey = HashMap.newHashMap(entries.size());
         for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);
-            byKey.put(entry.key, entry);
             if (i > 0) json.append(',');
-            json.append("{\"k\":");
+            json.append("{\"o\":").append(i).append(",\"k\":");
             appendJsonString(json, entry.key);
             json.append(",\"i\":");
             appendJsonString(json, entry.identity);
@@ -590,21 +654,27 @@ public final class JdbcWriteFence {
             statement.setString(1, json.toString());
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
-                    Entry entry = byKey.get(result.getString(1));
-                    if (entry == null || !entry.identity.equals(result.getString(2))) throw collision();
-                    entry.changed = true;
+                    int ordinal = result.getInt(1);
+                    boolean matched = result.getBoolean(2);
+                    if (ordinal < 0 || ordinal >= entries.size() || !matched) throw collision();
+                    entries.get(ordinal).changed = true;
                 }
             }
         }
     }
 
     private static final int ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT = 32_000;
+    private static final int ORACLE_SQL_DIRECT_VARCHAR_UTF8_LIMIT = 4_000;
 
     void claimOracleJsonTable(Connection connection, List<Entry> entries) throws SQLException {
         StringBuilder json = new StringBuilder(entries.size() * 128 + 2);
+        boolean allShortIdentities = true;
         json.append('[');
         for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);
+            if (allShortIdentities && com.reactor.cachedb.core.codec.Utf8Length.of(entry.identity) > ORACLE_SQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                allShortIdentities = false;
+            }
             if (i > 0) json.append(',');
             json.append("{\"k\":");
             appendJsonString(json, entry.key);
@@ -615,7 +685,8 @@ public final class JdbcWriteFence {
         }
         json.append(']');
         String payload = json.toString();
-        try (java.sql.CallableStatement statement = connection.prepareCall(CLAIM_ORACLE_JSON_TABLE_PLSQL)) {
+        String plsql = allShortIdentities ? CLAIM_ORACLE_JSON_TABLE_FAST_PLSQL : CLAIM_ORACLE_JSON_TABLE_PLSQL;
+        try (java.sql.CallableStatement statement = connection.prepareCall(plsql)) {
             statement.setQueryTimeout(timeout);
             // Oracle PL/SQL VARCHAR2 bind supports up to 32,767 UTF-8 bytes directly without CLOB overhead.
             if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
@@ -659,8 +730,13 @@ public final class JdbcWriteFence {
             json.append('}');
         }
         json.append(']');
+        String payload = json.toString();
         try (PreparedStatement statement = prepare(connection, SEED_ORACLE_JSON_TABLE_SQL)) {
-            statement.setString(1, json.toString());
+            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_SQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                statement.setString(1, payload);
+            } else {
+                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            }
             statement.executeUpdate();
         }
     }
@@ -750,10 +826,15 @@ public final class JdbcWriteFence {
             appendJsonString(json, entry.key);
         }
         json.append(']');
+        String payload = json.toString();
         try (PreparedStatement statement = prepare(connection, LOCK_ORACLE_JSON_TABLE_SQL)) {
             try { statement.setFetchSize(Math.max(1, entries.size())); }
             catch (UnsupportedOperationException ignored) { }
-            statement.setString(1, json.toString());
+            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_SQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                statement.setString(1, payload);
+            } else {
+                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            }
             int found = 0;
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {

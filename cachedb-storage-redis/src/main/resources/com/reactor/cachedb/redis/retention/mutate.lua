@@ -4,12 +4,14 @@ if redis.call('GET',KEYS[1])~=owner or redis.call('PTTL',KEYS[1])<=0 then return
 local mode=ARGV[2]; local cutoff=tonumber(ARGV[3]); local n=tonumber(ARGV[4]); local p=5
 if (mode~='DELETE' and mode~='EVICT_CACHE') or n<1 or n>128 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
 local function str(i) return redis.call('GET',KEYS[i]) or '' end
+local typeCache={}
 local function typ(i,want)
   if i==0 then return true end
-  local t=redis.call('TYPE',KEYS[i]).ok
+  local t=typeCache[i]
+  if not t then t=redis.call('TYPE',KEYS[i]).ok; typeCache[i]=t end
   return t=='none' or t==want
 end
-local rows={}; local allocatorRunId=nil
+local rows={}; local allocatorRunId=nil; local genChecked={}
 for r=1,n do
   local x={}; x.id=ARGV[p]; x.score=ARGV[p+1]; x.version=ARGV[p+2]; x.owner=ARGV[p+3]; x.hot=ARGV[p+4]; x.payload=ARGV[p+5]; p=p+6
   x.gkey=tonumber(ARGV[p]); x.akey=tonumber(ARGV[p+1]); x.counter=tonumber(ARGV[p+2]); x.gen=ARGV[p+3]; x.token=ARGV[p+4]; x.scope=ARGV[p+5]; p=p+6
@@ -38,9 +40,26 @@ for r=1,n do
     and str(x.k[2])==x.version and str(x.k[9])==x.owner and str(x.hotkey)==x.hot
     and (x.admission==0 or redis.call('EXISTS',KEYS[x.admission])==0)
     and redis.call('HLEN',KEYS[x.meta])==#x.fields
-  for _,v in ipairs(x.fields) do if redis.call('HGET',KEYS[x.meta],v[1])~=v[2] then x.ok=false end end
-  if x.gkey~=0 and (redis.call('HGET',KEYS[x.gkey],'state')~='OPEN'
-      or redis.call('HGET',KEYS[x.gkey],'generation')~=x.gen) then x.ok=false end
+  if x.ok and #x.fields>0 then
+    if #x.fields==1 then
+      if redis.call('HGET',KEYS[x.meta],x.fields[1][1])~=x.fields[1][2] then x.ok=false end
+    else
+      local fnames={}
+      for fi=1,#x.fields do fnames[fi]=x.fields[fi][1] end
+      local fvals=redis.call('HMGET',KEYS[x.meta],unpack(fnames))
+      for fi=1,#x.fields do if fvals[fi]~=x.fields[fi][2] then x.ok=false; break end end
+    end
+  end
+  if x.gkey~=0 then
+    local gkeyId=x.gkey..':'..x.gen
+    local gok=genChecked[gkeyId]
+    if gok==nil then
+      gok=not (redis.call('HGET',KEYS[x.gkey],'state')~='OPEN'
+        or redis.call('HGET',KEYS[x.gkey],'generation')~=x.gen)
+      genChecked[gkeyId]=gok
+    end
+    if not gok then x.ok=false end
+  end
   if mode=='DELETE' then
     if (na~=21 and na~=29) or x.args[14]~=x.id or x.args[21]~=x.version
         or x.args[17]~=x.channel or x.args[18]~=x.message
@@ -54,7 +73,7 @@ for r=1,n do
 end
 if p~=#ARGV+1 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
 -- Check the entire batch before the first mutation. Redis script errors are not a rollback.
-local allocations={}
+local allocations={}; local verifiedAlloc={}
 for _,x in ipairs(rows) do
   if x.ok then
     local function acl(cmd,...)
@@ -71,12 +90,19 @@ for _,x in ipairs(rows) do
     if mode=='DELETE' then
       if x.gkey~=0 then
         if not allocatorRunId then allocatorRunId=cachedb_version_run_id() end
-        local current=cachedb_version_assert(KEYS[x.gkey],KEYS[x.akey],KEYS[x.counter],x.gen,allocatorRunId)
+        local aKey=x.gkey..':'..x.akey..':'..x.counter..':'..x.gen
+        local cachedA=verifiedAlloc[aKey]
+        local current,ceiling
+        if cachedA then
+          current,ceiling=cachedA[1],cachedA[2]
+        else
+          current,ceiling=cachedb_version_assert(KEYS[x.gkey],KEYS[x.akey],KEYS[x.counter],x.gen,allocatorRunId)
+          verifiedAlloc[aKey]={current,ceiling}
+        end
         if not cachedb_decimal(x.version) or cachedb_decimal_less(current,x.version) then
           cachedb_version_fail(KEYS[x.gkey],'CDB_VERSION_HIGHWATER_MISMATCH')
         end
         local needed=(allocations[x.counter] or 0)+1;allocations[x.counter]=needed
-        local ceiling=redis.call('HGET',KEYS[x.akey],'ceiling')
         if tonumber(current)+needed>tonumber(ceiling) then return redis.error_reply('CDB_VERSION_RANGE_EXHAUSTED') end
         acl('INCR',KEYS[x.counter]);acl('SET',KEYS[x.k[2]],'1')
       else acl('INCR',KEYS[x.k[2]]) end

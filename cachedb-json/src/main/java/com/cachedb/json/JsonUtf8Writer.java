@@ -7,13 +7,53 @@ import java.util.Objects;
 
 /** One bounded UTF-8 buffer, retaining JDK replacement and split-surrogate/flush semantics. */
 final class JsonUtf8Writer extends Writer {
+    private static final int BUFFER_SIZE = 8192;
+    private static final int MAX_POOLED = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+    private static final java.util.concurrent.atomic.AtomicReference<BufferNode> POOL =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicInteger POOL_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static final class BufferNode {
+        final byte[] buf = new byte[BUFFER_SIZE];
+        BufferNode next;
+    }
+
+    private static BufferNode borrowBuffer() {
+        while (true) {
+            BufferNode head = POOL.get();
+            if (head == null) return new BufferNode();
+            if (POOL.compareAndSet(head, head.next)) {
+                POOL_COUNT.decrementAndGet();
+                head.next = null;
+                return head;
+            }
+        }
+    }
+
+    private static void releaseBuffer(BufferNode node) {
+        if (node == null) return;
+        if (POOL_COUNT.incrementAndGet() <= MAX_POOLED) {
+            while (true) {
+                BufferNode head = POOL.get();
+                node.next = head;
+                if (POOL.compareAndSet(head, node)) return;
+            }
+        } else {
+            POOL_COUNT.decrementAndGet();
+        }
+    }
+
     private final OutputStream target;
-    private final byte[] bytes = new byte[8192];
+    private BufferNode node;
+    private byte[] bytes;
     private int count;
     private char highSurrogate;
 
     JsonUtf8Writer(OutputStream target) {
         this.target = Objects.requireNonNull(target);
+        this.node = borrowBuffer();
+        this.bytes = node.buf;
     }
 
     @Override
@@ -138,10 +178,27 @@ final class JsonUtf8Writer extends Writer {
         }
     }
 
+    void releaseOnly() {
+        count = 0;
+        BufferNode owned = node;
+        if (owned != null) {
+            node = null;
+            releaseBuffer(owned);
+        }
+    }
+
     @Override
     public void close() throws IOException {
         // Like the previous encoder's flush-only lifecycle, retain a trailing high surrogate.
         // Never flush/close the borrowed target; the array encoder owns failure/closed state.
-        flush();
+        try {
+            flush();
+        } finally {
+            BufferNode owned = node;
+            if (owned != null) {
+                node = null;
+                releaseBuffer(owned);
+            }
+        }
     }
 }

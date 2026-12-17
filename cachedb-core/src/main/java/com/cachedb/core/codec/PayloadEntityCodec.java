@@ -212,7 +212,7 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
         return delegate.applyPatch(current, normalizedDelta);
     }
     public T fromColumns(Map<String, Object> columns) { return delegate.fromColumns(columns); }
-    @Override public boolean directResultSetAccess() { return !encryptedMapping() && delegate.directResultSetAccess(); }
+    @Override public boolean directResultSetAccess() { return delegate.directResultSetAccess(); }
     @Override public int[] resolveResultSetOrdinals(String[] columnLabels) { return delegate.resolveResultSetOrdinals(columnLabels); }
     @Override public T fromResultSet(java.sql.ResultSet resultSet, int[] ordinals) throws java.sql.SQLException {
         return delegate.fromResultSet(resultSet, ordinals);

@@ -23,6 +23,19 @@ public final class CacheDbJsonCacheValueCodec implements CacheValueCodec<Object>
 
     @Override
     public String encodeValue(Object value) throws IOException {
+        return encodeInternal(value, false, maxChars);
+    }
+
+    /**
+     * Single-pass encoder for Spring Cache wire frames ({@code "1" + json}) that validates both
+     * Unicode well-formedness and the UTF-8 byte budget without allocating an intermediate JSON string
+     * or running a second full-string validation scan.
+     */
+    String encodeWireValue(Object value, int maxWireUtf8Bytes) throws IOException {
+        return encodeInternal(value, true, maxWireUtf8Bytes);
+    }
+
+    private String encodeInternal(Object value, boolean wirePrefix, int maxWireUtf8Bytes) throws IOException {
         String type;
         String text;
         if (value instanceof String v) { type = "string"; text = v; }
@@ -40,14 +53,71 @@ public final class CacheDbJsonCacheValueCodec implements CacheValueCodec<Object>
         } else if (value instanceof BigDecimal v && v.getClass() == BigDecimal.class
                 && v.unscaledValue().bitLength() <= 4096) { type = "decimal"; text = v.toString(); }
         else throw new IOException("Default JSON cache codec accepts finite scalar values only; register CacheDbCacheCodec for this cache");
+        int charBudget = wirePrefix ? Math.min(maxChars + 1, maxWireUtf8Bytes) : maxChars;
         if (text.length() > maxChars) throw new IOException("JSON cache value exceeds character budget");
-        CacheDbCacheKeys.unicode(text);
-        int estimated = Math.min(maxChars, Math.max(32, text.length() + type.length() + 8));
+        int prefixOverhead = (wirePrefix ? 1 : 0) + 2 + type.length() + 3; // [1]["type","
+        int estimated = Math.min(charBudget, Math.max(32, text.length() + prefixOverhead + 2));
         StringBuilder sb = new StringBuilder(estimated);
+        if (wirePrefix) sb.append('1');
         sb.append("[\"").append(type).append("\",\"");
-        appendEscaped(sb, text, maxChars);
+        int utf8Bytes = prefixOverhead + 2; // includes closing "]
+        int len = text.length();
+        int runStart = 0;
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c < 0x80) {
+                if (c >= 0x20 && c != '"' && c != '\\') {
+                    utf8Bytes++;
+                    continue;
+                }
+                if (i > runStart) sb.append(text, runStart, i);
+                switch (c) {
+                    case '"' -> { sb.append("\\\""); utf8Bytes += 2; }
+                    case '\\' -> { sb.append("\\\\"); utf8Bytes += 2; }
+                    case '\b' -> { sb.append("\\b"); utf8Bytes += 2; }
+                    case '\f' -> { sb.append("\\f"); utf8Bytes += 2; }
+                    case '\n' -> { sb.append("\\n"); utf8Bytes += 2; }
+                    case '\r' -> { sb.append("\\r"); utf8Bytes += 2; }
+                    case '\t' -> { sb.append("\\t"); utf8Bytes += 2; }
+                    default -> {
+                        sb.append("\\u00");
+                        sb.append(HEX[(c >>> 4) & 0xF]);
+                        sb.append(HEX[c & 0xF]);
+                        utf8Bytes += 6;
+                    }
+                }
+                if (sb.length() > charBudget - 2 || (wirePrefix && utf8Bytes > maxWireUtf8Bytes)) {
+                    throw new IOException("JSON cache value exceeds character budget");
+                }
+                runStart = i + 1;
+            } else if (c < 0x800) {
+                utf8Bytes += 2;
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= len || !Character.isLowSurrogate(text.charAt(i + 1))) {
+                    throw new IllegalArgumentException("Unpaired UTF-16 surrogate in Spring Cache value");
+                }
+                i++;
+                utf8Bytes += 4;
+            } else if (Character.isLowSurrogate(c)) {
+                throw new IllegalArgumentException("Unpaired UTF-16 surrogate in Spring Cache value");
+            } else {
+                utf8Bytes += 3;
+            }
+            if (wirePrefix && utf8Bytes > maxWireUtf8Bytes) {
+                throw new IllegalArgumentException("Spring Cache value exceeds configured UTF-8 byte limit");
+            }
+        }
+        if (runStart < len) {
+            if (sb.length() + (len - runStart) > charBudget - 2) {
+                throw new IOException("JSON cache value exceeds character budget");
+            }
+            sb.append(text, runStart, len);
+        }
         sb.append("\"]");
-        if (sb.length() > maxChars) throw new IOException("JSON cache value exceeds character budget");
+        if (sb.length() > charBudget) throw new IOException("JSON cache value exceeds character budget");
+        if (wirePrefix && utf8Bytes > maxWireUtf8Bytes) {
+            throw new IllegalArgumentException("Spring Cache value exceeds configured UTF-8 byte limit");
+        }
         return sb.toString();
     }
 
