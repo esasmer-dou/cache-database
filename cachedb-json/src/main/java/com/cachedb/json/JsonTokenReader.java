@@ -565,7 +565,37 @@ public final class JsonTokenReader {
         int start = pos;
         int packed = scanNumber(start);
         int end = packed >>> 1;
+        // Fast path for non-exponent decimals fitting in 18 significant digits: zero String/BigInteger alloc.
+        if (end - start <= MAX_DECIMAL_LONG_DIGITS + 2) {
+            BigDecimal fast = tryParseCompactBigDecimal(start, end);
+            if (fast != null) return fast;
+        }
         return new BigDecimal(source.substring(start, end));
+    }
+
+    private BigDecimal tryParseCompactBigDecimal(int start, int end) {
+        String s = source;
+        int p = start;
+        boolean neg = s.charAt(p) == '-';
+        if (neg) p++;
+        long unscaled = 0L;
+        int digits = 0;
+        int scale = 0;
+        boolean seenDot = false;
+        while (p < end) {
+            char c = s.charAt(p++);
+            if (c == '.') {
+                seenDot = true;
+            } else if (c >= '0' && c <= '9') {
+                if (++digits > MAX_DECIMAL_LONG_DIGITS) return null;
+                unscaled = unscaled * 10L + (c - '0');
+                if (seenDot) scale++;
+            } else {
+                // Scientific notation ('e'/'E') -> delegate to BigDecimal(String).
+                return null;
+            }
+        }
+        return BigDecimal.valueOf(neg ? -unscaled : unscaled, scale);
     }
 
     public BigInteger nextBigIntegerOrNull() throws IOException {
@@ -576,6 +606,10 @@ public final class JsonTokenReader {
         int end = packed >>> 1;
         if ((packed & 1) != 0) {
             throw new IOException("BigInteger requires an integer JSON token");
+        }
+        int digits = end - (source.charAt(start) == '-' ? start + 1 : start);
+        if (digits <= MAX_DECIMAL_LONG_DIGITS) {
+            return BigInteger.valueOf(parseDecimalLong(start, end));
         }
         return new BigInteger(source.substring(start, end));
     }
@@ -602,13 +636,91 @@ public final class JsonTokenReader {
                 }
                 endArray();
             }
-            case '"' -> nextString();
+            case '"' -> skipString();
             case 't', 'f' -> readBoolean();
             case 'n' -> {
                 if (!isNull()) throw new IOException("Invalid JSON literal at position " + pos);
             }
             default -> scanNumber(pos);
         }
+    }
+
+    /** Zero-allocation RFC-8259 string skipper preserving all escape, surrogate, and budget checks. */
+    private void skipString() throws IOException {
+        int start = pos + 1;
+        int p = start;
+        String s = source;
+        int len = length;
+        int maxChars = limits.maxDocumentChars();
+        int decodedLen = 0;
+        while (p < len) {
+            char c = s.charAt(p);
+            if (c == '"') {
+                if (p - start > maxChars) throw new IOException("JSON string budget exceeded");
+                pos = p + 1;
+                return;
+            }
+            if (c == '\\') {
+                // Validate escaped string without allocating unless surrogate validation needs tracking.
+                decodedLen = p - start;
+                char pendingHigh = 0;
+                while (p < len) {
+                    char ch = s.charAt(p++);
+                    if (ch == '"') {
+                        if (pendingHigh != 0) throw new IOException("Unpaired JSON surrogate");
+                        pos = p;
+                        return;
+                    }
+                    char resolved;
+                    if (ch == '\\') {
+                        if (p >= len) throw new IOException("Unterminated JSON escape");
+                        char esc = s.charAt(p++);
+                        switch (esc) {
+                            case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> resolved = esc;
+                            case 'u' -> {
+                                if (p + 4 > len) throw new IOException("Truncated JSON unicode escape");
+                                resolved = (char) ((hex(s.charAt(p)) << 12)
+                                        | (hex(s.charAt(p + 1)) << 8)
+                                        | (hex(s.charAt(p + 2)) << 4)
+                                        | hex(s.charAt(p + 3)));
+                                p += 4;
+                            }
+                            default -> throw new IOException("Invalid JSON escape sequence");
+                        }
+                    } else if (ch < 0x20) {
+                        throw new IOException("Unescaped control character in JSON string");
+                    } else {
+                        resolved = ch;
+                    }
+                    if (pendingHigh != 0) {
+                        if (!Character.isLowSurrogate(resolved)) {
+                            throw new IOException("Unpaired JSON surrogate");
+                        }
+                        pendingHigh = 0;
+                    } else if (Character.isHighSurrogate(resolved)) {
+                        pendingHigh = resolved;
+                    } else if (Character.isLowSurrogate(resolved)) {
+                        throw new IOException("Unpaired JSON surrogate");
+                    }
+                    if (++decodedLen > maxChars) throw new IOException("JSON string budget exceeded");
+                }
+                throw new IOException("Unterminated JSON string");
+            }
+            if (c < 0x20) {
+                throw new IOException("Unescaped control character in JSON string");
+            }
+            if (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE) {
+                if (Character.isHighSurrogate(c)) {
+                    if (++p >= len || !Character.isLowSurrogate(s.charAt(p))) {
+                        throw new IOException("Unpaired JSON surrogate");
+                    }
+                } else {
+                    throw new IOException("Unpaired JSON surrogate");
+                }
+            }
+            p++;
+        }
+        throw new IOException("Unterminated JSON string");
     }
 
     private long parseDecimalLong(int start, int end) {

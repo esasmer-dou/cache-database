@@ -98,7 +98,7 @@ final class SpringDataRepositoryGenerator {
             String signature = signature(method, type);
             if (!seen.add(signature) || crud.contains(signature)) continue;
             require(method, methods.size() < 256, "At most 256 derived methods per repository");
-            methods.add(new Method(method, type, derive(method, type, entityType, fields, prefixes, usesPrefix,
+            methods.add(new Method(method, type, derive(method, type, entityType, fields, id.get(0).column(), prefixes, usesPrefix,
                     repository.getQualifiedName() + "#" + signature, methods.size(), constants)));
         }
         var annotation = repository.getAnnotation(CacheRepository.class);
@@ -146,7 +146,7 @@ final class SpringDataRepositoryGenerator {
     }
 
     private String derive(ExecutableElement method, ExecutableType type, TypeMirror entity, List<Field> fields,
-            Set<String> prefixes, boolean[] usesPrefix, String route, int methodIdx, StringBuilder constants) {
+            String idColumn, Set<String> prefixes, boolean[] usesPrefix, String route, int methodIdx, StringBuilder constants) {
         require(method, method.getTypeParameters().isEmpty() && method.getThrownTypes().isEmpty(),
                 "Derived methods cannot declare generic method parameters or checked throws");
         String name = method.getSimpleName().toString();
@@ -278,11 +278,16 @@ final class SpringDataRepositoryGenerator {
         require(method, shape != Shape.PAGE && shape != Shape.SLICE || specials.containsKey("pageable"), "Page/Slice requires Pageable");
         require(method, shape != Shape.ENTITY && shape != Shape.OPTIONAL || !specials.containsKey("pageable") && !specials.containsKey("limit") && (top == 0 || top == 1),
                 "Single results support Sort and Top/First1, not Pageable/Limit/TopN>1");
+        boolean staticOrder = action.equals("read") && !specials.containsKey("sort") && !specials.containsKey("pageable");
+        if (staticOrder && !sorted.contains(idColumn)) {
+            sorts.add(QUERY + "QuerySort.asc(" + quote(idColumn) + ")");
+        }
         String query;
         if (parameters.isEmpty()) {
             String specConst = "Q_" + methodIdx;
             String init = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ")";
             if (!sorts.isEmpty()) init += ".orderBy(" + String.join(", ", sorts) + ")";
+            init += ".withQueryTimeoutSeconds(30)";
             constants.append("  private static final ").append(QUERY).append("QuerySpec ").append(specConst)
                     .append(" = ").append(init).append(";\n");
             query = specConst;
@@ -290,14 +295,14 @@ final class SpringDataRepositoryGenerator {
             String sortConst = "S_" + methodIdx;
             constants.append("  private static final java.util.List<").append(QUERY).append("QuerySort> ")
                     .append(sortConst).append(" = java.util.List.of(").append(String.join(", ", sorts)).append(");\n");
-            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ").orderBy(" + sortConst + ")";
+            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ").orderBy(" + sortConst + ").withQueryTimeoutSeconds(30)";
         } else {
-            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ")";
+            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ").withQueryTimeoutSeconds(30)";
         }
         StringBuilder body = new StringBuilder(nullChecks).append("    var query = ").append(query).append(";\n");
         if (action.equals("count")) return body + "    return countMatching(query);\n";
         if (action.equals("exists")) return body + "    return existsMatching(query);\n";
-        if (action.equals("delete")) return body + "    " + (shape == Shape.LIST ? "return deleteMatching(query);\n" : shape == Shape.VOID ? "deleteMatching(query);\n" : "return (long) deleteMatching(query).size();\n");
+        if (action.equals("delete")) return body + "    " + (shape == Shape.LIST ? "return deleteMatching(query);\n" : shape == Shape.VOID ? "deleteMatchingCount(query);\n" : "return deleteMatchingCount(query);\n");
         String result = switch (shape) {
             case LIST -> "list(query, " + pageable + ", " + sort + ", " + limit + ", " + top + ")";
             case PAGE -> "page(query, " + pageable + ", " + sort + ", " + limit + ", " + top + ")";

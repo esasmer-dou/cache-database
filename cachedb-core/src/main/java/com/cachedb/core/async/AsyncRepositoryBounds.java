@@ -21,11 +21,20 @@ public final class AsyncRepositoryBounds {
             // ImmutableCollections lists are guaranteed immutable and null-free.
             return (List<V>) list;
         }
-        var copy = new ArrayList<V>(size);
+        Object[] elements = new Object[size];
+        int count = 0;
         for (V value : source) {
-            if (copy.size() == maximum) throw new IllegalArgumentException("Async collection limit exceeded");
-            copy.add(Objects.requireNonNull(value, "collection element"));
+            if (count == maximum) throw new IllegalArgumentException("Async collection limit exceeded");
+            Objects.requireNonNull(value, "collection element");
+            if (count == elements.length) {
+                elements = java.util.Arrays.copyOf(elements, Math.min(maximum, Math.max(elements.length * 2, count + 1)));
+            }
+            elements[count++] = value;
         }
-        return List.copyOf(copy);
+        if (count == 0) return List.of();
+        if (count != elements.length) {
+            elements = java.util.Arrays.copyOf(elements, count);
+        }
+        return (List<V>) List.of(elements);
     }
 }

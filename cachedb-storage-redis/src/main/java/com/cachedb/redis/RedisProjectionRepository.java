@@ -137,8 +137,8 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             observationTier(Tier.REDIS);
             if (readRuntime.useBinaryWire()) {
                 List<byte[]> values = readRuntime.jedis().mgetBytes(
-                        readRuntime.payloadKey(id).getBytes(StandardCharsets.UTF_8),
-                        readRuntime.tombstoneKey(id).getBytes(StandardCharsets.UTF_8));
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(readRuntime.payloadKey(id)),
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(readRuntime.tombstoneKey(id)));
                 if (values.get(1) != null) {
                     observationOutcome(Outcome.TOMBSTONE);
                     return Optional.empty();
@@ -276,9 +276,20 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                                     candidateIds,
                                     sortedIndexScan,
                                     completeSortOrderResolved);
-                    LinkedHashMap<String, P> resolved = loadProjectionMap(payloadIds);
-                    readRuntime.queryIndexManager().observe(querySpec, resolved.size());
-                    List<P> ordered = new ArrayList<>(resolved.values());
+                    List<P> ordered;
+                    if (!sortedIndexScan && !completeSortOrderResolved && payloadIds.size() > 64) {
+                        int target = (int) Math.min((long) payloadIds.size(), (long) querySpec.offset() + querySpec.limit());
+                        int chunk = Math.min(512, Math.max(64, target * 2));
+                        ordered = new ArrayList<>(Math.min(payloadIds.size(), target));
+                        for (int start = 0; start < payloadIds.size() && ordered.size() < target; start += chunk) {
+                            int end = Math.min(payloadIds.size(), start + chunk);
+                            ordered.addAll(loadProjectionMap(payloadIds.subList(start, end)).values());
+                        }
+                    } else {
+                        LinkedHashMap<String, P> resolved = loadProjectionMap(payloadIds);
+                        ordered = new ArrayList<>(resolved.values());
+                    }
+                    readRuntime.queryIndexManager().observe(querySpec, ordered.size());
                     if (sortedIndexScan || completeSortOrderResolved) {
                         List<P> result = List.copyOf(ordered);
                         cacheHotQuery(hotQueryCacheKey, result);
@@ -313,13 +324,44 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         // Filter ownership before applying any page window; a shared query cache is never consulted.
         var candidates = readRuntime.queryIndexManager().projectionTenantCandidates(tenant);
         if (candidates.size() > 10_000) throw new IllegalStateException("Tenant projection candidate limit exceeded; declare a tenant-indexed read model");
+        if (!spec.rootGroup().nodes().isEmpty() && candidates.size() > 64) {
+            Optional<List<String>> indexed = readRuntime.queryIndexManager().indexOnlyCandidates(spec);
+            if (indexed.isPresent()) {
+                if (indexed.get().isEmpty()) {
+                    return List.of();
+                }
+                if (indexed.get().size() < candidates.size()) {
+                    Set<String> tenantSet = java.util.HashSet.newHashSet(candidates.size());
+                    tenantSet.addAll(candidates);
+                    ArrayList<String> narrowed = new ArrayList<>(indexed.get().size());
+                    for (String id : indexed.get()) {
+                        if (tenantSet.contains(id)) narrowed.add(id);
+                    }
+                    candidates = narrowed;
+                } else {
+                    Set<String> idxSet = java.util.HashSet.newHashSet(indexed.get().size());
+                    idxSet.addAll(indexed.get());
+                    ArrayList<String> narrowed = new ArrayList<>(candidates.size());
+                    for (String id : candidates) {
+                        if (idxSet.contains(id)) narrowed.add(id);
+                    }
+                    candidates = narrowed;
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
         var owners = tenantOwners.apply(candidates);
         var ids = candidates.stream().filter(id -> tenant.equals(owners.get(id))).toList();
         var rows = new ArrayList<P>();
         boolean directAccess = readRuntime.codec().directColumnAccess();
         Map<P, Map<String, Object>> columnsByRow = directAccess ? null : new IdentityHashMap<>();
+        int unsortedStop = spec.sorts().isEmpty()
+                ? (int) Math.min((long) ids.size(), (long) spec.offset() + spec.limit())
+                : Integer.MAX_VALUE;
         long bytes = 0;
-        for (int start = 0; start < ids.size(); start += 128) {
+        for (int start = 0; start < ids.size() && rows.size() < unsortedStop; start += 128) {
             var batch = ids.subList(start, Math.min(ids.size(), start + 128));
             var keys = new ArrayList<String>(batch.size() * 2);
             for (String id : batch) keys.add(readRuntime.payloadKey(id));

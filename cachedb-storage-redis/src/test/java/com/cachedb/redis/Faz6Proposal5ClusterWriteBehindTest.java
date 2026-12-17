@@ -79,6 +79,9 @@ class Faz6Proposal5ClusterWriteBehindTest {
 
         RedisClientOperations client = new RedisClientOperations() {
             @Override public UnifiedJedis commands() { return failOnDirect; }
+            @Override public Object eval(String script, List<String> keys, List<String> args) {
+                throw new UnsupportedOperationException("Simulate ACL-blocked Lua to test pipeline fallback");
+            }
             @Override public AbstractPipeline pipeline() {
                 return new AbstractPipeline(new CommandObjects()) {
                     @Override public void sync() { pipelineSyncs.incrementAndGet(); }

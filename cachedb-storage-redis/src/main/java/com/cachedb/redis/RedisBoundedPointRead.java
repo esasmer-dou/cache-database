@@ -162,7 +162,7 @@ final class RedisBoundedPointRead {
 
     private static void add(LinkedHashMap<Integer, Group> groups, boolean clustered, String key, Position position) {
         Group group = groups.computeIfAbsent(clustered ? JedisClusterCRC16.getSlot(key) : 0, ignored -> new Group());
-        group.keys.add(key.getBytes(StandardCharsets.UTF_8));
+        group.keys.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(key));
         group.positions.add(position);
     }
 

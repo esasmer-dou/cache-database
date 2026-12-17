@@ -46,8 +46,9 @@ public final class RedisPageCacheManager<T, ID> {
      */
     private static final String ATOMIC_TENANT_ADMIT_SCRIPT =
             """
-            if redis.call('EXISTS', KEYS[4]) == 1 then return -2 end
-            local owner = redis.call('GET', KEYS[3])
+            local snap = redis.call('MGET', KEYS[4], KEYS[3], KEYS[2])
+            if snap[1] then return -2 end
+            local owner = snap[2]
             local prevBytes = 0
             if owner then
                 local nl1 = string.find(owner, '\\n', 1, true)
@@ -64,8 +65,9 @@ public final class RedisPageCacheManager<T, ID> {
             local already = redis.call('ZSCORE', KEYS[1], id) ~= false
             local maxRows = tonumber(ARGV[4])
             local evict = ARGV[6] == '1'
+            local sz = nil
             if (not already) and maxRows > 0 then
-                local sz = redis.call('ZCARD', KEYS[1])
+                sz = redis.call('ZCARD', KEYS[1])
                 if sz >= maxRows then
                     return evict and -2 or 0
                 end
@@ -73,14 +75,19 @@ public final class RedisPageCacheManager<T, ID> {
             local incoming = tonumber(ARGV[3])
             local memBudget = tonumber(ARGV[5])
             if memBudget > 0 then
-                local curPayload = tonumber(redis.call('GET', KEYS[2]) or '0') or 0
+                local curPayload = tonumber(snap[3] or '0') or 0
                 local basePayload = curPayload - prevBytes
                 if basePayload < 0 then basePayload = 0 end
-                local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
-                local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
-                local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
-                if basePayload + incoming + overhead > memBudget then
-                    return evict and -2 or 0
+                if sz == nil then sz = redis.call('ZCARD', KEYS[1]) end
+                local estOverhead = sz * 112 + 256
+                local projected = basePayload + incoming + estOverhead
+                if projected >= math.floor(memBudget * 0.85) then
+                    local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
+                    local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
+                    local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
+                    if basePayload + incoming + overhead > memBudget then
+                        return evict and -2 or 0
+                    end
                 end
             end
             redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), id)
@@ -89,7 +96,9 @@ public final class RedisPageCacheManager<T, ID> {
                 local updated = redis.call('INCRBY', KEYS[2], delta)
                 if updated < 0 then redis.call('SET', KEYS[2], '0') end
             end
-            redis.call('SET', KEYS[3], ARGV[7])
+            if not owner or delta ~= 0 then
+                redis.call('SET', KEYS[3], ARGV[7])
+            end
             return 1
             """;
 
@@ -103,30 +112,43 @@ public final class RedisPageCacheManager<T, ID> {
      */
     private static final String ATOMIC_TENANT_TOUCH_SCRIPT =
             """
-            if redis.call('EXISTS', KEYS[4]) == 1 then return -2 end
-            local owner = redis.call('GET', KEYS[3])
+            local snap = redis.call('MGET', KEYS[4], KEYS[3], KEYS[2])
+            if snap[1] then return -2 end
+            local owner = snap[2]
             local prefix = KEYS[1] .. '\\n' .. KEYS[2] .. '\\n'
             if (not owner) or string.sub(owner, 1, #prefix) ~= prefix then return -2 end
             local prevBytes = tonumber(string.sub(owner, #prefix + 1))
             if not prevBytes then return -2 end
-            local measured = redis.pcall('MEMORY', 'USAGE', KEYS[5])
-            local incoming = (type(measured) == 'number' and measured > 0) and measured or tonumber(ARGV[3])
+            local slen = redis.call('STRLEN', KEYS[5])
+            local incoming = (type(slen) == 'number' and slen > 0) and (slen + 128) or tonumber(ARGV[3])
             if not incoming or incoming < 1 then incoming = 1 end
-            local curPayload = tonumber(redis.call('GET', KEYS[2]) or '0') or 0
+            local curPayload = tonumber(snap[3] or '0') or 0
             local nextPayload = curPayload - prevBytes + incoming
             if nextPayload < 0 then nextPayload = 0 end
             local memBudget = tonumber(ARGV[4])
             if memBudget > 0 then
-                local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
-                local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
-                local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
-                if nextPayload + overhead > memBudget then
-                    return -2
+                local sz = redis.call('ZCARD', KEYS[1])
+                local estOverhead = sz * 112 + 256
+                if nextPayload + estOverhead >= math.floor(memBudget * 0.85) then
+                    local measured = redis.pcall('MEMORY', 'USAGE', KEYS[5])
+                    if type(measured) == 'number' and measured > 0 then
+                        incoming = measured
+                        nextPayload = curPayload - prevBytes + incoming
+                        if nextPayload < 0 then nextPayload = 0 end
+                    end
+                    local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
+                    local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
+                    local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
+                    if nextPayload + overhead > memBudget then
+                        return -2
+                    end
                 end
             end
             redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[1])
-            redis.call('SET', KEYS[2], tostring(nextPayload))
-            redis.call('SET', KEYS[3], prefix .. tostring(incoming))
+            if incoming ~= prevBytes then
+                redis.call('SET', KEYS[2], tostring(nextPayload))
+                redis.call('SET', KEYS[3], prefix .. tostring(incoming))
+            end
             return 1
             """;
 
@@ -380,26 +402,62 @@ public final class RedisPageCacheManager<T, ID> {
     }
 
     private static final String TENANT_BATCH_TOUCH = """
-            local total=tonumber(redis.call('GET',KEYS[2]) or '0')
+            local initialTotal=tonumber(redis.call('GET',KEYS[2]) or '0')
+            local total=initialTotal
             local count=tonumber(ARGV[3])
             local prefix=KEYS[1]..string.char(10)..KEYS[2]..string.char(10)
             local sizes={}
+            local prevSizes={}
             for i=1,count do
               local owner=redis.call('GET',KEYS[2*i+1])
               if not owner or string.sub(owner,1,#prefix) ~= prefix then return 0 end
               local previous=tonumber(string.sub(owner,#prefix+1))
-              local measured=redis.call('MEMORY','USAGE',KEYS[2*i+2])
-              if not previous or not measured then return 0 end
+              local slen=redis.call('STRLEN',KEYS[2*i+2])
+              if not previous or not slen or slen <= 0 then return 0 end
+              local measured=slen+128
               total=total-previous+measured
               sizes[i]=measured
+              prevSizes[i]=previous
             end
             local budget=tonumber(ARGV[2])
-            if total < 0 or (budget > 0 and total > budget) then return 0 end
-            for i=1,count do
-              redis.call('ZADD',KEYS[1],ARGV[1],ARGV[i+3])
-              redis.call('SET',KEYS[2*i+1],prefix..tostring(sizes[i]))
+            if total < 0 then return 0 end
+            if budget > 0 then
+              local sz=redis.call('ZCARD',KEYS[1])
+              local estOverhead=sz*112+256
+              if total+estOverhead >= math.floor(budget*0.85) then
+                total=initialTotal
+                for i=1,count do
+                  local m=redis.pcall('MEMORY','USAGE',KEYS[2*i+2])
+                  if type(m)=='number' and m > 0 then sizes[i]=m end
+                  total=total-prevSizes[i]+sizes[i]
+                end
+                local m1=redis.pcall('MEMORY','USAGE',KEYS[1])
+                local m2=redis.pcall('MEMORY','USAGE',KEYS[2])
+                local overhead=(type(m1)=='number' and m1 or 0)+(type(m2)=='number' and m2 or 0)
+                if total < 0 or total+overhead > budget then return 0 end
+              end
             end
-            redis.call('SET',KEYS[2],tostring(total))
+            local ts=ARGV[1]
+            local chunk=500
+            local idx=1
+            while idx <= count do
+              local stop=math.min(count, idx+chunk-1)
+              local zargs={}
+              local k=1
+              for i=idx,stop do
+                zargs[k]=ts; zargs[k+1]=ARGV[i+3]; k=k+2
+              end
+              redis.call('ZADD',KEYS[1],unpack(zargs))
+              idx=stop+1
+            end
+            for i=1,count do
+              if sizes[i] ~= prevSizes[i] then
+                redis.call('SET',KEYS[2*i+1],prefix..tostring(sizes[i]))
+              end
+            end
+            if total ~= initialTotal then
+              redis.call('SET',KEYS[2],tostring(total))
+            end
             return 1
             """;
 
@@ -497,6 +555,17 @@ public final class RedisPageCacheManager<T, ID> {
         queryIndexManager.withCompositeMutation(() -> { removeEntityUnfenced(id, false); return null; });
     }
 
+    void removeEntityAfterKeyDeletedWithPrefetch(ID id, String rawOwner, Map<String, String> metaValues) {
+        if (!queryIndexManager.hasCompositeSortIndexes()) {
+            removeEntityUnfencedWithPrefetch(id, false, rawOwner, metaValues);
+            return;
+        }
+        queryIndexManager.withCompositeMutation(() -> {
+            removeEntityUnfencedWithPrefetch(id, false, rawOwner, metaValues);
+            return null;
+        });
+    }
+
     private void removeEntityUnfenced(ID id, boolean deleteEntityKey) {
         recentTouches.forget(id);
         String namespace = metadata.redisNamespace();
@@ -519,8 +588,21 @@ public final class RedisPageCacheManager<T, ID> {
             metaResp = readPipeline.hgetAll(keyStrategy.indexMetaKey(namespace, idValue));
             readPipeline.sync();
         }
-        String rawOwner = ownerResp.get();
-        Map<String, String> metaValues = metaResp.get();
+        applyEntityRemovalUnfenced(id, deleteEntityKey, ownerKey, ownerResp.get(), metaResp.get());
+    }
+
+    private void removeEntityUnfencedWithPrefetch(
+            ID id, boolean deleteEntityKey, String rawOwner, Map<String, String> metaValues) {
+        recentTouches.forget(id);
+        String namespace = metadata.redisNamespace();
+        String ownerKey = keyStrategy.tenantHotOwnerKey(namespace, id);
+        applyEntityRemovalUnfenced(id, deleteEntityKey, ownerKey, rawOwner, metaValues);
+    }
+
+    private void applyEntityRemovalUnfenced(
+            ID id, boolean deleteEntityKey, String ownerKey, String rawOwner, Map<String, String> metaValues) {
+        String namespace = metadata.redisNamespace();
+        String idValue = String.valueOf(id);
         boolean hasActiveTenantOwner = false;
         boolean deleteStaleOwnerKey = false;
         if (rawOwner != null) {
@@ -818,19 +900,33 @@ public final class RedisPageCacheManager<T, ID> {
             return;
         }
         String pageKey = keyStrategy.pageKey(metadata.redisNamespace(), pageWindow.pageNumber());
-        jedis.commands().del(pageKey);
         if (entities == null || entities.isEmpty()) {
+            jedis.commands().del(pageKey);
             return;
         }
-        String[] ids =
-                entities.stream()
-                        .map(metadata.idAccessor())
-                        .map(String::valueOf)
-                        .toArray(String[]::new);
+        int size = entities.size();
+        String[] ids = new String[size];
+        var idAccessor = metadata.idAccessor();
+        for (int i = 0; i < size; i++) {
+            ids[i] = String.valueOf(idAccessor.apply(entities.get(i)));
+        }
+        long pageTtlSeconds = effectiveCachePolicy().pageTtlSeconds();
+        var writePipeline = openPipelineQuietly(jedis);
+        if (writePipeline != null) {
+            try (writePipeline) {
+                writePipeline.del(pageKey);
+                writePipeline.rpush(pageKey, ids);
+                if (pageTtlSeconds > 0L) {
+                    writePipeline.expire(pageKey, pageTtlSeconds);
+                }
+                writePipeline.sync();
+            }
+            return;
+        }
+        jedis.commands().del(pageKey);
         jedis.commands().rpush(pageKey, ids);
-        CachePolicy effectiveCachePolicy = effectiveCachePolicy();
-        if (effectiveCachePolicy.pageTtlSeconds() > 0) {
-            jedis.commands().expire(pageKey, effectiveCachePolicy.pageTtlSeconds());
+        if (pageTtlSeconds > 0L) {
+            jedis.commands().expire(pageKey, pageTtlSeconds);
         }
     }
 
@@ -979,9 +1075,7 @@ public final class RedisPageCacheManager<T, ID> {
                 long evictCount = tenantSize - quota.maxHotRows() + 1L;
                 List<String> evictedIds =
                         jedis.commands().zrange(tenantSetKey, 0, Math.max(0L, evictCount - 1L));
-                for (String evictedId : evictedIds) {
-                    removeEntity((ID) evictedId);
-                }
+                removeTenantEvictedBatch(evictedIds, tenantSetKey, payloadBytesKey);
                 recordEviction(evictedIds.size());
             }
         }
@@ -1174,9 +1268,10 @@ public final class RedisPageCacheManager<T, ID> {
             long estimatedPayloadBytes,
             long replacedPayloadBytes) {
         long incomingPayloadBytes = Math.max(1L, estimatedPayloadBytes);
+        long budgetBytes = quota.memoryBudgetBytes();
         if (tenantProjectedMemoryBytes(
-                        tenantSetKey, payloadBytesKey, incomingPayloadBytes, replacedPayloadBytes)
-                <= quota.memoryBudgetBytes()) {
+                        tenantSetKey, payloadBytesKey, incomingPayloadBytes, replacedPayloadBytes, budgetBytes)
+                <= budgetBytes) {
             return true;
         }
         if (!quota.evictOnBreach()) {
@@ -1190,8 +1285,8 @@ public final class RedisPageCacheManager<T, ID> {
                 incomingPayloadBytes,
                 replacedPayloadBytes);
         return tenantProjectedMemoryBytes(
-                        tenantSetKey, payloadBytesKey, incomingPayloadBytes, replacedPayloadBytes)
-                <= quota.memoryBudgetBytes();
+                        tenantSetKey, payloadBytesKey, incomingPayloadBytes, replacedPayloadBytes, budgetBytes)
+                <= budgetBytes;
     }
 
     private void evictUntilTenantMemoryFits(
@@ -1201,49 +1296,200 @@ public final class RedisPageCacheManager<T, ID> {
             TenantCacheQuota quota,
             long incomingPayloadBytes,
             long replacedPayloadBytes) {
+        long budgetBytes = quota.memoryBudgetBytes();
         int attempts = 0;
-        while (tenantProjectedMemoryBytes(
-                        tenantSetKey, payloadBytesKey, incomingPayloadBytes, replacedPayloadBytes)
-                > quota.memoryBudgetBytes()) {
-            List<String> candidates = jedis.commands().zrange(tenantSetKey, 0, 15);
+        long projected;
+        while ((projected =
+                        tenantProjectedMemoryBytes(
+                                tenantSetKey,
+                                payloadBytesKey,
+                                incomingPayloadBytes,
+                                replacedPayloadBytes,
+                                budgetBytes))
+                > budgetBytes) {
+            List<String> candidates = jedis.commands().zrange(tenantSetKey, 0, 31);
             if (candidates == null || candidates.isEmpty()) {
                 return;
             }
-            boolean evicted = false;
-            for (String candidate : candidates) {
-                if (candidate.equals(protectedId)) {
-                    continue;
+            List<String> eligible = new ArrayList<>(candidates.size());
+            for (int i = 0; i < candidates.size(); i++) {
+                String candidate = candidates.get(i);
+                if (!candidate.equals(protectedId)) {
+                    eligible.add(candidate);
                 }
-                removeEntity((ID) candidate);
-                recordEviction(1);
-                evicted = true;
-                break;
             }
-            attempts++;
-            if (!evicted || attempts > 1_024) {
+            if (eligible.isEmpty()) {
                 return;
+            }
+            long excessBytes = projected - budgetBytes;
+            String namespace = metadata.redisNamespace();
+            String[] ownerKeys = new String[eligible.size()];
+            for (int i = 0; i < eligible.size(); i++) {
+                ownerKeys[i] = keyStrategy.tenantHotOwnerKey(namespace, eligible.get(i));
+            }
+            List<String> rawOwners = jedis.mget(ownerKeys);
+            List<String> victims = new ArrayList<>(eligible.size());
+            long reclaimedBytes = 0L;
+            for (int i = 0; i < eligible.size(); i++) {
+                victims.add(eligible.get(i));
+                String rawOwner = rawOwners != null && i < rawOwners.size() ? rawOwners.get(i) : null;
+                long ownerBytes = rawOwner == null ? 0L : TenantOwnerRecord.decode(rawOwner).payloadBytes();
+                reclaimedBytes += Math.max(1L, ownerBytes);
+                if (reclaimedBytes >= excessBytes) {
+                    break;
+                }
+            }
+            removeTenantEvictedBatch(victims, tenantSetKey, payloadBytesKey);
+            recordEviction(victims.size());
+            attempts++;
+            if (attempts > 1_024) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Batched tenant eviction executed while the caller already holds {@code tenantSetKey}'s
+     * admission lock. Collapses per-victim sequential removals into 2 pipelined RTTs.
+     */
+    @SuppressWarnings("unchecked")
+    private void removeTenantEvictedBatch(
+            List<String> evictedIds, String lockedTenantSetKey, String lockedPayloadBytesKey) {
+        if (evictedIds == null || evictedIds.isEmpty()) {
+            return;
+        }
+        if (evictedIds.size() == 1) {
+            removeEntity((ID) evictedIds.get(0));
+            return;
+        }
+        if (!queryIndexManager.hasCompositeSortIndexes()) {
+            removeTenantEvictedBatchUnfenced(evictedIds, lockedTenantSetKey, lockedPayloadBytesKey);
+            return;
+        }
+        queryIndexManager.withCompositeMutation(() -> {
+            removeTenantEvictedBatchUnfenced(evictedIds, lockedTenantSetKey, lockedPayloadBytesKey);
+            return null;
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private void removeTenantEvictedBatchUnfenced(
+            List<String> evictedIds, String lockedTenantSetKey, String lockedPayloadBytesKey) {
+        int count = evictedIds.size();
+        String namespace = metadata.redisNamespace();
+        for (int i = 0; i < count; i++) {
+            recentTouches.forget((ID) evictedIds.get(i));
+        }
+        var readPipeline = openPipelineQuietly(jedis);
+        if (readPipeline == null) {
+            for (int i = 0; i < count; i++) {
+                removeEntityUnfenced((ID) evictedIds.get(i), true);
+            }
+            return;
+        }
+        List<redis.clients.jedis.Response<String>> ownerResponses = new ArrayList<>(count);
+        List<redis.clients.jedis.Response<Map<String, String>>> metaResponses = new ArrayList<>(count);
+        try (readPipeline) {
+            for (int i = 0; i < count; i++) {
+                String idValue = evictedIds.get(i);
+                ownerResponses.add(readPipeline.get(keyStrategy.tenantHotOwnerKey(namespace, idValue)));
+                metaResponses.add(readPipeline.hgetAll(keyStrategy.indexMetaKey(namespace, idValue)));
+            }
+            readPipeline.sync();
+        }
+        List<Map<String, String>> metaValuesList = new ArrayList<>(count);
+        List<String> sameTenantIds = new ArrayList<>(count);
+        List<String> otherTenantIds = null;
+        long sameTenantReclaimedBytes = 0L;
+        for (int i = 0; i < count; i++) {
+            String idValue = evictedIds.get(i);
+            String rawOwner = ownerResponses.get(i).get();
+            if (rawOwner != null) {
+                TenantOwnerRecord ownerRecord = TenantOwnerRecord.decode(rawOwner);
+                if (lockedTenantSetKey.equals(ownerRecord.tenantSetKey())) {
+                    sameTenantIds.add(idValue);
+                    if (lockedPayloadBytesKey != null
+                            && lockedPayloadBytesKey.equals(ownerRecord.payloadBytesKey())) {
+                        sameTenantReclaimedBytes += Math.max(0L, ownerRecord.payloadBytes());
+                    } else if (ownerRecord.payloadBytesKey() != null && ownerRecord.payloadBytes() > 0L) {
+                        if (otherTenantIds == null) {
+                            otherTenantIds = new ArrayList<>();
+                        }
+                        otherTenantIds.add(idValue);
+                    }
+                } else if (ownerRecord.tenantSetKey() != null) {
+                    if (otherTenantIds == null) {
+                        otherTenantIds = new ArrayList<>();
+                    }
+                    otherTenantIds.add(idValue);
+                } else {
+                    sameTenantIds.add(idValue);
+                }
+            } else {
+                sameTenantIds.add(idValue);
+            }
+            metaValuesList.add(metaResponses.get(i).get());
+        }
+        String hotSetKey = keyStrategy.hotSetKey(namespace);
+        String[] allIdsArr = evictedIds.toArray(String[]::new);
+        redis.clients.jedis.Response<Long> remainingBytesResp = null;
+        try (var writePipeline = jedis.pipeline()) {
+            for (int i = 0; i < count; i++) {
+                writePipeline.del(keyStrategy.entityKey(namespace, evictedIds.get(i)));
+            }
+            writePipeline.zrem(hotSetKey, allIdsArr);
+            if (!sameTenantIds.isEmpty()) {
+                writePipeline.zrem(lockedTenantSetKey, sameTenantIds.toArray(String[]::new));
+                for (int i = 0; i < sameTenantIds.size(); i++) {
+                    writePipeline.del(keyStrategy.tenantHotOwnerKey(namespace, sameTenantIds.get(i)));
+                }
+            }
+            if (sameTenantReclaimedBytes > 0L && lockedPayloadBytesKey != null) {
+                remainingBytesResp = writePipeline.decrBy(lockedPayloadBytesKey, sameTenantReclaimedBytes);
+            }
+            queryIndexManager.appendBatchDeleteCommands(writePipeline, evictedIds, metaValuesList);
+            writePipeline.sync();
+        }
+        if (remainingBytesResp != null) {
+            Long remaining = remainingBytesResp.get();
+            if (remaining != null && remaining <= 0L) {
+                jedis.commands().del(lockedPayloadBytesKey);
+            }
+        }
+        if (otherTenantIds != null) {
+            for (int i = 0; i < otherTenantIds.size(); i++) {
+                removeTenantMembership((ID) otherTenantIds.get(i));
             }
         }
     }
 
     private boolean tenantWithinMemoryBudget(
             String tenantSetKey, String payloadBytesKey, TenantCacheQuota quota) {
-        return tenantProjectedMemoryBytes(tenantSetKey, payloadBytesKey, 0L, 0L)
-                <= quota.memoryBudgetBytes();
+        long budgetBytes = quota.memoryBudgetBytes();
+        return tenantProjectedMemoryBytes(tenantSetKey, payloadBytesKey, 0L, 0L, budgetBytes)
+                <= budgetBytes;
     }
 
     private long tenantProjectedMemoryBytes(
             String tenantSetKey,
             String payloadBytesKey,
             long incomingPayloadBytes,
-            long replacedPayloadBytes) {
+            long replacedPayloadBytes,
+            long budgetBytes) {
         long currentPayloadBytes =
                 Math.max(
                         0L,
                         parseLong(jedis.commands().get(payloadBytesKey), 0L)
                                 - Math.max(0L, replacedPayloadBytes));
-        return currentPayloadBytes
-                + Math.max(0L, incomingPayloadBytes)
+        long base = currentPayloadBytes + Math.max(0L, incomingPayloadBytes);
+        if (budgetBytes > 0L) {
+            long sz = jedis.commands().zcard(tenantSetKey);
+            long estimated = base + sz * 112L + 256L;
+            if (estimated < (budgetBytes * 85L) / 100L) {
+                return estimated;
+            }
+        }
+        return base
                 + redisMemoryUsage(tenantSetKey)
                 + redisMemoryUsage(payloadBytesKey);
     }
@@ -1266,7 +1512,7 @@ public final class RedisPageCacheManager<T, ID> {
         if (encoded == null || encoded.isEmpty()) {
             return 1L;
         }
-        return encoded.getBytes(StandardCharsets.UTF_8).length + 128L;
+        return com.reactor.cachedb.core.codec.Utf8Length.of(encoded) + 128L;
     }
 
     private TenantOwnerRecord readTenantOwner(ID id) {

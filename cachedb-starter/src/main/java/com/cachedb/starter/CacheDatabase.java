@@ -396,7 +396,7 @@ public final class CacheDatabase implements CacheSession, AutoCloseable {
             clusterKeys.registeredNamespaces(() -> entityRegistry.all().stream()
                     .map(binding -> binding.metadata().redisNamespace()).distinct().sorted().toList());
         this.routeCoverageStore =
-                new RedisRouteCoverageStore(backgroundJedis, config.keyspace().keyPrefix());
+                new RedisRouteCoverageStore(foregroundJedis, backgroundJedis, config.keyspace().keyPrefix(), 1_000L);
         this.idGenerator =
                 new RedisCacheIdGenerator(
                         backgroundJedis, config.keyspace().keyPrefix() + ":sequence");

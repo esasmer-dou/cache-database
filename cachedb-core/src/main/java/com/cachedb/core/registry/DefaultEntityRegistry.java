@@ -32,12 +32,13 @@ public final class DefaultEntityRegistry implements EntityRegistry {
 
     private static final class RegistrySnapshot {
         static final RegistrySnapshot EMPTY = new RegistrySnapshot(
-                Map.of(), Map.of(), java.util.List.of(), java.util.List.of(), Map.of(), Map.of());
+                Map.of(), Map.of(), java.util.List.of(), java.util.List.of(), false, Map.of(), Map.of());
 
         final Map<String, EntityBinding<?, ?>> byName;
         final Map<Class<?>, EntityBinding<?, ?>> byType;
         final java.util.List<EntityBinding<?, ?>> all;
         final java.util.List<EntityBinding<?, ?>> tenantProtected;
+        final boolean hasEncryptedEntities;
         final Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionsByEntity;
         final Map<String, java.util.List<EntityProjectionBinding<?, ?, ?>>> projectionListsByEntity;
 
@@ -46,12 +47,14 @@ public final class DefaultEntityRegistry implements EntityRegistry {
                 Map<Class<?>, EntityBinding<?, ?>> byType,
                 java.util.List<EntityBinding<?, ?>> all,
                 java.util.List<EntityBinding<?, ?>> tenantProtected,
+                boolean hasEncryptedEntities,
                 Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionsByEntity,
                 Map<String, java.util.List<EntityProjectionBinding<?, ?, ?>>> projectionListsByEntity) {
             this.byName = byName;
             this.byType = byType;
             this.all = all;
             this.tenantProtected = tenantProtected;
+            this.hasEncryptedEntities = hasEncryptedEntities;
             this.projectionsByEntity = projectionsByEntity;
             this.projectionListsByEntity = projectionListsByEntity;
         }
@@ -65,12 +68,17 @@ public final class DefaultEntityRegistry implements EntityRegistry {
                 ? java.util.List.of()
                 : java.util.List.copyOf(bindings.values());
         Map<Class<?>, EntityBinding<?, ?>> byTypeCopy;
+        boolean hasEncrypted = false;
         if (allCopy.isEmpty()) {
             byTypeCopy = Map.of();
         } else {
             java.util.HashMap<Class<?>, EntityBinding<?, ?>> typeMap = java.util.HashMap.newHashMap(allCopy.size());
             for (EntityBinding<?, ?> binding : allCopy) {
                 typeMap.putIfAbsent(binding.metadata().entityType(), binding);
+                if (!hasEncrypted
+                        && com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(binding.metadata())) {
+                    hasEncrypted = true;
+                }
             }
             byTypeCopy = Map.copyOf(typeMap);
         }
@@ -100,7 +108,13 @@ public final class DefaultEntityRegistry implements EntityRegistry {
             projByEntity = Map.copyOf(mapCopy);
             projLists = Map.copyOf(listCopy);
         }
-        snapshot = new RegistrySnapshot(byNameCopy, byTypeCopy, allCopy, protectedCopy, projByEntity, projLists);
+        snapshot = new RegistrySnapshot(
+                byNameCopy, byTypeCopy, allCopy, protectedCopy, hasEncrypted, projByEntity, projLists);
+    }
+
+    @Override
+    public boolean hasEncryptedEntities() {
+        return snapshot.hasEncryptedEntities;
     }
 
     @Override public Collection<EntityBinding<?,?>> tenantProtectedBindings(){

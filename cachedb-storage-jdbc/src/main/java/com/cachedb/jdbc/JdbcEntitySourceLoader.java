@@ -51,8 +51,24 @@ public final class JdbcEntitySourceLoader<T, ID>
     private final String versionColumnSql;
     private final String loadByIdSqlPrefix;
     private final String loadVersionByIdSqlPrefix;
+    private final String deletedColumnSql;
+    private final String tenantColumnSql;
+    private final String deletedPredicateSql;
+    private final String loadByIdNoTenantSql;
+    private final String loadVersionByIdNoTenantSql;
+    private final String loadPageNoTenantSql;
     private final Set<String> allowedColumns;
     private final JdbcQueryDialect dialect;
+    private final boolean postgresDialect;
+    private volatile CachedLoaderMapping cachedMapping;
+
+    private record CachedLoaderMapping(
+            int columnCount,
+            int[] ordinals,
+            int versionOrdinal,
+            RowSchema rowSchema) {}
+
+    private record PgAnyArrayParam(String pgTypeName, Object[] elements) {}
 
     public JdbcEntitySourceLoader(
             DataSource dataSource,
@@ -114,21 +130,57 @@ public final class JdbcEntitySourceLoader<T, ID>
             this.versionColumnSql = null;
         }
         if (metadata.deletedColumn() != null && !metadata.deletedColumn().isBlank()) {
-            this.allowedColumns.add(requireIdentifier(metadata.deletedColumn(), "deletedColumn"));
+            this.deletedColumnSql = requireIdentifier(metadata.deletedColumn(), "deletedColumn");
+            this.allowedColumns.add(this.deletedColumnSql);
+            this.deletedPredicateSql = " AND (" + this.deletedColumnSql + " IS NULL OR " + this.deletedColumnSql + " <> ?)";
+        } else {
+            this.deletedColumnSql = null;
+            this.deletedPredicateSql = "";
         }
+        if (metadata.tenantFieldName() != null && !metadata.tenantFieldName().isBlank()
+                && this.allowedColumns.contains(metadata.tenantFieldName().trim())) {
+            this.tenantColumnSql = metadata.tenantFieldName().trim();
+        } else {
+            this.tenantColumnSql = null;
+        }
+        this.postgresDialect = this.dialect.name() != null
+                && this.dialect.name().toLowerCase(Locale.ROOT).contains("postgres");
         this.loadByIdSqlPrefix = "SELECT " + this.selectListSql + " FROM " + this.tableName + " WHERE " + this.idColumnSql + " = ?";
         this.loadVersionByIdSqlPrefix = this.versionColumnSql == null
                 ? null
                 : "SELECT " + this.versionColumnSql + " FROM " + this.tableName + " WHERE " + this.idColumnSql + "=?";
+        this.loadByIdNoTenantSql = this.deletedPredicateSql.isEmpty()
+                ? this.loadByIdSqlPrefix
+                : this.loadByIdSqlPrefix + this.deletedPredicateSql;
+        this.loadVersionByIdNoTenantSql = this.loadVersionByIdSqlPrefix == null
+                ? null
+                : (this.deletedPredicateSql.isEmpty()
+                        ? this.loadVersionByIdSqlPrefix
+                        : this.loadVersionByIdSqlPrefix + this.deletedPredicateSql);
+        this.loadPageNoTenantSql = "SELECT " + this.selectListSql
+                + " FROM " + this.tableName
+                + " WHERE 1 = 1"
+                + this.deletedPredicateSql
+                + " ORDER BY " + this.idColumnSql + " ASC"
+                + this.dialect.offsetFetchClause();
     }
 
     @Override
     public Optional<VersionedEntity<T>> loadVersionedById(ID id) {
         Objects.requireNonNull(id, "id");
+        String tenant = com.reactor.cachedb.core.tenant.TenantAccess.active(metadata);
         ArrayList<Object> parameters = new ArrayList<>(3);
         parameters.add(id);
-        String active = activePredicate(parameters);
-        String sql = active.isEmpty() ? loadByIdSqlPrefix : loadByIdSqlPrefix + active;
+        String sql;
+        if (tenant == null) {
+            if (deletedColumnSql != null) {
+                parameters.add(metadata.deletedMarkerValue());
+            }
+            sql = loadByIdNoTenantSql;
+        } else {
+            String active = activePredicate(parameters);
+            sql = active.isEmpty() ? loadByIdSqlPrefix : loadByIdSqlPrefix + active;
+        }
         List<VersionedEntity<T>> rows = executeVersioned(sql, parameters, 1);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
@@ -170,12 +222,21 @@ public final class JdbcEntitySourceLoader<T, ID>
         Objects.requireNonNull(id, "id");
         var parameters = new ArrayList<Object>(3);
         parameters.add(id);
-        String prefix = loadVersionByIdSqlPrefix != null
-                ? loadVersionByIdSqlPrefix
-                : "SELECT " + requireAllowedColumn(metadata.versionColumn()) + " FROM " + tableName
-                        + " WHERE " + idColumnSql + "=?";
-        String active = activePredicate(parameters);
-        String sql = active.isEmpty() ? prefix : prefix + active;
+        String sql;
+        String tenant = com.reactor.cachedb.core.tenant.TenantAccess.active(metadata);
+        if (tenant == null && loadVersionByIdNoTenantSql != null) {
+            if (deletedColumnSql != null) {
+                parameters.add(metadata.deletedMarkerValue());
+            }
+            sql = loadVersionByIdNoTenantSql;
+        } else {
+            String prefix = loadVersionByIdSqlPrefix != null
+                    ? loadVersionByIdSqlPrefix
+                    : "SELECT " + requireAllowedColumn(metadata.versionColumn()) + " FROM " + tableName
+                            + " WHERE " + idColumnSql + "=?";
+            String active = activePredicate(parameters);
+            sql = active.isEmpty() ? prefix : prefix + active;
+        }
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(sql)) {
             statement.setQueryTimeout(queryTimeoutSeconds);
             statement.setMaxRows(1);
@@ -199,16 +260,13 @@ public final class JdbcEntitySourceLoader<T, ID>
             return loadVersionedQuery(QuerySpec.allOf().offsetBy(normalized.offset()).limitTo(boundedLimit(normalized.pageSize()))
                     .orderBy(QuerySort.asc(metadata.idColumn())));
         int pageSize = boundedLimit(normalized.pageSize());
-        ArrayList<Object> parameters = new ArrayList<>();
-        String sql = "SELECT " + selectList()
-                + " FROM " + tableName
-                + " WHERE 1 = 1"
-                + activePredicate(parameters)
-                + " ORDER BY " + requireAllowedColumn(metadata.idColumn()) + " ASC"
-                + dialect.offsetFetchClause();
+        ArrayList<Object> parameters = new ArrayList<>(3);
+        if (deletedColumnSql != null) {
+            parameters.add(metadata.deletedMarkerValue());
+        }
         parameters.add(Math.max(0, normalized.offset()));
         parameters.add(pageSize);
-        return executeVersioned(sql, parameters, pageSize);
+        return executeVersioned(loadPageNoTenantSql, parameters, pageSize);
     }
 
     @Override
@@ -246,10 +304,11 @@ public final class JdbcEntitySourceLoader<T, ID>
     ) {
         int boundedExpectedLimit = boundedLimit(expectedLimit);
         try (Connection connection = dataSource.getConnection()) {
-            boolean streamPg = boundedExpectedLimit > 256 && isRealPostgres(connection) && connection.getAutoCommit();
+            boolean streamPg = boundedExpectedLimit > 256 && (postgresDialect || isRealPostgres(connection)) && connection.getAutoCommit();
             if (streamPg) {
                 connection.setAutoCommit(false);
             }
+            ArrayList<java.sql.Array> createdArrays = null;
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setQueryTimeout(queryTimeoutOverrideSeconds > 0
                         ? queryTimeoutOverrideSeconds
@@ -259,28 +318,47 @@ public final class JdbcEntitySourceLoader<T, ID>
                         : Math.min(boundedExpectedLimit, maxRows));
                 statement.setMaxRows(boundedExpectedLimit);
                 for (int index = 0; index < parameters.size(); index++) {
-                    dialect.bindParameter(statement, index + 1, parameters.get(index));
+                    Object param = parameters.get(index);
+                    if (param instanceof PgAnyArrayParam anyArr) {
+                        java.sql.Array sqlArray = connection.createArrayOf(anyArr.pgTypeName(), anyArr.elements());
+                        if (createdArrays == null) createdArrays = new ArrayList<>(2);
+                        createdArrays.add(sqlArray);
+                        statement.setArray(index + 1, sqlArray);
+                    } else {
+                        dialect.bindParameter(statement, index + 1, param);
+                    }
                 }
                 try (ResultSet resultSet = statement.executeQuery()) {
                     ArrayList<VersionedEntity<T>> rows = new ArrayList<>(Math.min(boundedExpectedLimit, 128));
-                    String[] columnLabels = null;
                     boolean directRs = codec.directResultSetAccess();
                     int[] ordinals = null;
                     int versionOrdinal = -1;
                     RowSchema rowSchema = null;
+                    boolean mappingResolved = false;
                     while (resultSet.next()) {
                         if (rows.size() >= boundedExpectedLimit) {
                             throw new IllegalStateException("JDBC source loader exceeded maxRows=" + boundedExpectedLimit
                                     + " for " + metadata.entityName());
                         }
-                        if (columnLabels == null) {
-                            columnLabels = extractColumnLabels(resultSet.getMetaData());
-                            if (directRs) {
-                                ordinals = codec.resolveResultSetOrdinals(columnLabels);
-                                versionOrdinal = findVersionOrdinal(columnLabels);
+                        if (!mappingResolved) {
+                            ResultSetMetaData md = resultSet.getMetaData();
+                            int colCount = md.getColumnCount();
+                            CachedLoaderMapping cached = cachedMapping;
+                            if (cached != null && cached.columnCount() == colCount) {
+                                ordinals = cached.ordinals();
+                                versionOrdinal = cached.versionOrdinal();
+                                rowSchema = cached.rowSchema();
                             } else {
-                                rowSchema = RowSchema.of(columnLabels);
+                                String[] columnLabels = extractColumnLabels(md);
+                                if (directRs) {
+                                    ordinals = codec.resolveResultSetOrdinals(columnLabels);
+                                    versionOrdinal = findVersionOrdinal(columnLabels);
+                                } else {
+                                    rowSchema = RowSchema.of(columnLabels);
+                                }
+                                cachedMapping = new CachedLoaderMapping(colCount, ordinals, versionOrdinal, rowSchema);
                             }
+                            mappingResolved = true;
                         }
                         if (directRs) {
                             T entity = codec.fromResultSet(resultSet, ordinals);
@@ -296,6 +374,11 @@ public final class JdbcEntitySourceLoader<T, ID>
                     return List.copyOf(rows);
                 }
             } finally {
+                if (createdArrays != null) {
+                    for (int i = 0; i < createdArrays.size(); i++) {
+                        try { createdArrays.get(i).free(); } catch (SQLException | UnsupportedOperationException ignored) { }
+                    }
+                }
                 if (streamPg) {
                     try { connection.rollback(); } catch (SQLException ignored) { }
                     try { connection.setAutoCommit(true); } catch (SQLException ignored) { }
@@ -577,6 +660,13 @@ public final class JdbcEntitySourceLoader<T, ID>
             throw new IllegalArgumentException("IN filter for " + metadata.entityName()
                     + " has " + values.size() + " values but maxRows=" + maxRows);
         }
+        if (postgresDialect && values.size() >= 16) {
+            PgAnyArrayParam pgAny = tryBuildPgAnyArray(values);
+            if (pgAny != null) {
+                parameters.add(pgAny);
+                return column + " = ANY(?)";
+            }
+        }
         int chunkSize = Math.max(1, dialect.maxInListExpressions());
         StringJoiner chunks = new StringJoiner(" OR ", "(", ")");
         for (int start = 0; start < values.size(); start += chunkSize) {
@@ -624,20 +714,50 @@ public final class JdbcEntitySourceLoader<T, ID>
         return joiner.toString();
     }
 
+    private static PgAnyArrayParam tryBuildPgAnyArray(List<Object> values) {
+        Object first = values.get(0);
+        if (first == null) return null;
+        String pgType;
+        Class<?> expectedClass;
+        if (first instanceof Long) {
+            pgType = "int8";
+            expectedClass = Long.class;
+        } else if (first instanceof Integer) {
+            pgType = "int4";
+            expectedClass = Integer.class;
+        } else if (first instanceof String) {
+            pgType = "text";
+            expectedClass = String.class;
+        } else if (first instanceof java.util.UUID) {
+            pgType = "uuid";
+            expectedClass = java.util.UUID.class;
+        } else {
+            return null;
+        }
+        Object[] elements = new Object[values.size()];
+        for (int i = 0; i < values.size(); i++) {
+            Object v = values.get(i);
+            if (v == null || v.getClass() != expectedClass) {
+                return null;
+            }
+            elements[i] = v;
+        }
+        return new PgAnyArrayParam(pgType, elements);
+    }
+
     private String activePredicate(List<Object> parameters) {
         String tenant = com.reactor.cachedb.core.tenant.TenantAccess.active(metadata);
         String tenantPredicate = "";
         if (tenant != null) {
             parameters.add(tenant);
-            tenantPredicate = " AND " + requireAllowedColumn(metadata.tenantFieldName()) + " = ?";
+            String col = tenantColumnSql != null ? tenantColumnSql : requireAllowedColumn(metadata.tenantFieldName());
+            tenantPredicate = " AND " + col + " = ?";
         }
-        String deletedColumn = metadata.deletedColumn();
-        if (deletedColumn == null || deletedColumn.isBlank()) {
+        if (deletedColumnSql == null) {
             return tenantPredicate;
         }
         parameters.add(metadata.deletedMarkerValue());
-        return tenantPredicate + " AND (" + requireAllowedColumn(deletedColumn) + " IS NULL OR "
-                + requireAllowedColumn(deletedColumn) + " <> ?)";
+        return tenantPredicate.isEmpty() ? deletedPredicateSql : tenantPredicate + deletedPredicateSql;
     }
 
     private int boundedLimit(int requestedLimit) {

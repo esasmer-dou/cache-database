@@ -89,6 +89,9 @@ public final class QueryEvaluator {
         if (values == null || values.isEmpty()) {
             return false;
         }
+        if (values instanceof QueryFilter.IndexedInList indexed) {
+            return indexed.containsValue(left);
+        }
         int size = values.size();
         if (size <= IN_SET_THRESHOLD) {
             for (int i = 0; i < size; i++) {
@@ -109,6 +112,15 @@ public final class QueryEvaluator {
         }
         inCache.set(slot, new InLookup(values, set));
         return set.contains(left);
+    }
+
+    public int compareMaps(Map<String, Object> left, Map<String, Object> right, QuerySort sort) {
+        if (sort.direction() == QuerySortDirection.DESC) {
+            Map<String, Object> swap = left;
+            left = right;
+            right = swap;
+        }
+        return compareSortValues(left.get(sort.column()), right.get(sort.column()));
     }
 
     public Comparator<Map<String, Object>> comparator(QuerySort sort) {

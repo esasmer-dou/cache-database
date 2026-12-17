@@ -47,6 +47,7 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
     private final Settings settings;
     private final List<String> fields;
     private final String lease,epoch,sort,select,owners,snapshot,mutation,scope;
+    private final int mutationUtf8Bytes;
     private final Semaphore capacity=new Semaphore(1);
 
     public RedisRetentionAdapter(RedisClientOperations redis,RedisKeyStrategy keys,EntityMetadata<T,ID> metadata,
@@ -78,6 +79,7 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
         select=RedisRetentionScripts.read("select"); owners=RedisRetentionScripts.read("owners"); snapshot=RedisRetentionScripts.read("snapshot");
         mutation=policy.action()==RetentionPolicy.Action.DELETE ? RedisRetentionScripts.mutation(functions)
                 : RedisRetentionScripts.read("mutate");
+        mutationUtf8Bytes=Math.toIntExact(com.reactor.cachedb.core.codec.Utf8Length.of(mutation));
         redis.requireSameSlot(List.of(lease,epoch,sort,keys.entityKey(ns,""),keys.versionKey(ns,""),
                 keys.indexMetaKey(ns,""),keys.writeStreamKey(settings.stream(),ns),
                 keys.compactionStatsKey(ns),keys.compactionStreamKey(settings.compactionStream(),ns,"",settings.compactionShards())));
@@ -101,17 +103,18 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
             if (acquired==null || Boolean.FALSE.equals(acquired)) throw new RetentionException(BUSY);
             token=text(acquired); long cutoff=policy.cutoff(clock), deadline=System.nanoTime()+30_000_000_000L;
             int examined=0,evicted=0,cleaned=0,accepted=0,skipped=0,offset=0; boolean exhausted=false;
+            HashMap<String,String> ownerTokenCache=new HashMap<>();
             for (int step=0; step<256 && examined<maxRows && System.nanoTime()<deadline; step++) {
                 renew(token);
                 List<Candidate> candidates=select(token,cutoff,offset,Math.min(128,maxRows-examined));
                 if (candidates.isEmpty()) { exhausted=true; break; }
-                List<Row> rows=snapshot(token,candidates,cutoff);
+                List<Row> rows=snapshot(token,candidates,cutoff,ownerTokenCache);
                 int proved=rows.size();
                 // Unprovable payload/ownership remains indexed and is skipped, never sourced from SQL.
                 int rejected=candidates.size()-proved;
                 examined+=rejected; skipped+=rejected; offset+=rejected;
                 if (rows.isEmpty()) continue;
-                var command=new Command(token,cutoff);
+                var command=new Command(token,cutoff,ownerTokenCache);
                 var admitted=new ArrayList<Row>();
                 for (Row row:rows) {
                     if (!command.add(row)) break;
@@ -166,21 +169,31 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
     private void invalidate(List<Row> rows) {
         if (local!=null) for (Row row:rows) local.invalidate(row.candidate().id());
     }
-    private String generationKey(String owner) {
-        return keys.namespacePrefix(metadata.redisNamespace())+":generation:"+hash(metadata.redisNamespace()+"\0"+owner);
+    private String ownerToken(String owner, Map<String,String> cache) {
+        String existing=cache.get(owner);
+        if (existing!=null) return existing;
+        String computed=hash(metadata.redisNamespace()+"\0"+owner);
+        if (cache.size()<256) cache.put(owner,computed);
+        return computed;
     }
-    private List<Row> snapshot(String token,List<Candidate> candidates,long cutoff) {
+    private String generationKey(String owner, Map<String,String> cache) {
+        return keys.namespacePrefix(metadata.redisNamespace())+":generation:"+ownerToken(owner,cache);
+    }
+    private List<Row> snapshot(String token,List<Candidate> candidates,long cutoff,Map<String,String> ownerTokenCache) {
         String ns=metadata.redisNamespace();
-        var ownerKeys=new ArrayList<String>(); ownerKeys.add(lease);
+        var ownerKeys=new ArrayList<String>(candidates.size()+1); ownerKeys.add(lease);
         for (Candidate c:candidates) ownerKeys.add(keys.versionKey(ns,c.id())+":tenant");
         List<?> observedOwners=list(redis.eval(owners,ownerKeys,List.of(token)));
         if (observedOwners.size()!=candidates.size()) throw new RetentionException(STORAGE_FAILURE);
-        var readKeys=new ArrayList<String>(); readKeys.add(lease);
+        var readKeys=new ArrayList<String>(candidates.size()*6+1); readKeys.add(lease);
         for (int i=0;i<candidates.size();i++) {
             String id=candidates.get(i).id(),owner=text(observedOwners.get(i));
-            readKeys.addAll(List.of(keys.entityKey(ns,id),keys.versionKey(ns,id),keys.versionKey(ns,id)+":tenant",
-                    keys.tenantHotOwnerKey(ns,id),keys.indexMetaKey(ns,id),
-                    settings.generationGuarded()?generationKey(owner):lease));
+            readKeys.add(keys.entityKey(ns,id));
+            readKeys.add(keys.versionKey(ns,id));
+            readKeys.add(keys.versionKey(ns,id)+":tenant");
+            readKeys.add(keys.tenantHotOwnerKey(ns,id));
+            readKeys.add(keys.indexMetaKey(ns,id));
+            readKeys.add(settings.generationGuarded()?generationKey(owner,ownerTokenCache):lease);
         }
         var args=new ArrayList<String>(List.of(token,Integer.toString(candidates.size()),Integer.toString(fields.size()),
                 settings.generationGuarded()?"1":"0"));
@@ -210,11 +223,11 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
         }
         return result;
     }
-    private List<String> deleteArgs(Row row) {
+    private List<String> deleteArgs(Row row, String tenantToken) {
         ID id=decodeId.apply(row.candidate().id());
         if (!String.valueOf(id).equals(row.candidate().id())) throw new RetentionException(UNSUPPORTED_LAYOUT);
         var operation=new WriteOperation<T,ID>(OperationType.DELETE,metadata,id,Map.of(metadata.idColumn(),id),"",0,clock.instant(),null,Map.of());
-        var args=new ArrayList<String>();
+        var args=new ArrayList<String>(32);
         try (var context=(row.owner().isEmpty()?CacheTenantContext.administrative():CacheTenantContext.withTenant(row.owner()))) {
             args.addAll(mapper.deleteArgs(operation,guardrails,writeBehind,cachePolicy));
         }
@@ -222,15 +235,17 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
         while (args.size()<20) args.add("");
         args.add(row.version());
         if (settings.generationGuarded()) args.addAll(List.of("cachedb:generation:v1","9",row.generation(),
-                hash(metadata.redisNamespace()+"\0"+row.owner()),scope,"cachedb:version-range:v1","10","11"));
+                tenantToken,scope,"cachedb:version-range:v1","10","11"));
         return List.copyOf(args);
     }
     private final class Command {
         private final LinkedHashMap<String,Integer> positions=new LinkedHashMap<>();
         private final ArrayList<String> arguments=new ArrayList<>();
+        private final Map<String,String> ownerTokenCache;
         private int bytes,rows;
-        Command(String token,long cutoff) {
-            bytes=mutation.getBytes(StandardCharsets.UTF_8).length+256;
+        Command(String token,long cutoff,Map<String,String> ownerTokenCache) {
+            this.ownerTokenCache=ownerTokenCache;
+            bytes=mutationUtf8Bytes+256;
             key(lease); key(sort); arguments.add(token); arguments.add(policy.action().name());
             arguments.add(Long.toString(cutoff)); arguments.add("0");
         }
@@ -239,21 +254,21 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
             if (value.length()>8192) throw new RetentionException(INPUT_LIMIT);
             Integer known=positions.get(value);
             if (known!=null) return known;
-            bytes=Math.addExact(bytes,value.getBytes(StandardCharsets.UTF_8).length+16);
+            bytes=Math.addExact(bytes,Math.toIntExact(com.reactor.cachedb.core.codec.Utf8Length.of(value))+16);
             int next=positions.size()+1; positions.put(value,next); return next;
         }
-        void add(String value) { bytes=Math.addExact(bytes,value.getBytes(StandardCharsets.UTF_8).length+16); arguments.add(value); }
+        void add(String value) { bytes=Math.addExact(bytes,Math.toIntExact(com.reactor.cachedb.core.codec.Utf8Length.of(value))+16); arguments.add(value); }
         boolean add(Row row) {
             int oldSize=arguments.size(),oldKeys=positions.size(),oldBytes=bytes;
             String ns=metadata.redisNamespace(),id=row.candidate().id();
             add(id); add(row.candidate().score()); add(row.version()); add(row.owner()); add(row.hot()); add(row.payload());
-            String tenantToken=hash(ns+"\0"+row.owner());
-            add(Integer.toString(settings.generationGuarded()?key(generationKey(row.owner())):0));
+            String tenantToken=ownerToken(row.owner(),ownerTokenCache);
+            add(Integer.toString(settings.generationGuarded()?key(generationKey(row.owner(),ownerTokenCache)):0));
             boolean allocated=settings.generationGuarded() && policy.action()==RetentionPolicy.Action.DELETE;
             String allocator=keys.namespacePrefix(ns)+":security:version:"+tenantToken;
             add(Integer.toString(allocated?key(allocator):0));add(Integer.toString(allocated?key(allocator+":next"):0));
             add(row.generation()); add(tenantToken); add(scope);
-            List<String> normalArgs=policy.action()==RetentionPolicy.Action.DELETE ? deleteArgs(row) : List.of();
+            List<String> normalArgs=policy.action()==RetentionPolicy.Action.DELETE ? deleteArgs(row,tenantToken) : List.of();
             var invalidation=normalArgs.isEmpty() ? mapper.nearInvalidation(ns,id,cachePolicy)
                     : new RedisFunctionArgsMapper.NearInvalidation(normalArgs.get(16),normalArgs.get(17));
             add(invalidation.channel()); add(invalidation.message());

@@ -22,9 +22,19 @@ public final class PayloadCompressionCodec {
     public static final byte BINARY_MAGIC_0 = (byte) 0xCB;
     public static final byte BINARY_COMPRESSED_MAGIC_1 = (byte) 0x5A;
     private static final String PREFIX = "~Z:";
-    private static final Base64.Encoder BASE64_ENCODER = Base64.getEncoder();
-    private static final Base64.Decoder BASE64_DECODER = Base64.getDecoder();
+    private static final byte[] BASE64_ENCODE_TABLE =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] BASE64_DECODE_LUT = buildBase64DecodeLut();
     private static final int SCRATCH_BLOCK_SIZE = 8192;
+
+    private static byte[] buildBase64DecodeLut() {
+        byte[] lut = new byte[128];
+        Arrays.fill(lut, (byte) -1);
+        for (int i = 0; i < BASE64_ENCODE_TABLE.length; i++) {
+            lut[BASE64_ENCODE_TABLE[i]] = (byte) i;
+        }
+        return lut;
+    }
     private static final int MAX_POOLED_CODECS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
     private static final AtomicReference<DeflaterSlot> DEFLATER_STACK = new AtomicReference<>();
     private static final AtomicInteger DEFLATER_COUNT = new AtomicInteger();
@@ -253,10 +263,91 @@ public final class PayloadCompressionCodec {
                 outLen += n;
                 if (3L + 4L * ((outLen + 2L) / 3L) >= input.length) return payload;
             }
-            return PREFIX + BASE64_ENCODER.encodeToString(Arrays.copyOf(out, outLen));
+            return encodePrefixedBase64(out, outLen);
         } finally {
             releaseDeflater(slot);
         }
+    }
+
+    private static String encodePrefixedBase64(byte[] src, int len) {
+        int b64Len = ((len + 2) / 3) * 4;
+        byte[] dst = new byte[3 + b64Len];
+        dst[0] = '~';
+        dst[1] = 'Z';
+        dst[2] = ':';
+        int full = (len / 3) * 3;
+        int s = 0;
+        int d = 3;
+        while (s < full) {
+            int bits = ((src[s++] & 0xFF) << 16) | ((src[s++] & 0xFF) << 8) | (src[s++] & 0xFF);
+            dst[d++] = BASE64_ENCODE_TABLE[(bits >>> 18) & 0x3F];
+            dst[d++] = BASE64_ENCODE_TABLE[(bits >>> 12) & 0x3F];
+            dst[d++] = BASE64_ENCODE_TABLE[(bits >>> 6) & 0x3F];
+            dst[d++] = BASE64_ENCODE_TABLE[bits & 0x3F];
+        }
+        int rem = len - full;
+        if (rem == 1) {
+            int b0 = src[s] & 0xFF;
+            dst[d++] = BASE64_ENCODE_TABLE[b0 >>> 2];
+            dst[d++] = BASE64_ENCODE_TABLE[(b0 << 4) & 0x3F];
+            dst[d++] = '=';
+            dst[d] = '=';
+        } else if (rem == 2) {
+            int b0 = src[s] & 0xFF;
+            int b1 = src[s + 1] & 0xFF;
+            dst[d++] = BASE64_ENCODE_TABLE[b0 >>> 2];
+            dst[d++] = BASE64_ENCODE_TABLE[((b0 << 4) | (b1 >>> 4)) & 0x3F];
+            dst[d++] = BASE64_ENCODE_TABLE[(b1 << 2) & 0x3F];
+            dst[d] = '=';
+        }
+        return new String(dst, StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] decodePrefixedBase64(String payload, int start) {
+        int len = payload.length() - start;
+        if (len == 0) return new byte[0];
+        if ((len & 3) != 0) throw new IllegalArgumentException("Invalid Base64 length");
+        int pad = 0;
+        int end = payload.length();
+        if (payload.charAt(end - 1) == '=') {
+            pad = 1;
+            if (payload.charAt(end - 2) == '=') pad = 2;
+        }
+        int outLen = ((len >>> 2) * 3) - pad;
+        byte[] out = new byte[outLen];
+        int mainEnd = pad == 0 ? end : end - 4;
+        int s = start;
+        int d = 0;
+        while (s < mainEnd) {
+            int c0 = b64Val(payload.charAt(s++));
+            int c1 = b64Val(payload.charAt(s++));
+            int c2 = b64Val(payload.charAt(s++));
+            int c3 = b64Val(payload.charAt(s++));
+            int bits = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+            out[d++] = (byte) (bits >>> 16);
+            out[d++] = (byte) (bits >>> 8);
+            out[d++] = (byte) bits;
+        }
+        if (pad == 1) {
+            int c0 = b64Val(payload.charAt(s++));
+            int c1 = b64Val(payload.charAt(s++));
+            int c2 = b64Val(payload.charAt(s));
+            out[d++] = (byte) ((c0 << 2) | (c1 >>> 4));
+            out[d] = (byte) ((c1 << 4) | (c2 >>> 2));
+        } else if (pad == 2) {
+            int c0 = b64Val(payload.charAt(s++));
+            int c1 = b64Val(payload.charAt(s));
+            out[d] = (byte) ((c0 << 2) | (c1 >>> 4));
+        }
+        return out;
+    }
+
+    private static int b64Val(char c) {
+        if (c < 128) {
+            int v = BASE64_DECODE_LUT[c];
+            if (v >= 0) return v;
+        }
+        throw new CacheCodecException("Invalid compressed Base64 character");
     }
 
     public static String decompressIfNeeded(String payload, int maxBytes) {
@@ -268,13 +359,7 @@ public final class PayloadCompressionCodec {
         InflaterSlot slot = borrowInflater();
         Inflater inflater = slot.inflater;
         try {
-            byte[] encoded = new byte[payload.length() - PREFIX.length()];
-            for (int i = 0; i < encoded.length; i++) {
-                char c = payload.charAt(PREFIX.length() + i);
-                if (c > 0x7F) throw new CacheCodecException("Invalid compressed Base64 character");
-                encoded[i] = (byte) c;
-            }
-            byte[] input = BASE64_DECODER.decode(encoded);
+            byte[] input = decodePrefixedBase64(payload, PREFIX.length());
             inflater.setInput(input);
             byte[] out = new byte[Math.min(maxBytes, Math.max(256, input.length * 2))];
             int outLen = 0;

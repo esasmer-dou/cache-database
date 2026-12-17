@@ -44,7 +44,7 @@ public final class ProjectionRow {
     public <V> V value(String column, ProjectionValueCodec<V> codec) {
         if (positions != null) {
             Integer index = column == null ? null : positions.get(column);
-            if (index != null && present[index]) return codec.decode(fields[index]);
+            if (index != null && (present == null || present[index])) return codec.decode(fields[index]);
             // Rare legacy/forward fields retain last-value-wins without a per-row map.
             for (int i=extraSize-2; i>=0; i-=2) {
                 if (java.util.Objects.equals(column,extras[i])) return codec.decode(extras[i+1]);

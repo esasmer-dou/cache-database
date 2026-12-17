@@ -51,7 +51,10 @@ public final class KeysetPagination {
             Map<String, Object> decodedCursor
     ) {
         QuerySpec normalized = base == null ? DEFAULT_BASE : base;
-        int queryLimit = WindowRequest.of(limit, null).queryLimit();
+        if (limit <= 0 || limit > WindowRequest.MAX_LIMIT) {
+            throw new IllegalArgumentException("limit must be between 1 and " + WindowRequest.MAX_LIMIT);
+        }
+        int queryLimit = limit + 1;
         requireStableSorts(stableSorts);
         if (decodedCursor == null) {
             return normalized.withKeysetContinuation(stableSorts, queryLimit, null, null);

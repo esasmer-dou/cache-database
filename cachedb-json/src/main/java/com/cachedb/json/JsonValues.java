@@ -255,7 +255,7 @@ public final class JsonValues {
             long bits = 4L * limits.maxNumberDigits();
             if (value instanceof BigInteger integer && integer.bitLength() > bits
                     || value instanceof BigDecimal decimal
-                            && (decimal.unscaledValue().bitLength() > bits
+                            && ((decimal.precision() > 18 && decimal.unscaledValue().bitLength() > bits)
                                     || Math.abs((long) decimal.scale())
                                             > 2L * limits.maxNumberDigits())
                     || value instanceof Double d && !Double.isFinite(d)

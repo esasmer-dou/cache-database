@@ -80,6 +80,59 @@ public final class OracleDatabaseDialect implements JdbcDatabaseDialect {
         throw new UnsupportedOperationException("Oracle flusher uses JDBC batching of version-guarded MERGE statements");
     }
 
+    /** 1-RTT set-based PL/SQL JSON_TABLE MERGE (up to 32 KB direct VARCHAR2 bind without temp CLOB). */
+    String upsertJsonTablePlsql(QueuedWriteOperation operation, List<String> colNames, String[] jsonTypes) {
+        String idCol = operation.idColumn();
+        String verCol = operation.versionColumn();
+        if (verCol == null) {
+            return null;
+        }
+        StringJoiner jsonCols = new StringJoiner(", ");
+        StringJoiner updateSet = new StringJoiner(", ");
+        StringJoiner insertCols = new StringJoiner(", ");
+        StringJoiner insertVals = new StringJoiner(", ");
+        String idAlias = null;
+        String verAlias = null;
+        for (int i = 0; i < colNames.size(); i++) {
+            String col = colNames.get(i);
+            String alias = "c" + i;
+            jsonCols.add(alias + " " + jsonTypes[i] + " PATH '$." + alias + "'");
+            insertCols.add(col);
+            insertVals.add("s." + alias);
+            if (col.equals(idCol)) {
+                idAlias = alias;
+            } else {
+                updateSet.add("t." + col + " = s." + alias);
+            }
+            if (col.equals(verCol)) {
+                verAlias = alias;
+            }
+        }
+        if (idAlias == null || verAlias == null || updateSet.length() == 0) {
+            return null;
+        }
+        return "BEGIN MERGE INTO " + operation.tableName() + " t "
+                + "USING (SELECT * FROM JSON_TABLE(?, '$[*]' COLUMNS (" + jsonCols + "))) s "
+                + "ON (t." + idCol + " = s." + idAlias + ") "
+                + "WHEN MATCHED THEN UPDATE SET " + updateSet
+                + " WHERE t." + verCol + " IS NULL OR s." + verAlias + " > t." + verCol + " "
+                + "WHEN NOT MATCHED THEN INSERT (" + insertCols + ") VALUES (" + insertVals + "); END;";
+    }
+
+    /** 1-RTT set-based PL/SQL JSON_TABLE DELETE returning affected row count via OUT parameter. */
+    String deleteJsonTablePlsql(QueuedWriteOperation operation, String idJsonType) {
+        String verCol = operation.versionColumn();
+        if (verCol == null) {
+            return null;
+        }
+        return "BEGIN DELETE FROM " + operation.tableName() + " t "
+                + "WHERE EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS ("
+                + "id " + idJsonType + " PATH '$.id', v NUMBER(19) PATH '$.v')) s "
+                + "WHERE t." + operation.idColumn() + " = s.id "
+                + "AND (t." + verCol + " IS NULL OR t." + verCol + " <= s.v)); "
+                + "? := SQL%ROWCOUNT; END;";
+    }
+
     @Override
     public String sqlCastType(String javaTypeName) {
         return switch (javaTypeName) {

@@ -20,18 +20,26 @@ public final class EncryptedQueuedWrites {
 
     public static boolean protectedBatch(EntityRegistry registry, List<QueuedWriteOperation> operations) {
         if (operations == null || operations.size() > 10000) throw EncryptedCodecSupport.invalidValue();
-        for (var operation : operations) {
+        boolean checkRegistry = registry != null && registry.hasEncryptedEntities();
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            var operation = operations.get(i);
             if (protectedOperation(operation)) return true;
             if (operation.atomicBatch()) {
-                if (operation.batchOperations().size() > 1000) throw EncryptedCodecSupport.invalidValue();
-                for (var member : operation.batchOperations()) {
+                var members = operation.batchOperations();
+                if (members.size() > 1000) throw EncryptedCodecSupport.invalidValue();
+                for (int j = 0, m = members.size(); j < m; j++) {
+                    var member = members.get(j);
                     if (member.atomicBatch()) throw EncryptedCodecSupport.invalidValue();
-                    if (registry != null && registry.find(member.entityName())
-                            .map(binding -> EncryptedStorageChecks.protectedEntity(binding.metadata())).orElse(false)) return true;
+                    if (checkRegistry) {
+                        var binding = registry.find(member.entityName()).orElse(null);
+                        if (binding != null && EncryptedStorageChecks.protectedEntity(binding.metadata())) return true;
+                    }
                 }
             }
-            if (registry != null && registry.find(operation.entityName())
-                    .map(binding -> EncryptedStorageChecks.protectedEntity(binding.metadata())).orElse(false)) return true;
+            if (checkRegistry) {
+                var binding = registry.find(operation.entityName()).orElse(null);
+                if (binding != null && EncryptedStorageChecks.protectedEntity(binding.metadata())) return true;
+            }
         }
         return false;
     }

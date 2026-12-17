@@ -14,25 +14,76 @@ final class SnapshotPublication {
               local content=tonumber(ARGV[i+4])
               if content > 0 and ARGV[i+1] == '' and redis.call('EXISTS',KEYS[content]) == 0 then return -1 end
             end
+            local ttl=ARGV[2]
+            local dataHset={}
+            local dataN=0
+            local digestSadd={}
+            local digestN=0
+            local metaHset={}
+            local metaN=0
+            local idxKeys={}
+            local idxSeen={}
+            local zaddByIdx={}
+            local zaddCountByIdx={}
             for i=5,#ARGV,6 do
+              local id=ARGV[i]
               local content=tonumber(ARGV[i+4])
               if content > 0 then
-                if ARGV[i+1] ~= '' then redis.call('SET',KEYS[content],ARGV[i+1],'NX','PX',ARGV[2]) end
-                redis.call('PEXPIRE',KEYS[content],ARGV[2])
-                redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+5])
-                redis.call('SADD',KEYS[6],ARGV[i+5])
-              else redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+                if ARGV[i+1] ~= '' then
+                  if not redis.call('SET',KEYS[content],ARGV[i+1],'NX','PX',ttl) then
+                    redis.call('PEXPIRE',KEYS[content],ttl)
+                  end
+                else
+                  redis.call('PEXPIRE',KEYS[content],ttl)
+                end
+                dataN=dataN+2; dataHset[dataN-1]=id; dataHset[dataN]=ARGV[i+5]
+                digestN=digestN+1; digestSadd[digestN]=ARGV[i+5]
+              else
+                dataN=dataN+2; dataHset[dataN-1]=id; dataHset[dataN]=ARGV[i+1]
+              end
               local index=tonumber(ARGV[i+3])
               if index > 0 then
-                redis.call('ZADD',KEYS[index],ARGV[i+2],ARGV[i])
-                redis.call('PEXPIRE',KEYS[index],ARGV[2])
-                redis.call('HSET',KEYS[3],ARGV[i],KEYS[index])
-                redis.call('SADD',KEYS[4],KEYS[index])
+                local idxKey=KEYS[index]
+                local zb=zaddByIdx[index]
+                if not zb then
+                  zb={}; zaddByIdx[index]=zb; zaddCountByIdx[index]=0
+                  if not idxSeen[index] then
+                    idxSeen[index]=true
+                    idxKeys[#idxKeys+1]=idxKey
+                  end
+                end
+                local zn=zaddCountByIdx[index]+2
+                zb[zn-1]=ARGV[i+2]; zb[zn]=id; zaddCountByIdx[index]=zn
+                metaN=metaN+2; metaHset[metaN-1]=id; metaHset[metaN]=idxKey
               end
             end
-            for i=2,6 do redis.call('PEXPIRE',KEYS[i],ARGV[2]) end
-            redis.call('SET',KEYS[5],ARGV[3],'PX',ARGV[2])
-            redis.call('SET',KEYS[7],ARGV[4],'PX',ARGV[2])
+            local function flushPairs(cmd,key,arr,n)
+              local step=1000
+              for s=1,n,step do
+                local e=math.min(n,s+step-1)
+                redis.call(cmd,key,unpack(arr,s,e))
+              end
+            end
+            local function flushSingles(cmd,key,arr,n)
+              local step=500
+              for s=1,n,step do
+                local e=math.min(n,s+step-1)
+                redis.call(cmd,key,unpack(arr,s,e))
+              end
+            end
+            if dataN > 0 then flushPairs('HSET',KEYS[2],dataHset,dataN) end
+            if digestN > 0 then flushSingles('SADD',KEYS[6],digestSadd,digestN) end
+            if metaN > 0 then flushPairs('HSET',KEYS[3],metaHset,metaN) end
+            if #idxKeys > 0 then
+              flushSingles('SADD',KEYS[4],idxKeys,#idxKeys)
+              for index,zb in pairs(zaddByIdx) do
+                flushPairs('ZADD',KEYS[index],zb,zaddCountByIdx[index])
+                redis.call('PEXPIRE',KEYS[index],ttl)
+              end
+            end
+            for i=2,6 do redis.call('PEXPIRE',KEYS[i],ttl) end
+            redis.call('SET',KEYS[5],ARGV[3],'PX',ttl)
+            redis.call('SET',KEYS[7],ARGV[4],'PX',ttl)
             return (#ARGV-4)/6
             """;
 

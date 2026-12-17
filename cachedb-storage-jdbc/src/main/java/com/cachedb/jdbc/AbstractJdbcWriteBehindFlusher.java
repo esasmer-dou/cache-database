@@ -130,8 +130,9 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                 cachedMaxColumns = maxColumns;
             }
         }
+        boolean checkEncrypted = entityRegistry != null && entityRegistry.hasEncryptedEntities();
         for (QueuedWriteOperation operation : operations) {
-            if (entityRegistry != null) {
+            if (checkEncrypted) {
                 var binding = entityRegistry.find(operation.entityName());
                 if (binding.isPresent() && com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(binding.get().metadata())) {
                     Map<String, String> sourceValues = encryptedSourceValues(operation);
@@ -190,12 +191,14 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
 
     protected final PreparedWrites prepareWrites(List<QueuedWriteOperation> operations) {
         boolean encrypted = com.reactor.cachedb.core.crypto.EncryptedQueuedWrites.protectedBatch(entityRegistry, operations);
+        if (!encrypted) {
+            return new PreparedWrites(operations, false);
+        }
         try {
-            return new PreparedWrites(com.reactor.cachedb.core.crypto.EncryptedQueuedWrites.sourceColumns(entityRegistry, operations), encrypted);
+            return new PreparedWrites(com.reactor.cachedb.core.crypto.EncryptedQueuedWrites.sourceColumns(entityRegistry, operations), true);
         } catch (com.reactor.cachedb.core.crypto.CacheEncryptionException safe) { throw safe; }
         catch (RuntimeException unsafe) {
-            if (encrypted) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
-            throw unsafe;
+            throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
         }
     }
 
@@ -286,7 +289,13 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                 isolationChanged = true;
             }
             authorizeTenantGenerations(connection,operations);
-            boolean hasPatch = operations.stream().anyMatch(op -> op.type() == com.reactor.cachedb.core.model.OperationType.PATCH);
+            boolean hasPatch = false;
+            for (int i = 0, n = operations.size(); i < n; i++) {
+                if (operations.get(i).type() == com.reactor.cachedb.core.model.OperationType.PATCH) {
+                    hasPatch = true;
+                    break;
+                }
+            }
             writer.write(compactIndependentWrites(writeFence.filter(connection, operations, !hasPatch && coalesceWrites(operations))));
             connection.commit();
         } catch (SQLException | RuntimeException | Error failure) {
@@ -449,7 +458,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             }
             var identity = new Identity(operation.tableName(), String.valueOf(operation.id()));
             var shape = new Shape(operation.type(), operation.tableName(), operation.entityName(), operation.idColumn(),
-                    operation.versionColumn(), operation.deletedColumn(), List.copyOf(operation.columns().keySet()));
+                    operation.versionColumn(), operation.deletedColumn(), columnNamesList(operation.columns()));
             int minimum = Math.max(barrier, last.getOrDefault(identity, -1));
             Integer index = open.get(shape);
             if (index == null || index <= minimum) {
@@ -511,6 +520,13 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     private static final java.util.regex.Pattern SIMPLE_IDENT =
             java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
+    protected static List<String> columnNamesList(Map<String, String> columns) {
+        if (columns instanceof com.reactor.cachedb.core.model.IndexedColumnMap indexed && !indexed.hasExtraColumns()) {
+            return indexed.columnNames();
+        }
+        return List.copyOf(columns.keySet());
+    }
+
     protected static boolean sameWriteShape(QueuedWriteOperation left, QueuedWriteOperation right) {
         if (left == right) {
             return true;
@@ -523,8 +539,19 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                 || !Objects.equals(left.deletedColumn(), right.deletedColumn())) {
             return false;
         }
-        var leftKeys = left.columns().keySet();
-        var rightKeys = right.columns().keySet();
+        Map<String, String> leftCols = left.columns();
+        Map<String, String> rightCols = right.columns();
+        if (leftCols instanceof com.reactor.cachedb.core.model.IndexedColumnMap li
+                && rightCols instanceof com.reactor.cachedb.core.model.IndexedColumnMap ri
+                && !li.hasExtraColumns() && !ri.hasExtraColumns()) {
+            Object lt = li.layoutToken();
+            if (lt != null && lt == ri.layoutToken()) {
+                return true;
+            }
+            return li.columnNames().equals(ri.columnNames());
+        }
+        var leftKeys = leftCols.keySet();
+        var rightKeys = rightCols.keySet();
         if (leftKeys.size() != rightKeys.size()) {
             return false;
         }
@@ -539,7 +566,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     }
 
     private PatchShapePlan resolvePatchShapePlan(QueuedWriteOperation operation) {
-        List<String> columnKeys = List.copyOf(operation.columns().keySet());
+        List<String> columnKeys = columnNamesList(operation.columns());
         PatchShapeKey key = new PatchShapeKey(
                 operation.entityName(),
                 operation.tableName(),

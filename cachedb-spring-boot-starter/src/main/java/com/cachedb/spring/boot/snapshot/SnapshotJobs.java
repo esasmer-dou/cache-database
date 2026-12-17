@@ -42,22 +42,53 @@ return {1,previous}
             """
             local active=redis.call('GET',KEYS[1]) or ''
             if string.sub(active,1,string.len(ARGV[1])+1) ~= ARGV[1]..':' then
-              for i=3,#KEYS do redis.call('UNLINK',KEYS[i]) end
-              return redis.call('UNLINK',KEYS[2])
+              if #KEYS >= 2 then
+                local n=#KEYS
+                for s=3,n,500 do
+                  redis.call('UNLINK',unpack(KEYS,s,math.min(n,s+499)))
+                end
+                return redis.call('UNLINK',KEYS[2])
+              end
+              return 0
             end
             return 0
             """;
+    private static final String CLEAN_INDEXES =
+            """
+            local active=redis.call('GET',KEYS[1]) or ''
+            if string.sub(active,1,string.len(ARGV[1])+1) == ARGV[1]..':' then return 0 end
+            local n=#KEYS
+            for s=2,n,500 do
+              redis.call('UNLINK',unpack(KEYS,s,math.min(n,s+499)))
+            end
+            return 1
+            """;
     private static final String CLEAN_CONTENT =
             """
-local active=redis.call('GET',KEYS[1]) or ''
+local snap=redis.call('MGET',KEYS[1],KEYS[2])
+local active=snap[1] or ''
 local gen=string.match(active,'^([^:]+):') or ''
 if gen == ARGV[2] then return 0 end
-local staging=redis.call('GET',KEYS[2]) or ''
-for i=3,#ARGV do
-  if redis.call('SISMEMBER',ARGV[1]..':digests:'..gen,ARGV[i]) == 0
-     and (staging == ARGV[2] or redis.call('SISMEMBER',ARGV[1]..':digests:'..staging,ARGV[i]) == 0) then
-    redis.call('UNLINK',ARGV[1]..':content:'..ARGV[i])
+local staging=snap[2] or ''
+local n=#ARGV
+if n < 3 then return 1 end
+local checkStaging=(staging ~= ARGV[2])
+local activeKey=ARGV[1]..':digests:'..gen
+local stagingKey=ARGV[1]..':digests:'..staging
+local contentPrefix=ARGV[1]..':content:'
+local toUnlink={}
+for s=3,n,500 do
+  local e=math.min(n,s+499)
+  local inActive=redis.call('SMISMEMBER',activeKey,unpack(ARGV,s,e))
+  local inStaging=checkStaging and redis.call('SMISMEMBER',stagingKey,unpack(ARGV,s,e)) or nil
+  for k=1,(e-s+1) do
+    if inActive[k] == 0 and (not checkStaging or inStaging[k] == 0) then
+      toUnlink[#toUnlink+1]=contentPrefix..ARGV[s+k-1]
+    end
   end
+end
+for s=1,#toUnlink,500 do
+  redis.call('UNLINK',unpack(toUnlink,s,math.min(#toUnlink,s+499)))
 end
 return 1
 """;
@@ -605,6 +636,7 @@ return 1
                     job.plan.name(),
                     spool.bytes(),
                     warningCount);
+        boolean coldSnapshot = job.plan.contentReuse() && redis.commands().get(job.prefix + ":active") == null;
         // Empty generations also need owner-checked format metadata before publication.
         do {
             check.run();
@@ -619,7 +651,9 @@ return 1
                 if (bytes >= job.settings.batchTargetSize().toBytes()) break;
             }
             check.run();
-            Object accepted = stage(job, spool, lock, owner, generation, submitted, count, check);
+            Object accepted = coldSnapshot
+                    ? stage(job, spool, lock, owner, generation, submitted, count, check, Set.of())
+                    : stage(job, spool, lock, owner, generation, submitted, count, check);
             if (!Long.valueOf(count).equals(accepted))
                 throw new IllegalStateException("Snapshot stage ownership lost");
             submitted += count;
@@ -706,13 +740,7 @@ return 1
                     var keys = new ArrayList<String>();
                     keys.add(job.prefix + ":active");
                     keys.addAll(indexes.getResult());
-                    redis.eval(
-                            "local active=redis.call('GET',KEYS[1]) or ''; if"
-                                + " string.sub(active,1,string.len(ARGV[1])+1) == ARGV[1]..':' then"
-                                + " return 0 end; for i=2,#KEYS do redis.call('UNLINK',KEYS[i])"
-                                + " end; return 1",
-                            keys,
-                            List.of(generation));
+                    redis.eval(CLEAN_INDEXES, keys, List.of(generation));
                 }
             } while (!indexCursor.equals("0"));
             if ("content".equals(redis.commands().get(job.prefix + ":format:" + generation))) {

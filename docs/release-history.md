@@ -4,13 +4,14 @@ English | [Türkçe](../tr/docs/surum-gecmisi.md) · [Changelog](../CHANGELOG.md
 
 All published CacheDB artifacts are available without authentication from the public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) and as downloadable bundles on [GitHub Releases](https://github.com/esasmer-dou/cache-database/releases).
 
-- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.8](releases/v0.19.8.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
+- **Java 21+ applications:** Use the **`0.19.x`** release line (latest: **[0.19.9](releases/v0.19.9.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
 - **Java 17 applications:** Use **[0.18.1](releases/v0.18.1.md)** on the `0.18.x` maintenance line.
 
 ## Releases
 
 | Version | Date | Java | Highlights |
 | --- | --- | --- | --- |
+| **[0.19.9](releases/v0.19.9.md)** | 2026-12-17 | 21+ | CLOCK off-heap eviction & zero-alloc tracking (2.0–2.6×), 1-RTT indexed AND/OR queries & 44.7× top-K scoring, zero-copy Lua batches (-99.6% admission checks), 1-RTT write-behind completion & Oracle/SQL Server writes, single-operator Reactor (1.5–2.3×), and lighter Spring/JSON/encryption/snapshots |
 | **[0.19.8](releases/v0.19.8.md)** | 2026-12-16 | 21+ | Faster off-heap L1 & binary reads (2.1–3.2×), 2-RTT batch upserts, default compact streams (-59% RAM), 1-RTT Oracle/SQL Server flushes, lock-free Spring/Micrometer runtime (-71% Spring Cache heap), and faster JSON/encryption/snapshots |
 | **[0.19.7](releases/v0.19.7.md)** | 2026-12-14 | 21+ | Faster binary projections (6.7×, -87% heap), pooled compression/encryption, diff-based string indexes (-83% commands), concurrent multi-tenant batching (2.0×), 5–25 ms L1 sync, and batched Cluster/SQL flushes |
 | **[0.19.6](releases/v0.19.6.md)** | 2026-12-13 | 21+ | Compact write-behind queues (-38–53% Redis RAM), 1-RTT Cluster batch completion, async query stats, score-bounded range scans (-99% scanned), batched async/page reads, and faster SQL/warm-up flushes |

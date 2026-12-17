@@ -11,6 +11,27 @@ public final class TraceContexts {
         public Scope restore(Map<String, String> metadata) { return withMetadata(metadata); }
     };
 
+    /** Marker immutable map indicating entries already passed {@link #boundedCopy(Map)} validation. */
+    private static final class ValidatedTraceMap extends java.util.AbstractMap<String, String> {
+        private final Map<String, String> delegate;
+
+        ValidatedTraceMap(Map<String, String> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public int size() { return delegate.size(); }
+        @Override public boolean isEmpty() { return delegate.isEmpty(); }
+        @Override public boolean containsKey(Object key) { return delegate.containsKey(key); }
+        @Override public boolean containsValue(Object value) { return delegate.containsValue(value); }
+        @Override public String get(Object key) { return delegate.get(key); }
+        @Override public java.util.Set<Entry<String, String>> entrySet() { return delegate.entrySet(); }
+        @Override public java.util.Set<String> keySet() { return delegate.keySet(); }
+        @Override public java.util.Collection<String> values() { return delegate.values(); }
+        @Override public void forEach(java.util.function.BiConsumer<? super String, ? super String> action) {
+            delegate.forEach(action);
+        }
+    }
+
     private TraceContexts() {}
     public static TraceContextPropagator threadLocal() { return LOCAL; }
     public static Map<String, String> current() {
@@ -25,8 +46,9 @@ public final class TraceContexts {
 
     public static Map<String, String> boundedCopy(Map<String, String> metadata) {
         if (metadata == null || metadata.isEmpty()) return Map.of();
+        if (metadata instanceof ValidatedTraceMap validated) return validated;
         if (metadata.size() > 8) throw new IllegalArgumentException("Trace context supports at most eight entries");
-        var result = new LinkedHashMap<String, String>();
+        var result = LinkedHashMap.<String, String>newLinkedHashMap(metadata.size());
         metadata.forEach((key, value) -> {
             if (key == null || key.isBlank() || key.length() > 512 || value == null || value.length() > 512)
                 throw new IllegalArgumentException("Invalid trace context entry");
@@ -36,7 +58,7 @@ public final class TraceContexts {
                 throw new IllegalArgumentException("Control characters in trace value");
             result.put(key, value);
         });
-        return Map.copyOf(result);
+        return new ValidatedTraceMap(Map.copyOf(result));
     }
 
     public static TraceContextPropagator.Scope withMetadata(Map<String, String> metadata) {

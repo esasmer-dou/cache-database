@@ -7,15 +7,15 @@
 CacheDB 0.19.0, eski varsayılan kitaplığın üzerine yazmak yerine yan yana bir Redis Function kitaplığı yükler.
 Bu isim değişikliği; varlık, sürüm, silinme işareti, stream ve indeks anahtarlarının düzenini değiştirmez.
 
-| Ayar | 0.18.1 varsayılanı | 0.19.0 / 0.19.1 varsayılanı | 0.19.2 / 0.19.3 varsayılanı | 0.19.4 / 0.19.5 varsayılanı | 0.19.6 / 0.19.7 varsayılanı | 0.19.8 varsayılanı |
-| --- | --- | --- | --- | --- | --- | --- |
-| libraryName | cachedb | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 |
-| libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 | 0.19.4 | 0.19.6 | 0.19.8 |
-| upsertFunctionName | entity_upsert | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 |
-| deleteFunctionName | entity_delete | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 |
-| compactionCompleteFunctionName | compaction_complete | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 |
+| Ayar | 0.18.1 varsayılanı | 0.19.0 / 0.19.1 varsayılanı | 0.19.2 / 0.19.3 varsayılanı | 0.19.4 / 0.19.5 varsayılanı | 0.19.6 / 0.19.7 varsayılanı | 0.19.8 varsayılanı | 0.19.9 varsayılanı |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| libraryName | cachedb | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 |
+| libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 | 0.19.4 | 0.19.6 | 0.19.8 | 0.19.9 |
+| upsertFunctionName | entity_upsert | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 |
+| deleteFunctionName | entity_delete | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 |
+| compactionCompleteFunctionName | compaction_complete | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 |
 
-Toplu ekleme/güncelleme giriş noktası upsertFunctionName üzerinden (`entity_upsert_v019_batch`), sınırlı toplu silme giriş noktası deleteFunctionName üzerinden (`entity_delete_v019_bulk`), toplu compaction tamamlama giriş noktası ise compactionCompleteFunctionName üzerinden (`compaction_complete_v019_batch`) türetilir.
+Toplu ekleme/güncelleme giriş noktası upsertFunctionName üzerinden (`entity_upsert_v019_batch`), sınırlı toplu silme giriş noktası deleteFunctionName üzerinden (`entity_delete_v019_bulk`), toplu compaction tamamlama ve birleştirilmiş flush tamamlama giriş noktaları ise compactionCompleteFunctionName üzerinden (`compaction_complete_v019_batch`, `compaction_complete_v019_finalize`) türetilir.
 Bu türetilmiş isim de çakışmamalıdır. Redis işlev isimleri yalnız kitaplık içinde değil, kitaplıklar
 arasında da benzersiz olmalıdır. Yalnız libraryName veya libraryVersion değiştirmek yeterli değildir.
 Bkz. [Redis FUNCTION LOAD sözleşmesi](https://redis.io/docs/latest/commands/function-load/).

@@ -1141,7 +1141,7 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     boolean canPrefetchPriorMeta() {
-        return projectionOwnerNamespace() == null && !hasCompositeSortIndexes();
+        return projectionOwnerNamespace() == null;
     }
 
     /**
@@ -1220,9 +1220,7 @@ public final class RedisQueryIndexManager<T, ID> {
         if (!changed) {
             return false;
         }
-        cardinalityCache.clear();
-        histogramCache.clear();
-        learnedStatsCache.clear();
+        invalidatePlannerCachesForPlans(plans);
         Map<String, List<String>> partitions = cachedPartitionedSorts;
         boolean tailApplied = false;
         try (AbstractPipeline write = jedis.pipeline()) {
@@ -1437,9 +1435,7 @@ public final class RedisQueryIndexManager<T, ID> {
             changed |= !plan.unchanged();
         }
         if (!changed) return;
-        cardinalityCache.clear();
-        histogramCache.clear();
-        learnedStatsCache.clear();
+        invalidatePlannerCachesForPlans(plans);
         Map<String, List<String>> partitions = cachedPartitionedSorts;
         List<String> idStrings = new ArrayList<>(ids.size());
         for (int i = 0; i < ids.size(); i++) {
@@ -1513,14 +1509,83 @@ public final class RedisQueryIndexManager<T, ID> {
         }
     }
 
+    void reindexProjectionWarmBatchWithPriorMeta(List<T> candidates, List<Map<String, String>> priorMetas) {
+        if (candidates == null || candidates.isEmpty()) {
+            return;
+        }
+        invalidateLocalPlannerStatistics();
+        String namespace = metadata.redisNamespace();
+        int n = candidates.size();
+        ArrayList<String> idValues = new ArrayList<>(n);
+        ArrayList<Map<String, Object>> entityColumns = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            T entity = candidates.get(i);
+            ID id = metadata.idAccessor().apply(entity);
+            idValues.add(String.valueOf(id));
+            Map<String, Object> values = codec.toIndexColumns(entity);
+            attestLong53(values);
+            entityColumns.add(values);
+        }
+        try (AbstractPipeline writePipeline = jedis.pipeline()) {
+            for (int index = 0; index < n; index++) {
+                String idValue = idValues.get(index);
+                Map<String, String> priorMetaValues = priorMetas.get(index);
+                String metaKey = keyStrategy.indexMetaKey(namespace, idValue);
+                if (priorMetaValues != null && !priorMetaValues.isEmpty()) {
+                    removePartitionedSortIndexes(writePipeline, idValue, priorMetaValues);
+                    writePipeline.del(metaKey);
+                }
+            }
+            for (int index = 0; index < n; index++) {
+                String idValue = idValues.get(index);
+                Map<String, Object> columns = entityColumns.get(index);
+                LinkedHashMap<String, String> metaValues = LinkedHashMap.newLinkedHashMap(indexedColumns.size());
+                for (String column : indexedColumns) {
+                    metaValues.put(column, serializeValue(columns.get(column)));
+                }
+                upsertPartitionedSortIndexes(writePipeline, idValue, columns);
+                if (!metaValues.isEmpty()) {
+                    writePipeline.hset(keyStrategy.indexMetaKey(namespace, idValue), metaValues);
+                }
+            }
+            if (config.plannerStatisticsPersisted()) {
+                writePipeline.incr(keyStrategy.indexPlannerEpochKey(namespace));
+            }
+            writePipeline.sync();
+        }
+    }
+
+    void removeByIdsWithPriorMeta(List<String> idValues, List<Map<String, String>> priorMetas) {
+        if (idValues == null || idValues.isEmpty()) {
+            return;
+        }
+        if (!hasCompositeSortIndexes()) {
+            removeByIdsWithPriorMetaUnfenced(idValues, priorMetas);
+            return;
+        }
+        withCompositeMutation(() -> {
+            removeByIdsWithPriorMetaUnfenced(idValues, priorMetas);
+            return null;
+        });
+    }
+
+    private void removeByIdsWithPriorMetaUnfenced(List<String> idValues, List<Map<String, String>> priorMetas) {
+        invalidateLocalPlannerStatistics();
+        try (AbstractPipeline writePipeline = jedis.pipeline()) {
+            appendBatchDeleteCommands(writePipeline, idValues, priorMetas);
+            if (config.plannerStatisticsPersisted()) {
+                writePipeline.incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
+            }
+            writePipeline.sync();
+        }
+    }
+
     RedisPurgeIndexLayout purgeLayout() {
         return new RedisPurgeIndexLayout(metadata, keyStrategy, config, cachedPartitionedSorts, compositeFence.identityKeys());
     }
 
     void purgeInvalidateLocalStatistics() {
-        cardinalityCache.clear();
-        histogramCache.clear();
-        learnedStatsCache.clear();
+        invalidateLocalPlannerStatistics();
     }
 
     public void removeById(Object id) {
@@ -2016,13 +2081,13 @@ public final class RedisQueryIndexManager<T, ID> {
     private List<Tuple> fetchLazySortedChunk(
             String sortKey,
             com.reactor.cachedb.core.query.QuerySortDirection direction,
-            ScoreRange scoreRange,
+            String minBound,
+            String maxBound,
+            boolean hasScoreRange,
             int offset,
             int chunkSize) {
         boolean desc = direction == com.reactor.cachedb.core.query.QuerySortDirection.DESC;
-        if (scoreRange != null) {
-            String minBound = scoreRange.minBound();
-            String maxBound = scoreRange.maxBound();
+        if (hasScoreRange) {
             return desc
                     ? jedis.commands().zrevrangeByScoreWithScores(sortKey, maxBound, minBound, offset, chunkSize)
                     : jedis.commands().zrangeByScoreWithScores(sortKey, minBound, maxBound, offset, chunkSize);
@@ -2030,6 +2095,38 @@ public final class RedisQueryIndexManager<T, ID> {
         return desc
                 ? jedis.commands().zrevrangeWithScores(sortKey, offset, offset + chunkSize - 1)
                 : jedis.commands().zrangeWithScores(sortKey, offset, offset + chunkSize - 1);
+    }
+
+    private static List<Tuple> skipSeenCursorTies(
+            List<Tuple> batch, Double lastCursorScore, java.util.HashSet<String> seenAtCursorScore) {
+        if (lastCursorScore == null || seenAtCursorScore == null || seenAtCursorScore.isEmpty()) {
+            return batch;
+        }
+        int n = batch.size();
+        int firstUnseen = 0;
+        double target = lastCursorScore.doubleValue();
+        while (firstUnseen < n) {
+            Tuple t = batch.get(firstUnseen);
+            if (Double.compare(t.getScore(), target) == 0 && seenAtCursorScore.contains(t.getElement())) {
+                firstUnseen++;
+            } else {
+                break;
+            }
+        }
+        if (firstUnseen == 0) {
+            return batch;
+        }
+        if (firstUnseen == n) {
+            return List.of();
+        }
+        ArrayList<Tuple> filtered = new ArrayList<>(n - firstUnseen);
+        for (int i = firstUnseen; i < n; i++) {
+            Tuple t = batch.get(i);
+            if (Double.compare(t.getScore(), target) != 0 || !seenAtCursorScore.contains(t.getElement())) {
+                filtered.add(t);
+            }
+        }
+        return filtered;
     }
 
     private List<String> resolveSortedIdsLazily(QuerySpec querySpec) {
@@ -2047,18 +2144,53 @@ public final class RedisQueryIndexManager<T, ID> {
         int offset = 0;
         int chunkSize = Math.max(querySpec.limit() * 4, 64);
         String sortKey = keyStrategy.indexSortKey(metadata.redisNamespace(), sort.column());
+        boolean hasScoreRange = plan.scoreRange() != null;
+        boolean desc = sort.direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC;
+        String minBound = hasScoreRange ? plan.scoreRange().minBound() : "-inf";
+        String maxBound = hasScoreRange ? plan.scoreRange().maxBound() : "+inf";
+        Double lastCursorScore = null;
+        java.util.HashSet<String> seenAtCursorScore = null;
         while (ordered.size() < targetCount) {
             List<Tuple> batch = fetchLazySortedChunk(
-                    sortKey, sort.direction(), plan.scoreRange(), offset, chunkSize);
+                    sortKey, sort.direction(), minBound, maxBound, hasScoreRange, offset, chunkSize);
             if (batch == null || batch.isEmpty()) {
                 break;
             }
-            BatchFilterResult filtered = filterOrderedBatch(batch, querySpec.rootGroup(), plan);
+            List<Tuple> effectiveBatch = hasScoreRange
+                    ? skipSeenCursorTies(batch, lastCursorScore, seenAtCursorScore)
+                    : batch;
+            BatchFilterResult filtered = filterOrderedBatch(effectiveBatch, querySpec.rootGroup(), plan);
             ordered.addAll(filtered.matchedIds());
             if (filtered.stopScanning() || batch.size() < chunkSize) {
                 break;
             }
-            offset += chunkSize;
+            if (!hasScoreRange) {
+                offset += chunkSize;
+            } else {
+                double firstScore = batch.get(0).getScore();
+                double lastScore = batch.get(batch.size() - 1).getScore();
+                if (Double.compare(firstScore, lastScore) == 0) {
+                    offset += batch.size();
+                } else {
+                    if (seenAtCursorScore == null) {
+                        seenAtCursorScore = new java.util.HashSet<>(8);
+                    } else {
+                        seenAtCursorScore.clear();
+                    }
+                    for (int i = batch.size() - 1; i >= 0; i--) {
+                        Tuple t = batch.get(i);
+                        if (Double.compare(t.getScore(), lastScore) != 0) break;
+                        seenAtCursorScore.add(t.getElement());
+                    }
+                    lastCursorScore = lastScore;
+                    if (desc) {
+                        maxBound = Double.toString(lastScore);
+                    } else {
+                        minBound = Double.toString(lastScore);
+                    }
+                    offset = 0;
+                }
+            }
         }
 
         if (ordered.isEmpty()) {
@@ -2084,20 +2216,29 @@ public final class RedisQueryIndexManager<T, ID> {
         String sortKey = keyStrategy.indexSortKey(metadata.redisNamespace(), primarySort.column());
         int offset = 0;
         int chunkSize = Math.max(querySpec.limit() * 4, 64);
+        boolean hasScoreRange = plan.scoreRange() != null;
+        boolean desc = primarySort.direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC;
+        String minBound = hasScoreRange ? plan.scoreRange().minBound() : "-inf";
+        String maxBound = hasScoreRange ? plan.scoreRange().maxBound() : "+inf";
+        Double lastCursorScore = null;
+        java.util.HashSet<String> seenAtCursorScore = null;
         Double boundaryScore = null;
         while (true) {
             List<Tuple> batch = fetchLazySortedChunk(
-                    sortKey, primarySort.direction(), plan.scoreRange(), offset, chunkSize);
+                    sortKey, primarySort.direction(), minBound, maxBound, hasScoreRange, offset, chunkSize);
             if (batch == null || batch.isEmpty()) {
                 break;
             }
+            List<Tuple> effectiveBatch = hasScoreRange
+                    ? skipSeenCursorTies(batch, lastCursorScore, seenAtCursorScore)
+                    : batch;
 
             boolean completedBoundaryCoverage = false;
-            BatchFilterResult filtered = filterOrderedBatch(batch, querySpec.rootGroup(), plan);
+            BatchFilterResult filtered = filterOrderedBatch(effectiveBatch, querySpec.rootGroup(), plan);
             List<String> matchedIds = filtered.matchedIds();
             Set<String> matchedIdSet =
                     matchedIds.isEmpty() ? Set.of() : new LinkedHashSet<>(matchedIds);
-            for (Tuple tuple : batch) {
+            for (Tuple tuple : effectiveBatch) {
                 String id = tuple.getElement();
                 if (!matchedIdSet.contains(id)) {
                     continue;
@@ -2120,7 +2261,33 @@ public final class RedisQueryIndexManager<T, ID> {
             if (completedBoundaryCoverage || filtered.stopScanning() || batch.size() < chunkSize) {
                 break;
             }
-            offset += chunkSize;
+            if (!hasScoreRange) {
+                offset += chunkSize;
+            } else {
+                double firstScore = batch.get(0).getScore();
+                double lastScore = batch.get(batch.size() - 1).getScore();
+                if (Double.compare(firstScore, lastScore) == 0) {
+                    offset += batch.size();
+                } else {
+                    if (seenAtCursorScore == null) {
+                        seenAtCursorScore = new java.util.HashSet<>(8);
+                    } else {
+                        seenAtCursorScore.clear();
+                    }
+                    for (int i = batch.size() - 1; i >= 0; i--) {
+                        Tuple t = batch.get(i);
+                        if (Double.compare(t.getScore(), lastScore) != 0) break;
+                        seenAtCursorScore.add(t.getElement());
+                    }
+                    lastCursorScore = lastScore;
+                    if (desc) {
+                        maxBound = Double.toString(lastScore);
+                    } else {
+                        minBound = Double.toString(lastScore);
+                    }
+                    offset = 0;
+                }
+            }
         }
         return ordered.isEmpty() ? List.of() : List.copyOf(ordered);
     }
@@ -2179,23 +2346,44 @@ public final class RedisQueryIndexManager<T, ID> {
 
     public java.util.Optional<List<String>> resolveOrderedPayloads(QuerySpec querySpec) {
         validateProtectedQuery(querySpec);
-        return resolveOrderedPayloadWindow(querySpec)
+        return resolveOrderedPayloadWindow(querySpec, false)
                 .map(values -> values.stream().map(RedisClientOperations.OrderedPayload::payload).toList());
     }
 
     public java.util.Optional<List<RedisClientOperations.OrderedPayload>> resolveOrderedPayloadWindow(QuerySpec querySpec) {
+        return resolveOrderedPayloadWindow(querySpec, true);
+    }
+
+    java.util.Optional<List<RedisClientOperations.OrderedPayload>> resolveOrderedPayloadWindow(
+            QuerySpec querySpec, boolean includeTtl) {
         validateProtectedQuery(querySpec);
-        if (querySpec == null || querySpec.sorts().size() != 1 || shouldBypassIndexes(querySpec))
-            return java.util.Optional.empty();
-        var plan = buildPartitionedExactSortPlan(querySpec);
-        String key = plan == null ? null : plan.sortKey();
-        if (key == null && querySpec.rootGroup().nodes().isEmpty() && supportsSortedIndexScan(querySpec))
-            key = keyStrategy.indexSortKey(metadata.redisNamespace(), querySpec.sorts().get(0).column());
+        String key = resolveOrderedWindowSortKey(querySpec);
         if (key == null) return java.util.Optional.empty();
         return jedis.orderedPayloadWindow(key, keyStrategy.tombstoneKey(metadata.redisNamespace(), ""),
                 keyStrategy.entityKey(metadata.redisNamespace(), ""),
                 querySpec.sorts().get(0).direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC,
-                querySpec.offset(), querySpec.limit());
+                querySpec.offset(), querySpec.limit(), includeTtl);
+    }
+
+    java.util.Optional<List<RedisClientOperations.OrderedBinaryPayload>> resolveOrderedBinaryPayloadWindow(
+            QuerySpec querySpec, boolean includeTtl) {
+        validateProtectedQuery(querySpec);
+        String key = resolveOrderedWindowSortKey(querySpec);
+        if (key == null) return java.util.Optional.empty();
+        return jedis.orderedBinaryPayloadWindow(key, keyStrategy.tombstoneKey(metadata.redisNamespace(), ""),
+                keyStrategy.entityKey(metadata.redisNamespace(), ""),
+                querySpec.sorts().get(0).direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC,
+                querySpec.offset(), querySpec.limit(), includeTtl);
+    }
+
+    private String resolveOrderedWindowSortKey(QuerySpec querySpec) {
+        if (querySpec == null || querySpec.sorts().size() != 1 || shouldBypassIndexes(querySpec))
+            return null;
+        var plan = buildPartitionedExactSortPlan(querySpec);
+        String key = plan == null ? null : plan.sortKey();
+        if (key == null && querySpec.rootGroup().nodes().isEmpty() && supportsSortedIndexScan(querySpec))
+            key = keyStrategy.indexSortKey(metadata.redisNamespace(), querySpec.sorts().get(0).column());
+        return key;
     }
 
     private List<String> resolvePrimarySortedIdsFromPartitionedExactSort(QuerySpec querySpec) {
@@ -2398,7 +2586,11 @@ public final class RedisQueryIndexManager<T, ID> {
         if (candidateIds.size() > maxCandidateScoreSortSize(querySpec)) {
             return null;
         }
-        List<String> ordered = orderCandidateIdsByScores(candidateIds, querySpec.sorts());
+        int targetCount = querySpec.offset() + querySpec.limit();
+        if (targetCount <= 0) {
+            return List.of();
+        }
+        List<String> ordered = orderTopKCandidateIdsByScores(candidateIds, querySpec.sorts(), targetCount);
         int fromIndex = Math.min(querySpec.offset(), ordered.size());
         int toIndex = Math.min(fromIndex + querySpec.limit(), ordered.size());
         return List.copyOf(ordered.subList(fromIndex, toIndex));
@@ -2415,10 +2607,11 @@ public final class RedisQueryIndexManager<T, ID> {
         if (candidateIds.size() > maxCandidateScoreSortSize(querySpec)) {
             return null;
         }
-        List<String> ordered = orderCandidateIdsByScores(candidateIds, querySpec.sorts());
         int targetCount = querySpec.offset() + querySpec.limit();
-        int toIndex = Math.min(targetCount, ordered.size());
-        return List.copyOf(ordered.subList(0, toIndex));
+        if (targetCount <= 0) {
+            return List.of();
+        }
+        return orderTopKCandidateIdsByScores(candidateIds, querySpec.sorts(), targetCount);
     }
 
     private boolean canUseCandidateScoreSort(QuerySpec querySpec) {
@@ -2439,33 +2632,62 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private int maxCandidateScoreSortSize(QuerySpec querySpec) {
         int targetCount = Math.max(1, querySpec.offset() + querySpec.limit());
-        int baseLimit = Math.max(128, Math.min(512, targetCount * 8));
+        int baseLimit = Math.max(512, Math.min(4096, targetCount * 16));
         if (metadata instanceof ProjectionEntityMetadata<?, ?>) {
-            return Math.max(baseLimit, Math.max(1024, Math.min(4096, targetCount * 16)));
+            return Math.max(baseLimit, 1024);
         }
         return baseLimit;
     }
 
-    private List<String> orderCandidateIdsByScores(
-            Collection<String> candidateIds, List<QuerySort> sorts) {
+    private List<String> orderTopKCandidateIdsByScores(
+            Collection<String> candidateIds, List<QuerySort> sorts, int topK) {
         ArrayList<String> orderedIds = new ArrayList<>(new LinkedHashSet<>(candidateIds));
-        if (orderedIds.size() <= 1) {
+        int n = orderedIds.size();
+        if (n <= 1) {
             return List.copyOf(orderedIds);
         }
-
-        LinkedHashMap<String, double[]> scoresById = loadCandidateScores(orderedIds, sorts);
-        orderedIds.sort((left, right) -> compareCandidateScores(left, right, scoresById, sorts));
-        return List.copyOf(orderedIds);
+        int sortCount = sorts.size();
+        boolean[] descFlags = new boolean[sortCount];
+        for (int s = 0; s < sortCount; s++) {
+            descFlags[s] = sorts.get(s).direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC;
+        }
+        double[][] scores = loadCandidateScoresMatrix(orderedIds, sorts);
+        if (topK > 0 && n > topK * 2 && topK < n) {
+            java.util.PriorityQueue<Integer> worstFirst = new java.util.PriorityQueue<>(
+                    topK + 1, (a, b) -> compareScoreIndices(b, a, orderedIds, scores, descFlags));
+            for (int i = 0; i < n; i++) {
+                if (worstFirst.size() < topK) {
+                    worstFirst.offer(i);
+                } else if (compareScoreIndices(i, worstFirst.peek(), orderedIds, scores, descFlags) < 0) {
+                    worstFirst.poll();
+                    worstFirst.offer(i);
+                }
+            }
+            int kept = worstFirst.size();
+            String[] topIds = new String[kept];
+            for (int i = kept - 1; i >= 0; i--) {
+                topIds[i] = orderedIds.get(worstFirst.poll());
+            }
+            return List.of(topIds);
+        }
+        Integer[] indices = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            indices[i] = i;
+        }
+        java.util.Arrays.sort(indices, (a, b) -> compareScoreIndices(a, b, orderedIds, scores, descFlags));
+        int take = topK > 0 ? Math.min(topK, n) : n;
+        ArrayList<String> out = new ArrayList<>(take);
+        for (int i = 0; i < take; i++) {
+            out.add(orderedIds.get(indices[i]));
+        }
+        return List.copyOf(out);
     }
 
-    private LinkedHashMap<String, double[]> loadCandidateScores(
+    private double[][] loadCandidateScoresMatrix(
             List<String> orderedIds, List<QuerySort> sorts) {
         int idCount = orderedIds.size();
         int sortCount = sorts.size();
-        LinkedHashMap<String, double[]> scoresById = LinkedHashMap.newLinkedHashMap(idCount);
-        for (int i = 0; i < idCount; i++) {
-            scoresById.put(orderedIds.get(i), new double[sortCount]);
-        }
+        double[][] scoresByIdx = new double[idCount][sortCount];
         String[] idArray = orderedIds.toArray(String[]::new);
         boolean usedZmscore = false;
         try {
@@ -2488,14 +2710,14 @@ public final class RedisQueryIndexManager<T, ID> {
                 double missing = missingSortScore(sort);
                 for (int idIndex = 0; idIndex < idCount; idIndex++) {
                     Double score = scores.get(idIndex);
-                    scoresById.get(orderedIds.get(idIndex))[sortIndex] = score == null ? missing : score;
+                    scoresByIdx[idIndex][sortIndex] = score == null ? missing : score;
                 }
             }
         } catch (RuntimeException unsupported) {
             usedZmscore = false;
         }
         if (usedZmscore) {
-            return scoresById;
+            return scoresByIdx;
         }
 
         ArrayList<List<Response<Double>>> responses = new ArrayList<>(sortCount);
@@ -2516,27 +2738,26 @@ public final class RedisQueryIndexManager<T, ID> {
             List<Response<Double>> scoreResponses = responses.get(sortIndex);
             for (int idIndex = 0; idIndex < idCount; idIndex++) {
                 Double score = scoreResponses.get(idIndex).get();
-                scoresById.get(orderedIds.get(idIndex))[sortIndex] = score == null ? missing : score;
+                scoresByIdx[idIndex][sortIndex] = score == null ? missing : score;
             }
         }
-        return scoresById;
+        return scoresByIdx;
     }
 
-    private int compareCandidateScores(
-            String left, String right, Map<String, double[]> scoresById, List<QuerySort> sorts) {
-        double[] leftScores = scoresById.get(left);
-        double[] rightScores = scoresById.get(right);
-        for (int index = 0; index < sorts.size(); index++) {
+    private static int compareScoreIndices(
+            int leftIdx, int rightIdx, List<String> orderedIds, double[][] scores, boolean[] descFlags) {
+        double[] leftScores = scores[leftIdx];
+        double[] rightScores = scores[rightIdx];
+        for (int index = 0; index < descFlags.length; index++) {
             int result = Double.compare(leftScores[index], rightScores[index]);
-            if (sorts.get(index).direction()
-                    == com.reactor.cachedb.core.query.QuerySortDirection.DESC) {
+            if (descFlags[index]) {
                 result = -result;
             }
             if (result != 0) {
                 return result;
             }
         }
-        return left.compareTo(right);
+        return orderedIds.get(leftIdx).compareTo(orderedIds.get(rightIdx));
     }
 
     private double missingSortScore(QuerySort sort) {
@@ -3090,6 +3311,30 @@ public final class RedisQueryIndexManager<T, ID> {
         }
         List<QueryNode> rawChildren = group.nodes();
         int childCount = rawChildren.size();
+        if (childCount >= 2 && childCount <= 64) {
+            ArrayList<String> pureExactKeys = new ArrayList<>(childCount);
+            boolean allExact = true;
+            for (int i = 0; i < childCount; i++) {
+                String k = exactKey(rawChildren.get(i));
+                if (k == null) {
+                    allExact = false;
+                    break;
+                }
+                pureExactKeys.add(k);
+            }
+            if (allExact) {
+                try {
+                    var directIntersection = jedis.intersectSets(pureExactKeys, config.maxMaterializedCandidateIds());
+                    if (directIntersection.isPresent()) {
+                        return new Resolution(directIntersection.get(), fullyIndexed);
+                    }
+                } catch (redis.clients.jedis.exceptions.JedisAccessControlException
+                        | UnsupportedOperationException
+                        | NullPointerException fallback) {
+                    // Fall back to planner cardinality ordering when EVAL/SINTER is unavailable.
+                }
+            }
+        }
         ArrayList<QueryNode> orderedChildren;
         long firstCardinality;
         if (childCount <= 1) {
@@ -3098,9 +3343,24 @@ public final class RedisQueryIndexManager<T, ID> {
         } else {
             long[] childCardinalities = new long[childCount];
             Integer[] order = new Integer[childCount];
-            for (int i = 0; i < childCount; i++) {
-                childCardinalities[i] = estimateNodeCardinality(rawChildren.get(i));
-                order[i] = i;
+            Map<String, Long> prefetched = prefetchChildCardinalities(rawChildren);
+            Map<String, Long> previousPrefetched = prefetched != null ? activePrefetchedCards.get() : null;
+            if (prefetched != null) {
+                activePrefetchedCards.set(prefetched);
+            }
+            try {
+                for (int i = 0; i < childCount; i++) {
+                    childCardinalities[i] = estimateNodeCardinality(rawChildren.get(i));
+                    order[i] = i;
+                }
+            } finally {
+                if (prefetched != null) {
+                    if (previousPrefetched == null) {
+                        activePrefetchedCards.remove();
+                    } else {
+                        activePrefetchedCards.set(previousPrefetched);
+                    }
+                }
             }
             java.util.Arrays.sort(order, (a, b) -> Long.compare(childCardinalities[a], childCardinalities[b]));
             orderedChildren = new ArrayList<>(childCount);
@@ -3145,17 +3405,85 @@ public final class RedisQueryIndexManager<T, ID> {
                 encodeKeyPart(serializeValue(com.reactor.cachedb.core.crypto.EncryptedStorageChecks.indexLiteral(metadata, codec, filter.column(), filter.value()))));
     }
 
+    private String singleSetKey(QueryNode node) {
+        if (!(node instanceof QueryFilter filter)
+                || !indexedColumns.contains(filter.column())
+                || filter.column().contains(".")) {
+            return null;
+        }
+        return switch (filter.operator()) {
+            case EQ -> exactKey(filter);
+            case STARTS_WITH -> config.prefixIndexEnabled() && filter.value() != null
+                    ? keyStrategy.indexPrefixKey(
+                            metadata.redisNamespace(),
+                            filter.column(),
+                            encodeKeyPart(normalizeText(String.valueOf(filter.value()))))
+                    : null;
+            case CONTAINS -> {
+                if (!config.textIndexEnabled() || filter.value() == null) yield null;
+                List<String> tokens = tokenize(String.valueOf(filter.value()));
+                yield tokens.size() == 1
+                        ? keyStrategy.indexTokenKey(
+                                metadata.redisNamespace(), filter.column(), encodeKeyPart(tokens.get(0)))
+                        : null;
+            }
+            default -> null;
+        };
+    }
+
     private Resolution resolveOrGroup(QueryGroup group) {
+        List<QueryNode> children = group.nodes();
+        ArrayList<String> batchedKeys = null;
+        ArrayList<QueryNode> batchedNodes = null;
+        ArrayList<QueryNode> otherNodes = null;
+        for (int i = 0, n = children.size(); i < n; i++) {
+            QueryNode child = children.get(i);
+            String key = singleSetKey(child);
+            if (key != null) {
+                if (batchedKeys == null) {
+                    batchedKeys = new ArrayList<>(n);
+                    batchedNodes = new ArrayList<>(n);
+                }
+                batchedKeys.add(key);
+                batchedNodes.add(child);
+            } else {
+                if (otherNodes == null) {
+                    otherNodes = new ArrayList<>(n);
+                }
+                otherNodes.add(child);
+            }
+        }
         LinkedHashSet<String> candidates = new LinkedHashSet<>();
         boolean fullyIndexed = true;
-        for (QueryNode child : group.nodes()) {
-            Resolution resolution = resolveIndexedCandidates(child);
-            fullyIndexed &= resolution.fullyIndexed();
-            if (resolution.candidates() == null) {
-                return new Resolution(null, false);
+        if (otherNodes != null) {
+            for (int i = 0, n = otherNodes.size(); i < n; i++) {
+                Resolution resolution = resolveIndexedCandidates(otherNodes.get(i));
+                fullyIndexed &= resolution.fullyIndexed();
+                if (resolution.candidates() == null) {
+                    return new Resolution(null, false);
+                }
+                candidates.addAll(resolution.candidates());
+                enforceCandidateLimit(candidates, "OR query union");
             }
-            candidates.addAll(resolution.candidates());
-            enforceCandidateLimit(candidates, "OR query union");
+        }
+        if (batchedKeys != null) {
+            for (int i = 0, n = batchedNodes.size(); i < n; i++) {
+                fullyIndexed &= fullyIndexed(batchedNodes.get(i));
+            }
+            if (batchedKeys.size() == 1) {
+                candidates.addAll(boundedSetMembers(batchedKeys.get(0), "OR query union"));
+                enforceCandidateLimit(candidates, "OR query union");
+            } else {
+                LinkedHashSet<String> uniqueKeys = new LinkedHashSet<>(batchedKeys);
+                Map<String, Set<String>> fetched =
+                        jedis.smembersBatch(uniqueKeys, config.maxMaterializedCandidateIds());
+                for (Set<String> members : fetched.values()) {
+                    if (members != null && !members.isEmpty()) {
+                        candidates.addAll(members);
+                        enforceCandidateLimit(candidates, "OR query union");
+                    }
+                }
+            }
         }
         return new Resolution(candidates, fullyIndexed);
     }
@@ -3366,6 +3694,17 @@ public final class RedisQueryIndexManager<T, ID> {
             tokenKeys.add(
                     keyStrategy.indexTokenKey(
                             metadata.redisNamespace(), column, encodeKeyPart(tokens.get(i))));
+        }
+        if (tokenKeys.size() <= 64 && RedisScriptCache.supportsEvalsha(jedis.commands())) {
+            try {
+                var intersected = jedis.intersectSets(tokenKeys, config.maxMaterializedCandidateIds());
+                if (intersected.isPresent()) {
+                    return new LinkedHashSet<>(intersected.get());
+                }
+            } catch (redis.clients.jedis.exceptions.JedisAccessControlException
+                    | UnsupportedOperationException fallback) {
+                // Fall back to smembersBatch when EVAL/SINTER is unavailable.
+            }
         }
         Map<String, Set<String>> fetched =
                 jedis.smembersBatch(tokenKeys, config.maxMaterializedCandidateIds());
@@ -3852,13 +4191,52 @@ public final class RedisQueryIndexManager<T, ID> {
             return mappedIds;
         }
         String targetNs = rawBinding.metadata().redisNamespace();
+        Collection<String> remainingIds = targetIds;
+        if (!rawBinding.codec().encryptedMapping()
+                && (!config.sparseIndexMetadata()
+                        || targetBinding.metadata().indexedColumns().contains(mappedByColumn))) {
+            AbstractPipeline pipe = null;
+            try {
+                pipe = jedis.pipeline();
+            } catch (RuntimeException ignored) {
+                pipe = null;
+            }
+            if (pipe != null) {
+                ArrayList<String> orderedTargetIds = new ArrayList<>(targetIds);
+                ArrayList<Response<String>> metaResponses = new ArrayList<>(orderedTargetIds.size());
+                try (AbstractPipeline activePipe = pipe) {
+                    for (int i = 0, n = orderedTargetIds.size(); i < n; i++) {
+                        metaResponses.add(activePipe.hget(
+                                keyStrategy.indexMetaKey(targetNs, orderedTargetIds.get(i)),
+                                mappedByColumn));
+                    }
+                    activePipe.sync();
+                }
+                ArrayList<String> missingIds = null;
+                for (int i = 0, n = orderedTargetIds.size(); i < n; i++) {
+                    String metaValue = metaResponses.get(i).get();
+                    if (metaValue == null) {
+                        if (missingIds == null) {
+                            missingIds = new ArrayList<>();
+                        }
+                        missingIds.add(orderedTargetIds.get(i));
+                    } else if (!NULL_SENTINEL.equals(metaValue)) {
+                        mappedIds.add(metaValue);
+                    }
+                }
+                if (missingIds == null || missingIds.isEmpty()) {
+                    return mappedIds;
+                }
+                remainingIds = missingIds;
+            }
+        }
         boolean directAccess = rawBinding.codec().directColumnAccess();
         if (jedis.supportsBinaryTransport()
                 && rawBinding.codec().binaryWireCodec()
                 && !rawBinding.codec().encryptedMapping()) {
-            byte[][] rawKeys = new byte[targetIds.size()][];
+            byte[][] rawKeys = new byte[remainingIds.size()][];
             int idx = 0;
-            for (String id : targetIds) {
+            for (String id : remainingIds) {
                 rawKeys[idx++] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(targetNs, id));
             }
             List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
@@ -3874,11 +4252,12 @@ public final class RedisQueryIndexManager<T, ID> {
             }
             return mappedIds;
         }
-        List<String> keys =
-                targetIds.stream()
-                        .map(id -> keyStrategy.entityKey(targetNs, id))
-                        .toList();
-        List<String> payloads = jedis.mget(keys.toArray(String[]::new));
+        String[] keys = new String[remainingIds.size()];
+        int ki = 0;
+        for (String id : remainingIds) {
+            keys[ki++] = keyStrategy.entityKey(targetNs, id);
+        }
+        List<String> payloads = jedis.mget(keys);
         for (String payload : payloads) {
             if (payload == null) {
                 continue;
@@ -4380,12 +4759,37 @@ public final class RedisQueryIndexManager<T, ID> {
         if (tokens.isEmpty()) {
             return 0L;
         }
-        long fullSet =
-                Math.max(
-                        1,
-                        jedis.commands().scard(keyStrategy.indexAllKey(metadata.redisNamespace())));
+        long fullSet = fullSetCardinality();
         long minCount = Long.MAX_VALUE;
         double productRatio = 1.0d;
+        int tokenCount = tokens.size();
+        if (tokenCount >= 2) {
+            AbstractPipeline pipe = null;
+            try {
+                pipe = jedis.pipeline();
+            } catch (RuntimeException ignored) {
+                pipe = null;
+            }
+            if (pipe != null) {
+                ArrayList<Response<Long>> responses = new ArrayList<>(tokenCount);
+                String ns = metadata.redisNamespace();
+                try (AbstractPipeline activePipe = pipe) {
+                    for (int i = 0; i < tokenCount; i++) {
+                        responses.add(activePipe.scard(keyStrategy.indexTokenKey(
+                                ns, filter.column(), encodeKeyPart(tokens.get(i)))));
+                    }
+                    activePipe.sync();
+                }
+                for (int i = 0; i < tokenCount; i++) {
+                    Long val = responses.get(i).get();
+                    long cardinality = val == null ? 0L : val;
+                    minCount = Math.min(minCount, cardinality);
+                    productRatio *= Math.min(1.0d, Math.max(0.0d, (double) cardinality / fullSet));
+                }
+                long independenceEstimate = Math.round(fullSet * productRatio);
+                return Math.min(minCount, Math.max(0L, independenceEstimate));
+            }
+        }
         for (String token : tokens) {
             long cardinality =
                     cardinalityOfSet(
@@ -4527,6 +4931,93 @@ public final class RedisQueryIndexManager<T, ID> {
         }
     }
 
+    private final ThreadLocal<Map<String, Long>> activePrefetchedCards = new ThreadLocal<>();
+
+    private Map<String, Long> prefetchChildCardinalities(List<QueryNode> children) {
+        if (!config.plannerStatisticsEnabled() || children.size() < 2) {
+            return null;
+        }
+        AbstractPipeline pipe = null;
+        try {
+            pipe = jedis.pipeline();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        if (pipe == null) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        String ns = metadata.redisNamespace();
+        String indexAllKey = keyStrategy.indexAllKey(ns);
+        IndexQueryScope<T> scope = activeQueryScope.get();
+        boolean needFullSet = scope == null || scope.fullSetCardinality == null;
+        LinkedHashMap<String, Response<Long>> scardResponses = new LinkedHashMap<>();
+        LinkedHashMap<String, Response<Long>> zcountResponses = new LinkedHashMap<>();
+        try (AbstractPipeline activePipe = pipe) {
+            if (needFullSet) {
+                scardResponses.put(indexAllKey, activePipe.scard(indexAllKey));
+            }
+            for (int i = 0, n = children.size(); i < n; i++) {
+                if (!(children.get(i) instanceof QueryFilter filter) || filter.column().contains(".")) {
+                    continue;
+                }
+                String cacheKey = ns + "|" + describeFilter(filter);
+                CachedEstimate cached = cardinalityCache.get(cacheKey);
+                if (cached != null && now - cached.createdAtEpochMillis() <= config.plannerStatisticsTtlMillis()) {
+                    continue;
+                }
+                switch (filter.operator()) {
+                    case EQ, NE -> {
+                        String key = keyStrategy.indexExactKey(
+                                ns,
+                                filter.column(),
+                                encodeKeyPart(serializeValue(com.reactor.cachedb.core.crypto.EncryptedStorageChecks.indexLiteral(
+                                        metadata, codec, filter.column(), filter.value()))));
+                        scardResponses.computeIfAbsent(key, activePipe::scard);
+                    }
+                    case STARTS_WITH -> {
+                        if (filter.value() != null) {
+                            String key = keyStrategy.indexPrefixKey(
+                                    ns, filter.column(), encodeKeyPart(normalizeText(String.valueOf(filter.value()))));
+                            scardResponses.computeIfAbsent(key, activePipe::scard);
+                        }
+                    }
+                    case GT, GTE, LT, LTE -> {
+                        Double score = RedisScoreSupport.toScore(metadata.columnTypes(), filter.column(), filter.value());
+                        if (score != null) {
+                            String sortKey = keyStrategy.indexSortKey(ns, filter.column());
+                            String min = filter.operator() == QueryOperator.GT ? "(" + score
+                                    : filter.operator() == QueryOperator.GTE ? String.valueOf(score) : "-inf";
+                            String max = filter.operator() == QueryOperator.LT ? "(" + score
+                                    : filter.operator() == QueryOperator.LTE ? String.valueOf(score) : "+inf";
+                            String rk = "Z|" + sortKey + "|" + min + "|" + max;
+                            zcountResponses.computeIfAbsent(rk, ignored -> activePipe.zcount(sortKey, min, max));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+            if (scardResponses.isEmpty() && zcountResponses.isEmpty()) {
+                return null;
+            }
+            activePipe.sync();
+        }
+        java.util.HashMap<String, Long> out = java.util.HashMap.newHashMap(scardResponses.size() + zcountResponses.size());
+        scardResponses.forEach((k, resp) -> {
+            Long v = resp.get();
+            long card = v == null ? 0L : v;
+            out.put("S|" + k, card);
+            if (needFullSet && indexAllKey.equals(k) && scope != null) {
+                scope.fullSetCardinality = Math.max(1L, card);
+            }
+        });
+        zcountResponses.forEach((k, resp) -> {
+            Long v = resp.get();
+            out.put(k, v == null ? 0L : v);
+        });
+        return out;
+    }
+
     private long cardinalityOfRange(QueryFilter filter) {
         Double score =
                 RedisScoreSupport.toScore(metadata.columnTypes(), filter.column(), filter.value());
@@ -4546,10 +5037,24 @@ public final class RedisQueryIndexManager<T, ID> {
                 return 0L;
             }
         }
+        Map<String, Long> prefetched = activePrefetchedCards.get();
+        if (prefetched != null) {
+            Long cached = prefetched.get("Z|" + sortKey + "|" + min + "|" + max);
+            if (cached != null) {
+                return cached;
+            }
+        }
         return jedis.commands().zcount(sortKey, min, max);
     }
 
     private long cardinalityOfSet(String key) {
+        Map<String, Long> prefetched = activePrefetchedCards.get();
+        if (prefetched != null) {
+            Long cached = prefetched.get("S|" + key);
+            if (cached != null) {
+                return cached;
+            }
+        }
         return jedis.commands().scard(key);
     }
 
@@ -4811,6 +5316,50 @@ public final class RedisQueryIndexManager<T, ID> {
                 || operator == QueryOperator.GTE
                 || operator == QueryOperator.LT
                 || operator == QueryOperator.LTE;
+    }
+
+    private void invalidatePlannerCachesForPlans(List<RedisIndexMutationPlanner.Plan> plans) {
+        IndexQueryScope<T> scope = activeQueryScope.get();
+        if (scope != null) {
+            scope.fullSetCardinality = null;
+            scope.plannerEpoch = null;
+            scope.resolvedCandidatesQuery = null;
+            scope.resolvedCandidates = null;
+        }
+        if (cardinalityCache.isEmpty() && histogramCache.isEmpty()) {
+            return;
+        }
+        java.util.HashSet<String> affectedColumns = java.util.HashSet.newHashSet(Math.min(indexedColumns.size(), 16));
+        for (int i = 0, n = plans.size(); i < n; i++) {
+            RedisIndexMutationPlanner.Plan plan = plans.get(i);
+            if (!plan.unchanged()) {
+                for (String col : plan.changed()) {
+                    if (!col.startsWith(RedisCompositeIndexes.MARKER) && !PROJECTION_TENANT_MARKER.equals(col)) {
+                        affectedColumns.add(col);
+                    }
+                }
+            }
+        }
+        if (affectedColumns.isEmpty()) {
+            return;
+        }
+        String nsPrefix = metadata.redisNamespace() + "|";
+        int prefixLen = nsPrefix.length();
+        if (!histogramCache.isEmpty()) {
+            for (String col : affectedColumns) {
+                histogramCache.remove(nsPrefix + col);
+            }
+        }
+        if (!cardinalityCache.isEmpty()) {
+            cardinalityCache.keySet().removeIf(key -> {
+                if (!key.startsWith(nsPrefix)) {
+                    return false;
+                }
+                int sp = key.indexOf(' ', prefixLen);
+                String col = sp > prefixLen ? key.substring(prefixLen, sp) : key.substring(prefixLen);
+                return affectedColumns.contains(col);
+            });
+        }
     }
 
     private void invalidateLocalPlannerStatistics() {

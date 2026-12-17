@@ -7,12 +7,21 @@ import com.reactor.cachedb.core.query.AggregateSpec;
 import com.reactor.cachedb.core.query.QuerySpec;
 import com.reactor.cachedb.core.repository.HotLookup;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import org.reactivestreams.Subscription;
+import reactor.core.CoreSubscriber;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Operators;
 
 /** Cold, per-subscription delegation. No scheduler, blocking call, hidden retry, or unbounded stream. */
 public final class ReactiveEntityRepository<T, ID> {
@@ -23,16 +32,11 @@ public final class ReactiveEntityRepository<T, ID> {
     }
 
     private <V> Mono<V> call(Supplier<CompletableFuture<V>> operation) {
-        return Mono.deferContextual(context ->
-                Mono.fromFuture(() -> CacheReactorContext.call(context, operation)));
+        return new ColdFutureMono<>(operation, null, false);
     }
 
     public Mono<T> findById(ID id) {
-        return call(() -> delegate.findByIdAsync(id)).handle((optional, sink) -> {
-            if (optional.isPresent()) {
-                sink.next(optional.get());
-            }
-        });
+        return new ColdFutureMono<>(() -> delegate.findByIdAsync(id), null, true);
     }
     public Mono<HotLookup<T>> findHotById(ID id) {
         return call(() -> delegate.findHotByIdAsync(id));
@@ -40,28 +44,271 @@ public final class ReactiveEntityRepository<T, ID> {
     /** IDs are copied at assembly; each subscription starts a fresh bounded operation. */
     public Flux<T> findAll(Collection<ID> ids) {
         var copy = AsyncRepositoryBounds.copy(ids, QuerySpec.MAX_LIMIT);
-        return call(() -> delegate.findAllAsync(copy)).flatMapMany(rows -> {
-            if (rows.size() > copy.size()) return Flux.error(new IllegalStateException("Async bulk result limit exceeded"));
-            return rows.isEmpty() ? Flux.empty() : Flux.fromIterable(rows);
-        });
+        return new ColdListFutureFlux<>(
+                () -> delegate.findAllAsync(copy),
+                copy.size(),
+                "Async bulk result limit exceeded");
     }
     public Mono<T> save(T entity) { return call(() -> delegate.saveAsync(entity)); }
     public Mono<Void> delete(ID id) { return call(() -> delegate.deleteAsync(id)); }
     public Flux<T> query(QuerySpec spec) {
         Objects.requireNonNull(spec, "spec");
-        return call(() -> delegate.queryAsync(spec)).flatMapMany(rows -> {
-            if (rows.size() > spec.limit()) return Flux.error(new IllegalStateException("Async query result limit exceeded"));
-            return rows.isEmpty() ? Flux.empty() : Flux.fromIterable(rows);
-        });
+        return new ColdListFutureFlux<>(
+                () -> delegate.queryAsync(spec),
+                spec.limit(),
+                "Async query result limit exceeded");
     }
     public Mono<AggregateResult> aggregate(AggregateSpec spec) {
         return call(() -> delegate.aggregateAsync(spec));
     }
     public Mono<Map<String, AggregateResult>> aggregateBy(String column, AggregateSpec spec) {
-        return call(() -> delegate.aggregateByAsync(column, spec)).map(groups -> {
-            if (groups.size() > com.reactor.cachedb.core.query.FacetAccumulator.MAX_GROUPS)
-                throw new IllegalStateException("Async facet result limit exceeded");
-            return groups;
-        });
+        return new ColdFutureMono<>(
+                () -> delegate.aggregateByAsync(column, spec),
+                groups -> {
+                    if (groups.size() > com.reactor.cachedb.core.query.FacetAccumulator.MAX_GROUPS) {
+                        throw new IllegalStateException("Async facet result limit exceeded");
+                    }
+                    return groups;
+                },
+                false);
+    }
+
+    /**
+     * Single-operator cold Mono collapsing {@code Mono.deferContextual + Mono.fromFuture + handle/map}
+     * into one subscription object with direct Reactor Context propagation and cancellation forwarding.
+     */
+    private static final class ColdFutureMono<V, R> extends Mono<R> {
+        private final Supplier<CompletableFuture<V>> operation;
+        private final Function<V, R> mapper;
+        private final boolean unwrapOptional;
+
+        ColdFutureMono(Supplier<CompletableFuture<V>> operation, Function<V, R> mapper, boolean unwrapOptional) {
+            this.operation = operation;
+            this.mapper = mapper;
+            this.unwrapOptional = unwrapOptional;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void subscribe(CoreSubscriber<? super R> actual) {
+            CompletableFuture<V> future;
+            try {
+                future = CacheReactorContext.call(actual.currentContext(), operation);
+            } catch (Throwable failure) {
+                Operators.error(actual, failure);
+                return;
+            }
+            FutureMonoSubscription<R> subscription = new FutureMonoSubscription<>(actual, future);
+            actual.onSubscribe(subscription);
+            if (subscription.isCancelled()) {
+                return;
+            }
+            future.whenComplete((value, error) -> {
+                if (subscription.isCancelled()) {
+                    return;
+                }
+                if (error != null) {
+                    Throwable cause = (error instanceof CompletionException && error.getCause() != null)
+                            ? error.getCause()
+                            : error;
+                    subscription.onError(cause);
+                    return;
+                }
+                if (value == null) {
+                    subscription.onComplete();
+                    return;
+                }
+                if (unwrapOptional) {
+                    Optional<R> optional = (Optional<R>) value;
+                    if (optional.isPresent()) {
+                        subscription.complete(optional.get());
+                    } else {
+                        subscription.onComplete();
+                    }
+                    return;
+                }
+                if (mapper != null) {
+                    R mapped;
+                    try {
+                        mapped = mapper.apply(value);
+                    } catch (Throwable failure) {
+                        subscription.onError(failure);
+                        return;
+                    }
+                    if (mapped == null) {
+                        subscription.onComplete();
+                    } else {
+                        subscription.complete(mapped);
+                    }
+                    return;
+                }
+                subscription.complete((R) value);
+            });
+        }
+    }
+
+    private static final class FutureMonoSubscription<R> extends Operators.MonoSubscriber<R, R> {
+        private final CompletableFuture<?> future;
+
+        FutureMonoSubscription(CoreSubscriber<? super R> actual, CompletableFuture<?> future) {
+            super(actual);
+            this.future = future;
+        }
+
+        @Override
+        public void cancel() {
+            super.cancel();
+            future.cancel(true);
+        }
+    }
+
+    /**
+     * Single-operator cold Flux collapsing {@code Mono.deferContextual + Mono.fromFuture + flatMapMany + Flux.fromIterable}
+     * into one bounded backpressure-aware subscription.
+     */
+    private static final class ColdListFutureFlux<T> extends Flux<T> {
+        private final Supplier<CompletableFuture<List<T>>> operation;
+        private final int maxRows;
+        private final String limitExceededMessage;
+
+        ColdListFutureFlux(
+                Supplier<CompletableFuture<List<T>>> operation, int maxRows, String limitExceededMessage) {
+            this.operation = operation;
+            this.maxRows = maxRows;
+            this.limitExceededMessage = limitExceededMessage;
+        }
+
+        @Override
+        public void subscribe(CoreSubscriber<? super T> actual) {
+            CompletableFuture<List<T>> future;
+            try {
+                future = CacheReactorContext.call(actual.currentContext(), operation);
+            } catch (Throwable failure) {
+                Operators.error(actual, failure);
+                return;
+            }
+            ListFutureSubscription<T> subscription =
+                    new ListFutureSubscription<>(actual, future, maxRows, limitExceededMessage);
+            actual.onSubscribe(subscription);
+            if (subscription.cancelled) {
+                return;
+            }
+            future.whenComplete(subscription::onFutureComplete);
+        }
+    }
+
+    private static final class ListFutureSubscription<T> implements Subscription {
+        private final CoreSubscriber<? super T> actual;
+        private final CompletableFuture<List<T>> future;
+        private final int maxRows;
+        private final String limitExceededMessage;
+        private final AtomicLong requested = new AtomicLong();
+        private final AtomicInteger wip = new AtomicInteger();
+        private volatile List<T> rows;
+        private volatile Throwable error;
+        private volatile boolean completed;
+        private volatile boolean cancelled;
+        private int index;
+
+        ListFutureSubscription(
+                CoreSubscriber<? super T> actual,
+                CompletableFuture<List<T>> future,
+                int maxRows,
+                String limitExceededMessage) {
+            this.actual = actual;
+            this.future = future;
+            this.maxRows = maxRows;
+            this.limitExceededMessage = limitExceededMessage;
+        }
+
+        void onFutureComplete(List<T> result, Throwable failure) {
+            if (cancelled) {
+                return;
+            }
+            if (failure != null) {
+                error = (failure instanceof CompletionException && failure.getCause() != null)
+                        ? failure.getCause()
+                        : failure;
+            } else if (result != null && result.size() > maxRows) {
+                error = new IllegalStateException(limitExceededMessage);
+            } else {
+                rows = result == null ? List.of() : result;
+            }
+            completed = true;
+            drain();
+        }
+
+        @Override
+        public void request(long n) {
+            if (Operators.validate(n)) {
+                for (;;) {
+                    long r = requested.get();
+                    if (r == Long.MAX_VALUE) break;
+                    long u = Operators.addCap(r, n);
+                    if (requested.compareAndSet(r, u)) break;
+                }
+                if (completed) {
+                    drain();
+                }
+            }
+        }
+
+        @Override
+        public void cancel() {
+            if (!cancelled) {
+                cancelled = true;
+                future.cancel(true);
+            }
+        }
+
+        private void drain() {
+            if (wip.getAndIncrement() != 0) {
+                return;
+            }
+            int missed = 1;
+            for (;;) {
+                if (cancelled) {
+                    return;
+                }
+                if (completed) {
+                    Throwable failure = error;
+                    if (failure != null) {
+                        actual.onError(failure);
+                        return;
+                    }
+                    List<T> list = rows;
+                    int size = list.size();
+                    if (size == 0) {
+                        actual.onComplete();
+                        return;
+                    }
+                    long r = requested.get();
+                    long emitted = 0L;
+                    int idx = index;
+                    while (emitted != r && idx < size) {
+                        if (cancelled) {
+                            return;
+                        }
+                        actual.onNext(list.get(idx++));
+                        emitted++;
+                    }
+                    index = idx;
+                    if (cancelled) {
+                        return;
+                    }
+                    if (idx == size) {
+                        actual.onComplete();
+                        return;
+                    }
+                    if (emitted != 0L && r != Long.MAX_VALUE) {
+                        requested.addAndGet(-emitted);
+                    }
+                }
+                missed = wip.addAndGet(-missed);
+                if (missed == 0) {
+                    return;
+                }
+            }
+        }
     }
 }

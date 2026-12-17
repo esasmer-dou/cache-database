@@ -50,8 +50,9 @@ if not count or count<1 or count>100 or count~=math.floor(count) then return inv
 -- Bound persisted metadata BEFORE materializing it, including corrupted receipts.
 if redis.call('HSTRLEN',KEYS[2],'fingerprint')>64
   or redis.call('HSTRLEN',KEYS[2],'logicalFingerprint')>64 then return invalidIdentity() end
-local prior=redis.call('HGET',KEYS[2],'fingerprint')
-local priorLogical=redis.call('HGET',KEYS[2],'logicalFingerprint')
+local priorVals=redis.call('HMGET',KEYS[2],'fingerprint','logicalFingerprint')
+local prior=priorVals[1]
+local priorLogical=priorVals[2]
 if priorLogical and (not prior or not hex(priorLogical) or not hex(prior)) then return invalidIdentity() end
 if prior then
   if not hex(prior) and not (#prior==47 and string.sub(prior,1,4)=='~I1:') then return invalidIdentity() end
@@ -59,29 +60,47 @@ if prior then
   if not same then return redis.error_reply('Batch id reused with different operations') end
   if redis.call('HLEN',KEYS[2])~=count+2+(priorLogical and 1 or 0)
     or redis.call('HSTRLEN',KEYS[2],'stream')>41 then return invalidIdentity() end
+  local replayFields={'stream'}
   for i=1,count do
-    local length=redis.call('HSTRLEN',KEYS[2],'v'..i)
+    local vf='v'..i
+    local length=redis.call('HSTRLEN',KEYS[2],vf)
     if length<1 or length>16 then return invalidIdentity() end
+    replayFields[i+1]=vf
   end
-  local stream=redis.call('HGET',KEYS[2],'stream')
+  local replayVals=redis.call('HMGET',KEYS[2],unpack(replayFields))
+  local stream=replayVals[1]
   if not streamId(stream) then return invalidIdentity() end
   local result={stream}
   for i=1,count do
-    local version=redis.call('HGET',KEYS[2],'v'..i)
+    local version=replayVals[i+1]
     if not decimal(version,'9007199254740991',true) then return invalidIdentity() end
-    table.insert(result,version)
+    result[i+1]=version
   end
   return result
 end
 if redis.call('HLEN',KEYS[2])~=0 then return invalidIdentity() end
 local streamType=redis.call('TYPE',KEYS[1]).ok
 if streamType ~= 'none' and streamType ~= 'stream' then return redis.error_reply('Invalid batch stream type') end
-if tonumber(ARGV[3]) > 0 and redis.call('XLEN',KEYS[1]) >= tonumber(ARGV[3]) then
+local backlogLimit=tonumber(ARGV[3])
+if backlogLimit > 0 and redis.call('XLEN',KEYS[1]) >= backlogLimit then
   return redis.error_reply('Write-behind batch backlog limit exceeded') end
 local protectedBatch=string.sub(ARGV[1],1,4)=='~I1:'
 local itemWidth=protectedBatch and 12 or 11
 local pos=5
 local items={}
+local sharedType={}
+local existsCache={}
+local zcardCache={}
+local function cachedType(key)
+  local t=sharedType[key]
+  if t == nil then t=redis.call('TYPE',key).ok; sharedType[key]=t end
+  return t
+end
+local function cachedExists(key)
+  local e=existsCache[key]
+  if e == nil then e=redis.call('EXISTS',key); existsCache[key]=e end
+  return e
+end
 for i=1,count do
   local base=3+(i-1)*7
   local current=tonumber(redis.call('GET',KEYS[base+1]) or '0')
@@ -92,15 +111,21 @@ for i=1,count do
     local kind=redis.call('TYPE',KEYS[base+j]).ok
     if kind ~= 'none' and kind ~= 'string' then return redis.error_reply('Invalid entity key type') end
   end
-  if ARGV[pos+9] == '1' or redis.call('EXISTS',KEYS[base+5]) == 1 then
-    local degradation=redis.call('TYPE',KEYS[base+4]).ok
+  local idxAllKey=KEYS[base+5]
+  if ARGV[pos+9] == '1' or cachedExists(idxAllKey) == 1 then
+    local degradation=cachedType(KEYS[base+4])
     if degradation ~= 'none' and degradation ~= 'string' then return redis.error_reply('Invalid index degradation key type') end
   end
-  local hot=redis.call('TYPE',KEYS[base+3]).ok
+  local hotKey=KEYS[base+3]
+  local hot=cachedType(hotKey)
   if hot ~= 'none' and hot ~= 'zset' then return redis.error_reply('Invalid hot set type') end
   local limit=tonumber(ARGV[pos+7])
-  if limit > 0 and redis.call('ZCARD',KEYS[base+3])+count-limit > 100 then
-    return redis.error_reply('Hot set requires explicit reconciliation before this atomic batch') end
+  if limit > 0 then
+    local zc=zcardCache[hotKey]
+    if zc == nil then zc=redis.call('ZCARD',hotKey); zcardCache[hotKey]=zc end
+    if zc+count-limit > 100 then
+      return redis.error_reply('Hot set requires explicit reconciliation before this atomic batch') end
+  end
   local tenant=ARGV[pos+10]
   if tenant~='' then
     local owner=redis.call('GET',KEYS[base+6])
@@ -108,7 +133,7 @@ for i=1,count do
       return redis.error_reply('ERR TENANT_MISMATCH')
     end
   end
-  table.insert(items,{base,ARGV[pos],ARGV[pos+1],ARGV[pos+3],ARGV[pos+4],ARGV[pos+5],ARGV[pos+6],ARGV[pos+7],ARGV[pos+8],ARGV[pos+9],tenant})
+  items[i]={base,ARGV[pos],ARGV[pos+1],ARGV[pos+3],ARGV[pos+4],ARGV[pos+5],ARGV[pos+6],ARGV[pos+7],ARGV[pos+8],ARGV[pos+9],tenant}
   pos=pos+itemWidth
 end
 local views={}
@@ -119,40 +144,60 @@ for i=1,viewCount do
     local kind=redis.call('TYPE',KEYS[base+j]).ok
     if kind ~= 'none' and kind ~= 'string' then return redis.error_reply('Invalid projection key type') end
   end
-  if ARGV[pos+5] == '1' or redis.call('EXISTS',KEYS[base+3]) == 1 then
-    local degradation=redis.call('TYPE',KEYS[base+2]).ok
+  if ARGV[pos+5] == '1' or cachedExists(KEYS[base+3]) == 1 then
+    local degradation=cachedType(KEYS[base+2])
     if degradation ~= 'none' and degradation ~= 'string' then return redis.error_reply('Invalid projection degradation key type') end
   end
-  table.insert(views,{base,ARGV[pos+1],ARGV[pos+2],ARGV[pos+3],ARGV[pos+4],ARGV[pos+5]}) pos=pos+6
+  views[i]={base,ARGV[pos+1],ARGV[pos+2],ARGV[pos+3],ARGV[pos+4],ARGV[pos+5]} pos=pos+6
 end
 local fields={}
-for i=pos,#ARGV do table.insert(fields,ARGV[i]) end
+local fLen=0
 local channel=''
-for i=1,#fields,2 do if fields[i] == 'nearInvalidationChannel' then channel=fields[i+1] end end
-if channel ~= '' then
-  for i=1,#fields,2 do
-    if string.match(fields[i], '^b%d+:nearInvalidation$')
-      and not redis.acl_check_cmd('PUBLISH',channel,fields[i+1]) then
-      return redis.error_reply('Near-cache requires PUBLISH permission before batch acceptance')
-    end
+local invMsgs={}
+local invLen=0
+for i=pos,#ARGV,2 do
+  local fk,fv=ARGV[i],ARGV[i+1]
+  fLen=fLen+1; fields[fLen]=fk
+  fLen=fLen+1; fields[fLen]=fv
+  if fk == 'nearInvalidationChannel' then
+    channel=fv
+  elseif string.byte(fk,1) == 98 and string.sub(fk,-17) == ':nearInvalidation'
+    and string.match(fk, '^b%d+:nearInvalidation$') then
+    invLen=invLen+1; invMsgs[invLen]=fv
+  end
+end
+if channel ~= '' and invLen > 0 then
+  if not redis.acl_check_cmd('PUBLISH',channel,invMsgs[1]) then
+    return redis.error_reply('Near-cache requires PUBLISH permission before batch acceptance')
   end
 end
 -- Invalidate index publication before the first payload write; Lua errors do not roll writes back.
+local degradedMarked={}
 for _,item in ipairs(items) do
   local base=item[1]
-  if item[10] == '1' or redis.call('EXISTS',KEYS[base+5]) == 1 then redis.call('SET',KEYS[base+4],'atomic-batch') end
+  local degKey=KEYS[base+4]
+  if not degradedMarked[degKey] and (item[10] == '1' or cachedExists(KEYS[base+5]) == 1) then
+    redis.call('SET',degKey,'atomic-batch')
+    degradedMarked[degKey]=true
+  end
 end
 for _,view in ipairs(views) do
   local base=view[1]
-  if view[6] == '1' or redis.call('EXISTS',KEYS[base+3]) == 1 then redis.call('SET',KEYS[base+2],'atomic-batch') end
+  local degKey=KEYS[base+2]
+  if not degradedMarked[degKey] and (view[6] == '1' or cachedExists(KEYS[base+3]) == 1) then
+    redis.call('SET',degKey,'atomic-batch')
+    degradedMarked[degKey]=true
+  end
 end
 local result={}
+local receiptFields={}
+local rfLen=0
 for i,item in ipairs(items) do
   local base=item[1]
   if item[11]~='' then redis.call('SET',KEYS[base+6],item[11]) end
   local version=redis.call('INCR',KEYS[base+1])
   -- Lua tostring may use scientific notation even for exact, safe integer versions.
-  local versionText=string.format('%.0f',version)
+  local versionText=version < 100000000000000 and tostring(version) or string.format('%.0f',version)
   if item[4] == 'DELETE' then
     redis.call('DEL',KEYS[base])
     redis.call('SET',KEYS[base+2],versionText)
@@ -160,8 +205,9 @@ for i,item in ipairs(items) do
   else
     redis.call('DEL',KEYS[base+2])
     if item[6] == '1' then
-      redis.call('SET',KEYS[base],item[3])
-      if tonumber(item[5]) > 0 then redis.call('EXPIRE',KEYS[base],item[5]) end
+      local ttl=tonumber(item[5])
+      if ttl > 0 then redis.call('SETEX',KEYS[base],ttl,item[3])
+      else redis.call('SET',KEYS[base],item[3]) end
       redis.call('ZADD',KEYS[base+3],ARGV[4],item[2])
       local limit=tonumber(item[8])
       if limit > 0 then
@@ -173,28 +219,36 @@ for i,item in ipairs(items) do
       end
     else redis.call('DEL',KEYS[base]) redis.call('ZREM',KEYS[base+3],item[2]) end
   end
-  table.insert(fields,'b'..(i-1)..':version') table.insert(fields,versionText)
-  table.insert(fields,'b'..(i-1)..':col:'..item[7]) table.insert(fields,versionText)
-  table.insert(result,versionText)
-  redis.call('HSET',KEYS[2],'v'..i,versionText)
+  local prefix='b'..(i-1)
+  fLen=fLen+1; fields[fLen]=prefix..':version'
+  fLen=fLen+1; fields[fLen]=versionText
+  fLen=fLen+1; fields[fLen]=prefix..':col:'..item[7]
+  fLen=fLen+1; fields[fLen]=versionText
+  result[i]=versionText
+  rfLen=rfLen+1; receiptFields[rfLen]='v'..i
+  rfLen=rfLen+1; receiptFields[rfLen]=versionText
 end
 for _,view in ipairs(views) do
   local base=view[1]
   if view[3] == 'DELETE' or view[5] ~= '1' then
     redis.call('DEL',KEYS[base]) redis.call('SET',KEYS[base+1],'1')
   else
-    redis.call('SET',KEYS[base],view[2]) redis.call('DEL',KEYS[base+1])
-    if tonumber(view[4]) > 0 then redis.call('EXPIRE',KEYS[base],view[4]) end
+    local vttl=tonumber(view[4])
+    if vttl > 0 then redis.call('SETEX',KEYS[base],vttl,view[2])
+    else redis.call('SET',KEYS[base],view[2]) end
+    redis.call('DEL',KEYS[base+1])
   end
 end
 local stream=redis.call('XADD',KEYS[1],'*',unpack(fields))
-if channel ~= '' then
-  for i=1,#fields,2 do
-    if string.match(fields[i], '^b%d+:nearInvalidation$') then redis.call('PUBLISH',channel,fields[i+1]) end
-  end
+if channel ~= '' and invLen > 0 then
+  for i=1,invLen do redis.call('PUBLISH',channel,invMsgs[i]) end
 end
-if logical then redis.call('HSET',KEYS[2],'fingerprint',legacy,'stream',stream,'logicalFingerprint',logical)
-else redis.call('HSET',KEYS[2],'fingerprint',legacy,'stream',stream) end
+rfLen=rfLen+1; receiptFields[rfLen]='fingerprint'; rfLen=rfLen+1; receiptFields[rfLen]=legacy
+rfLen=rfLen+1; receiptFields[rfLen]='stream'; rfLen=rfLen+1; receiptFields[rfLen]=stream
+if logical then
+  rfLen=rfLen+1; receiptFields[rfLen]='logicalFingerprint'; rfLen=rfLen+1; receiptFields[rfLen]=logical
+end
+redis.call('HSET',KEYS[2],unpack(receiptFields))
 redis.call('EXPIRE',KEYS[2],86400)
 table.insert(result,1,stream)
 return result

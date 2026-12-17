@@ -16,6 +16,7 @@ import org.springframework.cache.support.SimpleValueWrapper;
 /** Synchronous method cache: local hits do not contact Redis; misses are atomically validated. */
 public final class CacheDbCache implements Cache {
     private static final int MAX_ATTEMPTS = 3;
+    private static final ValueWrapper NULL_WRAPPER = new SimpleValueWrapper(null);
     private record Lookup(CacheDbCacheStore.State state, String payload, CacheDbCacheInvalidationCoordinator.Cached nearEntry) {
         Lookup(CacheDbCacheStore.State state, String payload) { this(state, payload, null); }
     }
@@ -48,10 +49,10 @@ public final class CacheDbCache implements Cache {
     @Override public ValueWrapper get(Object key) {
         var scope = scope();
         String encoded = CacheDbCacheKeys.encode(key);
-        // Pure in-memory L1 hit bypasses the Redis concurrency semaphore and lambda allocation.
-        Lookup nearHit = local(scope, encoded);
-        if (nearHit != null) {
-            try { return wrapper(nearHit.payload, nearHit.nearEntry); }
+        // Pure in-memory L1 hit bypasses Lookup, SimpleValueWrapper, Redis semaphore, and lambda allocation.
+        var nearEntry = localEntry(scope, encoded);
+        if (nearEntry != null) {
+            try { return wrapper(nearEntry.payload(), nearEntry); }
             catch (RuntimeException failure) { failures.increment(); throw failure; }
         }
         return operation(() -> {
@@ -73,9 +74,9 @@ public final class CacheDbCache implements Cache {
         var scope = scope();
         String encoded = CacheDbCacheKeys.encode(key);
         // Check L1 before wrapping valueLoader in tenant/causal lambdas or acquiring the Redis semaphore.
-        Lookup hit = local(scope, encoded);
-        if (hit != null) {
-            try { return decoded(hit.payload, hit.nearEntry); }
+        var nearEntry = localEntry(scope, encoded);
+        if (nearEntry != null) {
+            try { return decoded(nearEntry.payload(), nearEntry); }
             catch (RuntimeException failure) { failures.increment(); throw failure; }
         }
         // Register before Redis so a delayed miss can consume an already-finished concurrent load.
@@ -171,11 +172,15 @@ public final class CacheDbCache implements Cache {
     }
     @Override public boolean invalidate() { clear(); return false; }
 
-    private Lookup local(CacheDbCacheStore.Scope scope, String encoded) {
+    private CacheDbCacheInvalidationCoordinator.Cached localEntry(CacheDbCacheStore.Scope scope, String encoded) {
         var entry = near.lookup(scope.hash(), encoded);
         if (entry == null) return null;
         nearHits.increment(); hits.increment();
-        return new Lookup(entry.state(), entry.payload(), entry);
+        return entry;
+    }
+    private Lookup local(CacheDbCacheStore.Scope scope, String encoded) {
+        var entry = localEntry(scope, encoded);
+        return entry == null ? null : new Lookup(entry.state(), entry.payload(), entry);
     }
     private Lookup read(CacheDbCacheStore.Scope scope, String encoded) {
         Lookup cached = local(scope, encoded);
@@ -233,6 +238,9 @@ public final class CacheDbCache implements Cache {
     private String encode(Object value) {
         if (value == null) return "0";
         try {
+            if (codec instanceof CacheDbJsonCacheValueCodec jsonCodec) {
+                return jsonCodec.encodeWireValue(value, config.maxValueBytes());
+            }
             String json = Objects.requireNonNull(codec.encodeValue(value), "Cache codec returned null");
             if (json.length() >= config.maxValueBytes())
                 throw new IllegalArgumentException("Spring Cache value exceeds configured byte limit");
@@ -289,19 +297,42 @@ public final class CacheDbCache implements Cache {
     }
     private static boolean isImmutableScalar(Object value) {
         return value instanceof String
-                || value instanceof Number
+                || value instanceof Integer
+                || value instanceof Long
                 || value instanceof Boolean
+                || value instanceof Double
+                || value instanceof Float
+                || value instanceof Short
+                || value instanceof Byte
+                || value instanceof Character
+                || (value instanceof java.math.BigDecimal && value.getClass() == java.math.BigDecimal.class)
+                || (value instanceof java.math.BigInteger && value.getClass() == java.math.BigInteger.class)
                 || value instanceof java.util.UUID
                 || value instanceof java.time.Instant
                 || value instanceof java.time.LocalDate
                 || value instanceof java.time.LocalDateTime
                 || value instanceof java.time.LocalTime
                 || value instanceof java.time.OffsetDateTime
+                || value instanceof java.time.ZonedDateTime
+                || value instanceof java.time.Duration
+                || value instanceof java.time.Period
                 || value instanceof Enum<?>;
     }
     private ValueWrapper wrapper(String wire) { return wrapper(wire, null); }
     private ValueWrapper wrapper(String wire, CacheDbCacheInvalidationCoordinator.Cached nearEntry) {
-        return wire == null ? null : new SimpleValueWrapper(decoded(wire, nearEntry));
+        if (wire == null) return null;
+        if (wire.equals("0")) return NULL_WRAPPER;
+        if (nearEntry != null) {
+            ValueWrapper cached = nearEntry.cachedWrapper();
+            if (cached != null) return cached;
+            Object value = decoded(wire, nearEntry);
+            ValueWrapper built = new SimpleValueWrapper(value);
+            if (isImmutableScalar(value)) {
+                nearEntry.cacheWrapper(built);
+            }
+            return built;
+        }
+        return new SimpleValueWrapper(decoded(wire, null));
     }
     private <T> T operation(java.util.function.Supplier<T> task) {
         try { return manager.operation(task); }

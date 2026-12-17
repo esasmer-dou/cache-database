@@ -28,13 +28,28 @@ public final class CacheAsyncContext {
     public static Runnable wrap(TraceContextPropagator propagator, Runnable task) {
         Objects.requireNonNull(propagator, "propagator");
         Objects.requireNonNull(task, "task");
-        var metadata = TraceContexts.boundedCopy(propagator.capture());
+        boolean defaultTrace = propagator == TraceContexts.threadLocal();
+        var metadata = defaultTrace && TraceContexts.isEmpty()
+                ? java.util.Map.<String, String>of()
+                : TraceContexts.boundedCopy(propagator.capture());
         var route = RouteCacheContext.currentContract();
+        boolean emptyObs = com.reactor.cachedb.core.observe.CacheObservationContext.isEmpty();
         var observation = com.reactor.cachedb.core.observe.CacheObservationContext.capture();
-        return CacheTenantContext.wrap(CacheCausalContext.wrap((Runnable) () -> {
-            try (var trace = propagator.restore(metadata); var binding = observation.restore()) {
-                RouteCacheContext.runWithContract(route, task);
+        Runnable body = () -> {
+            try (var traceScope = (defaultTrace && metadata.isEmpty() && TraceContexts.isEmpty())
+                            ? null
+                            : propagator.restore(metadata);
+                    var obsScope = (emptyObs
+                            && com.reactor.cachedb.core.observe.CacheObservationContext.isEmpty())
+                            ? null
+                            : observation.restore()) {
+                if (route == null && RouteCacheContext.currentContract() == null) {
+                    task.run();
+                } else {
+                    RouteCacheContext.runWithContract(route, task);
+                }
             }
-        }));
+        };
+        return CacheTenantContext.wrap(CacheCausalContext.wrap(body));
     }
 }

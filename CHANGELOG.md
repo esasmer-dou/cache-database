@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.9] - 2026-12-17
+
+Lower Redis round-trips across queries, deletes, write-behind, and tenant quotas; CLOCK off-heap cache & zero-alloc tracking; 1-RTT Oracle/SQL Server writes; and lighter Reactor, Spring, JSON, encryption, and snapshots ([EN Notes](docs/releases/v0.19.9.md) · [TR Notlar](tr/docs/releases/v0.19.9.md)).
+
+### Highlights
+- **Off-heap cache & tenant quotas:** CLOCK second-chance eviction, zero-alloc UTF-8 tracking (**2.0×–2.6× faster**, **-100% heap**), O(1) tenant memory checks, and 1-RTT page membership writes.
+- **Queries, indexes & sorting:** 1-RTT indexed `AND`/`OR` resolution (**3 → 1 RTT**), **44.7× faster** top-K candidate scoring (**-99.5% heap**), and selective local planner cache invalidation.
+- **Lua batches, write-behind & deletes:** Zero-copy Lua batches (**-99.6%** admission checks), 1-RTT fused write-behind completion (**3 → 1 RTT**), **3.1× faster** binary stream encoding (**-46.7% heap**), and 2-RTT point deletes.
+- **Oracle, SQL Server, Reactor, Spring & JSON:** 1-RTT Oracle PL/SQL `JSON_TABLE` & `ROWID` fencing, typed SQL Server `OPENJSON` staging, single-operator Reactor pipelines (**1.5×–2.3×**, **-38–45% heap**), lighter Spring Cache (**1.6×**, **-33% heap**), and faster JSON/encryption/snapshots.
+
+### Upgrade Notes
+- Direct upgrade from `0.19.0`–`0.19.8`; Redis Functions upgrade automatically to `0.19.9`.
+
+---
+
 ## [0.19.8] - 2026-12-16
 
 Faster Redis reads and batch writes, smaller streams, faster SQL write-behind, lock-free Spring/Micrometer runtime, and faster JSON/encryption/snapshots ([EN Notes](docs/releases/v0.19.8.md) · [TR Notlar](tr/docs/releases/v0.19.8.md)).

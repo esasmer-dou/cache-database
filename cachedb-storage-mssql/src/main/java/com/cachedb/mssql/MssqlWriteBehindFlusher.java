@@ -50,7 +50,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         private static SqlShapeKey of(QueuedWriteOperation op) {
             List<String> cols = op.type() == OperationType.DELETE
                     ? List.of()
-                    : List.copyOf(op.columns().keySet());
+                    : columnNamesList(op.columns());
             return new SqlShapeKey(op.type(), op.tableName(), op.idColumn(), op.versionColumn(), cols);
         }
     }
@@ -174,9 +174,26 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 var prepared = prepareWrites(operations);
                 initializeWriteFence(prepared);
                 try (Connection connection = dataSource.getConnection()) {
-                    for (int start = 0; start < operations.size(); start += chunkSize) {
-                        int end = Math.min(operations.size(), start + chunkSize);
-                        executeInTransaction(connection, prepared.slice(start, end));
+                    if (operations.size() <= chunkSize) {
+                        executeInTransaction(connection, prepared);
+                    } else {
+                        // Hoist LOCK_TIMEOUT session settings once across all chunks on this borrowed connection.
+                        SessionSettings batchSettings = createLockTimeoutSettings();
+                        boolean applied = false;
+                        try {
+                            if (batchSettings != null) {
+                                batchSettings.apply(connection);
+                                applied = true;
+                            }
+                            for (int start = 0; start < operations.size(); start += chunkSize) {
+                                int end = Math.min(operations.size(), start + chunkSize);
+                                executeInTransaction(connection, prepared.slice(start, end), null);
+                            }
+                        } finally {
+                            if (applied) {
+                                batchSettings.restore(connection);
+                            }
+                        }
                     }
                 }
             } finally {
@@ -189,9 +206,8 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         }
     }
 
-    private void executeInTransaction(Connection connection, PreparedWrites operations)
-            throws SQLException {
-        SessionSettings settings = options.lockTimeoutEnabled() ? new SessionSettings() {
+    private SessionSettings createLockTimeoutSettings() {
+        return options.lockTimeoutEnabled() ? new SessionSettings() {
             private int previousTimeout;
             private boolean restore;
             @Override
@@ -212,6 +228,15 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 if (restore) setLockTimeout(connection, previousTimeout);
             }
         } : null;
+    }
+
+    private void executeInTransaction(Connection connection, PreparedWrites operations)
+            throws SQLException {
+        executeInTransaction(connection, operations, createLockTimeoutSettings());
+    }
+
+    private void executeInTransaction(Connection connection, PreparedWrites operations, SessionSettings settings)
+            throws SQLException {
         inTransaction(connection, operations, options.transactionIsolation(), settings, accepted -> {
             try (StatementCache statements = new StatementCache(connection)) {
                 int index = 0;
@@ -267,6 +292,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         if (chunk.size() > 1
                 && plan.openJsonIdEligible()
                 && plan.deleteOpenJsonSql() != null
+                && allIdsWithin450(chunk, plan.idKind())
                 && isRealSqlServer(statements.connection())) {
             deleteOpenJson(statements, plan, chunk);
             return index;
@@ -355,6 +381,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         if (batch.size() > 1
                 && plan.openJsonUpsertEligible()
                 && plan.upsertOpenJsonSql() != null
+                && allIdsWithin450(batch, plan.idKind())
                 && isRealSqlServer(statements.connection())) {
             upsertOpenJson(statements, plan, batch);
             return index;
@@ -542,6 +569,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         if (operations.size() > 1
                 && plan.openJsonIdEligible()
                 && plan.currentVersionsOpenJsonSql() != null
+                && allIdsWithin450(operations, plan.idKind())
                 && isRealSqlServer(statements.connection())) {
             return currentVersionsOpenJson(statements, plan, operations);
         }
@@ -619,6 +647,20 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         out.append('"');
     }
 
+    private static boolean allIdsWithin450(
+            List<QueuedWriteOperation> ops, JdbcWriteBehindSupport.ColumnKind idKind) {
+        if (idKind != JdbcWriteBehindSupport.ColumnKind.STRING) {
+            return true;
+        }
+        for (int i = 0, n = ops.size(); i < n; i++) {
+            String id = ops.get(i).id();
+            if (id != null && id.length() > 450) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static String mssqlOpenJsonType(JdbcWriteBehindSupport.ColumnKind kind) {
         return switch (kind) {
             case STRING -> "NVARCHAR(MAX)";
@@ -628,6 +670,10 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             case BOOLEAN -> "BIT";
             case DOUBLE -> "FLOAT";
             case FLOAT -> "REAL";
+            case BIG_DECIMAL -> "NVARCHAR(128)";
+            case LOCAL_DATE -> "DATE";
+            case LOCAL_DATE_TIME -> "DATETIME2(7)";
+            case INSTANT, OFFSET_DATE_TIME -> "DATETIMEOFFSET(7)";
             default -> null;
         };
     }
@@ -643,10 +689,13 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             if (r > 0) json.append(',');
             json.append('{');
             Map<String, String> cols = batch.get(r).columns();
+            com.reactor.cachedb.core.model.IndexedColumnMap idx =
+                    cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap icm
+                            && !icm.hasExtraColumns() && icm.columnNames().equals(colNames) ? icm : null;
             for (int c = 0; c < colCount; c++) {
                 if (c > 0) json.append(',');
                 json.append("\"c").append(c).append("\":");
-                String val = cols.get(colNames.get(c));
+                String val = idx != null ? idx.valueAt(c) : cols.get(colNames.get(c));
                 if (val == null) {
                     json.append("null");
                 } else {
@@ -676,8 +725,15 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         PreparedStatement statement = statements.get(plan.insertSql());
         for (QueuedWriteOperation operation : operations) {
             Map<String, String> cols = operation.columns();
-            for (int i = 0; i < colNames.size(); i++) {
-                JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+            if (cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                    && !idx.hasExtraColumns() && idx.columnNames().equals(colNames)) {
+                for (int i = 0; i < colNames.size(); i++) {
+                    JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, idx.valueAt(i), kinds[i]);
+                }
+            } else {
+                for (int i = 0; i < colNames.size(); i++) {
+                    JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+                }
             }
             statement.addBatch();
         }

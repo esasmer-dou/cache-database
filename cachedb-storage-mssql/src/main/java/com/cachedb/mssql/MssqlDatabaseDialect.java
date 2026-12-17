@@ -105,23 +105,25 @@ public final class MssqlDatabaseDialect implements JdbcDatabaseDialect {
     }
 
     String currentVersionsOpenJsonSql(QueuedWriteOperation operation, String sqlIdType) {
+        String effectiveIdType = "NVARCHAR(MAX)".equals(sqlIdType) ? "NVARCHAR(450)" : sqlIdType;
         return "SELECT source.operation_ordinal, target." + operation.versionColumn()
                 + " FROM OPENJSON(?) WITH (operation_ordinal INT '$.o', entity_id "
-                + sqlIdType + " '$.id') AS source"
+                + effectiveIdType + " '$.id') AS source"
                 + " INNER JOIN " + operation.tableName() + " AS target WITH (UPDLOCK, HOLDLOCK)"
                 + " ON target." + operation.idColumn() + " = source.entity_id";
     }
 
     /** 1-RTT set-based OPENJSON bulk delete preserving version-guarded idempotency. */
     String deleteOpenJsonSql(QueuedWriteOperation operation, String sqlIdType) {
+        String effectiveIdType = "NVARCHAR(MAX)".equals(sqlIdType) ? "NVARCHAR(450)" : sqlIdType;
         return "DELETE target FROM " + operation.tableName() + " AS target WITH (UPDLOCK, HOLDLOCK)"
-                + " INNER JOIN OPENJSON(?) WITH (id " + sqlIdType + " '$.id', v BIGINT '$.v') AS source"
+                + " INNER JOIN OPENJSON(?) WITH (id " + effectiveIdType + " '$.id', v BIGINT '$.v') AS source"
                 + " ON target." + operation.idColumn() + " = source.id"
                 + " WHERE target." + operation.versionColumn() + " IS NULL"
                 + " OR target." + operation.versionColumn() + " <= source.v";
     }
 
-    /** 1-RTT set-based OPENJSON bulk upsert (UPDATE + INSERT WHERE NOT EXISTS) with version guard. */
+    /** 1-RTT set-based OPENJSON bulk upsert (UPDATE + INSERT WHERE NOT EXISTS) with version guard and PK-indexed staging table. */
     String upsertOpenJsonSql(QueuedWriteOperation operation, List<String> colNames, String[] sqlTypes) {
         String idCol = operation.idColumn();
         String verCol = operation.versionColumn();
@@ -136,15 +138,19 @@ public final class MssqlDatabaseDialect implements JdbcDatabaseDialect {
             String col = colNames.get(i);
             String alias = "c" + i;
             String sqlType = sqlTypes[i];
-            tableCols.add(alias + " " + sqlType);
+            if (col.equals(idCol)) {
+                idAlias = alias;
+                if ("NVARCHAR(MAX)".equals(sqlType)) {
+                    sqlType = "NVARCHAR(450)";
+                }
+                tableCols.add(alias + " " + sqlType + " NOT NULL PRIMARY KEY");
+            } else {
+                tableCols.add(alias + " " + sqlType);
+                updateSet.add("t." + col + " = s." + alias);
+            }
             jsonCols.add(alias + " " + sqlType + " '$." + alias + "'");
             insertCols.add(col);
             insertSelect.add("s." + alias);
-            if (col.equals(idCol)) {
-                idAlias = alias;
-            } else {
-                updateSet.add("t." + col + " = s." + alias);
-            }
             if (col.equals(verCol)) {
                 verAlias = alias;
             }

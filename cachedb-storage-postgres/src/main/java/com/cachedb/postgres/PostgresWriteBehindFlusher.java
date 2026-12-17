@@ -54,7 +54,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         private static PgShapeKey of(QueuedWriteOperation op) {
             List<String> cols = op.type() == OperationType.DELETE
                     ? List.of()
-                    : List.copyOf(op.columns().keySet());
+                    : columnNamesList(op.columns());
             return new PgShapeKey(op.type(), op.tableName(), op.idColumn(), op.versionColumn(), cols);
         }
     }
@@ -189,7 +189,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     private void flushBatchInternal(List<QueuedWriteOperation> operations, int effectiveMaxBatchSize) throws SQLException {
         if (operations.isEmpty()) return;
-        boolean hasPatch = operations.stream().anyMatch(op -> op.type() == OperationType.PATCH);
+        boolean foundPatch = false;
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            if (operations.get(i).type() == OperationType.PATCH) {
+                foundPatch = true;
+                break;
+            }
+        }
+        final boolean hasPatch = foundPatch;
         List<QueuedWriteOperation> batchOperations = hasPatch || config.entityFlushPolicies().isEmpty()
                 ? operations : normalizeOperations(operations);
         if (batchOperations.size() == 1) {
@@ -252,14 +259,26 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     @Override
     protected boolean coalesceWrites(List<QueuedWriteOperation> operations) {
-        if (operations.stream().allMatch(operation -> resolveFlushExecutionPolicy(operation).stateCompactionEnabled())) {
+        if (!config.entityFlushPolicies().isEmpty()) {
+            boolean allCompact = true;
+            for (int i = 0, n = operations.size(); i < n; i++) {
+                if (!resolveFlushExecutionPolicy(operations.get(i)).stateCompactionEnabled()) {
+                    allCompact = false;
+                    break;
+                }
+            }
+            if (allCompact) {
+                return true;
+            }
+        } else if (defaultFlushPolicy.stateCompactionEnabled()) {
             return true;
         }
         if (operations.size() <= 1) {
             return true;
         }
         java.util.HashSet<EntityOperationKey> seen = java.util.HashSet.newHashSet(operations.size());
-        for (QueuedWriteOperation operation : operations) {
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            QueuedWriteOperation operation = operations.get(i);
             if (operation.type() == OperationType.PATCH || !seen.add(EntityOperationKey.of(operation))) {
                 return false;
             }
@@ -395,10 +414,18 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         List<String> colNames = plan.colNames();
         JdbcWriteBehindSupport.ColumnKind[] kinds = plan.kinds();
         try (PreparedStatement statement = prepareStatement(connection, plan.upsertSingleSql())) {
+            int colCount = colNames.size();
             for (QueuedWriteOperation operation : operations) {
                 Map<String, String> cols = operation.columns();
-                for (int i = 0; i < colNames.size(); i++) {
-                    JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+                if (cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                        && !idx.hasExtraColumns() && idx.columnNames().equals(colNames)) {
+                    for (int i = 0; i < colCount; i++) {
+                        JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, idx.valueAt(i), kinds[i]);
+                    }
+                } else {
+                    for (int i = 0; i < colCount; i++) {
+                        JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+                    }
                 }
                 statement.addBatch();
             }
@@ -495,11 +522,20 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                 String sql = upsertMultiRowSql(template, entries, subChunk.size());
                 try (PreparedStatement statement = prepareStatement(connection, sql)) {
                     int parameterIndex = 1;
+                    int colCount = colNames.size();
                     for (QueuedWriteOperation operation : subChunk) {
                         Map<String, String> cols = operation.columns();
-                        for (int valueIndex = 0; valueIndex < colNames.size(); valueIndex++) {
-                            JdbcWriteBehindSupport.bindTypedValue(
-                                    statement, parameterIndex++, cols.get(colNames.get(valueIndex)), kinds[valueIndex]);
+                        if (cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                                && !idx.hasExtraColumns() && idx.columnNames().equals(colNames)) {
+                            for (int valueIndex = 0; valueIndex < colCount; valueIndex++) {
+                                JdbcWriteBehindSupport.bindTypedValue(
+                                        statement, parameterIndex++, idx.valueAt(valueIndex), kinds[valueIndex]);
+                            }
+                        } else {
+                            for (int valueIndex = 0; valueIndex < colCount; valueIndex++) {
+                                JdbcWriteBehindSupport.bindTypedValue(
+                                        statement, parameterIndex++, cols.get(colNames.get(valueIndex)), kinds[valueIndex]);
+                            }
                         }
                     }
                     VersionGuardedWriteSupport.verifyAggregateOutcome(
@@ -524,12 +560,28 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         int rowCount = chunk.size();
         org.postgresql.PGConnection pgConn = unwrapPgConnection(connection);
         java.sql.Array[] arrays = new java.sql.Array[colCount];
+        boolean allIndexed = true;
+        for (int r = 0; r < rowCount; r++) {
+            Map<String, String> m = chunk.get(r).columns();
+            if (!(m instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx)
+                    || idx.hasExtraColumns() || !idx.columnNames().equals(colNames)) {
+                allIndexed = false;
+                break;
+            }
+        }
         try {
             for (int c = 0; c < colCount; c++) {
-                String col = colNames.get(c);
-                arrays[c] = createPgTypedArray(
-                        connection, pgConn, pgTypes[c], kinds[c], rowCount,
-                        r -> chunk.get(r).columns().get(col));
+                final int colIdx = c;
+                if (allIndexed) {
+                    arrays[c] = createPgTypedArray(
+                            connection, pgConn, pgTypes[c], kinds[c], rowCount,
+                            r -> ((com.reactor.cachedb.core.model.IndexedColumnMap) chunk.get(r).columns()).valueAt(colIdx));
+                } else {
+                    String col = colNames.get(c);
+                    arrays[c] = createPgTypedArray(
+                            connection, pgConn, pgTypes[c], kinds[c], rowCount,
+                            r -> chunk.get(r).columns().get(col));
+                }
             }
             try (PreparedStatement statement = prepareStatement(connection, plan.upsertUnnestSql())) {
                 for (int c = 0; c < colCount; c++) {
@@ -798,7 +850,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                     idKind, pgIdArrayType);
         } else {
             List<Map.Entry<String, String>> entries = new ArrayList<>(template.columns().entrySet());
-            List<String> colNames = List.copyOf(template.columns().keySet());
+            List<String> colNames = columnNamesList(template.columns());
             JdbcWriteBehindSupport.ColumnKind[] kinds =
                     JdbcWriteBehindSupport.resolveColumnKinds(entityRegistry, template, colNames);
             int colCount = colNames.size();
@@ -1097,9 +1149,17 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             CsvChunkWriter writer = new CsvChunkWriter(copyIn);
             for (QueuedWriteOperation op : operations) {
                 Map<String, String> values = op.columns();
-                for (int c = 0; c < colCount; c++) {
-                    if (c > 0) writer.writeByte((byte) ',');
-                    writer.writeValue(values.get(columns.get(c)));
+                if (values instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                        && !idx.hasExtraColumns() && idx.columnNames().equals(columns)) {
+                    for (int c = 0; c < colCount; c++) {
+                        if (c > 0) writer.writeByte((byte) ',');
+                        writer.writeValue(idx.valueAt(c));
+                    }
+                } else {
+                    for (int c = 0; c < colCount; c++) {
+                        if (c > 0) writer.writeByte((byte) ',');
+                        writer.writeValue(values.get(columns.get(c)));
+                    }
                 }
                 writer.writeByte((byte) '\n');
             }
@@ -1243,11 +1303,18 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
 
     private FlushExecutionPolicy resolveFlushExecutionPolicy(
             QueuedWriteOperation operation, FlushExecutionPolicy fallbackDefault) {
-        EntityFlushPolicy matchedPolicy =
-                config.entityFlushPolicies().stream()
-                        .filter(policy -> policy.matches(operation))
-                        .max(Comparator.comparingInt(EntityFlushPolicy::specificity))
-                        .orElse(null);
+        List<EntityFlushPolicy> policies = config.entityFlushPolicies();
+        if (policies.isEmpty()) {
+            return fallbackDefault;
+        }
+        EntityFlushPolicy matchedPolicy = null;
+        for (int i = 0, n = policies.size(); i < n; i++) {
+            EntityFlushPolicy policy = policies.get(i);
+            if (policy.matches(operation)
+                    && (matchedPolicy == null || policy.specificity() > matchedPolicy.specificity())) {
+                matchedPolicy = policy;
+            }
+        }
         if (matchedPolicy == null) {
             return fallbackDefault;
         }
@@ -1305,7 +1372,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                     operation.tableName(),
                     operation.idColumn(),
                     operation.versionColumn(),
-                    List.copyOf(operation.columns().keySet()),
+                    columnNamesList(operation.columns()),
                     operation.type() == OperationType.DELETE);
         }
     }
