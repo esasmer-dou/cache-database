@@ -119,6 +119,46 @@ final class CryptoSupport {
         return (namespace + '|' + id + '|' + column).getBytes(StandardCharsets.UTF_8);
     }
 
+    /** Encodes validated {@code namespace|id|} into {@code dst} (capacity >= MAX_NAMESPACE_BYTES + MAX_ID_BYTES + 2). */
+    static int encodeAadPrefix(String namespace, String id, byte[] dst) {
+        int pos = encodeUtf8Into(namespace, dst, 0);
+        dst[pos++] = (byte) '|';
+        pos = encodeUtf8Into(id, dst, pos);
+        dst[pos++] = (byte) '|';
+        return pos;
+    }
+
+    /** Encodes validated {@code column} (<= MAX_COLUMN_BYTES = 128) into {@code scratch} and updates AAD in one call. */
+    static int updateAadColumn(Cipher cipher, String column, byte[] scratch) {
+        int len = encodeUtf8Into(column, scratch, 0);
+        cipher.updateAAD(scratch, 0, len);
+        return len;
+    }
+
+    private static int encodeUtf8Into(String value, byte[] dst, int pos) {
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (c < 0x80) {
+                dst[pos++] = (byte) c;
+            } else if (c < 0x800) {
+                dst[pos++] = (byte) (0xc0 | (c >>> 6));
+                dst[pos++] = (byte) (0x80 | (c & 0x3f));
+            } else if (Character.isHighSurrogate(c)) {
+                int cp = Character.toCodePoint(c, value.charAt(++i));
+                dst[pos++] = (byte) (0xf0 | (cp >>> 18));
+                dst[pos++] = (byte) (0x80 | ((cp >>> 12) & 0x3f));
+                dst[pos++] = (byte) (0x80 | ((cp >>> 6) & 0x3f));
+                dst[pos++] = (byte) (0x80 | (cp & 0x3f));
+            } else {
+                dst[pos++] = (byte) (0xe0 | (c >>> 12));
+                dst[pos++] = (byte) (0x80 | ((c >>> 6) & 0x3f));
+                dst[pos++] = (byte) (0x80 | (c & 0x3f));
+            }
+        }
+        return pos;
+    }
+
     static int updateAad(Cipher cipher, String namespace, String id, String column, byte[] scratch) {
         int maxUsed = 0;
         int pos = writeUtf8(namespace, scratch, 0, cipher);

@@ -8,6 +8,8 @@ import java.util.Objects;
 
 public final class QuerySpec {
     public static final int MAX_LIMIT = 100_000;
+    private static final QuerySpec EMPTY =
+            new QuerySpec(List.of(), List.of(), 0, 100, 0, FetchPlan.empty(), QueryGroup.empty(), null);
 
     /**
      * Optional lexicographic keyset continuation metadata attached by {@link KeysetPagination}.
@@ -78,6 +80,69 @@ public final class QuerySpec {
 
     public static Builder builder() {
         return new Builder();
+    }
+
+    /** Shared immutable empty {@link QuerySpec} with default limit (100) and zero offset. */
+    public static QuerySpec empty() {
+        return EMPTY;
+    }
+
+    /** Direct zero-builder factory for AND-combined nodes (filters and/or nested groups). */
+    @SuppressWarnings("unchecked")
+    public static QuerySpec ofAndNodes(
+            List<? extends QueryNode> nodes,
+            List<QuerySort> sorts,
+            int limit,
+            int queryTimeoutSeconds) {
+        List<QuerySort> safeSorts = sorts == null || sorts.isEmpty() ? List.of() : List.copyOf(sorts);
+        if (nodes == null || nodes.isEmpty()) {
+            if (safeSorts.isEmpty() && limit == 100 && queryTimeoutSeconds == 0) {
+                return EMPTY;
+            }
+            return new QuerySpec(
+                    List.of(), safeSorts, 0, limit, queryTimeoutSeconds, FetchPlan.empty(), QueryGroup.empty(), null);
+        }
+        List<QueryNode> safeNodes = List.copyOf(nodes);
+        boolean allFilters = true;
+        for (int i = 0; i < safeNodes.size(); i++) {
+            if (!(safeNodes.get(i) instanceof QueryFilter)) {
+                allFilters = false;
+                break;
+            }
+        }
+        QueryGroup root = new QueryGroup(QueryGroupOperator.AND, safeNodes);
+        List<QueryFilter> flatFilters = allFilters
+                ? (List<QueryFilter>) (List<?>) safeNodes
+                : root.flattenFilters();
+        return new QuerySpec(
+                flatFilters, safeSorts, 0, limit, queryTimeoutSeconds, FetchPlan.empty(), root, null);
+    }
+
+    /** Direct zero-builder factory for a single root {@link QueryNode}. */
+    public static QuerySpec ofRootNode(
+            QueryNode rootNode,
+            List<QuerySort> sorts,
+            int limit,
+            int queryTimeoutSeconds) {
+        if (rootNode == null) {
+            return ofAndNodes(List.of(), sorts, limit, queryTimeoutSeconds);
+        }
+        if (rootNode instanceof QueryFilter filter) {
+            List<QueryFilter> one = List.of(filter);
+            @SuppressWarnings("unchecked")
+            QueryGroup root = new QueryGroup(QueryGroupOperator.AND, (List<QueryNode>) (List<?>) one);
+            List<QuerySort> safeSorts = sorts == null || sorts.isEmpty() ? List.of() : List.copyOf(sorts);
+            return new QuerySpec(one, safeSorts, 0, limit, queryTimeoutSeconds, FetchPlan.empty(), root, null);
+        }
+        if (rootNode instanceof QueryGroup group) {
+            List<QuerySort> safeSorts = sorts == null || sorts.isEmpty() ? List.of() : List.copyOf(sorts);
+            QueryGroup root = group.operator() == QueryGroupOperator.AND
+                    ? group
+                    : new QueryGroup(QueryGroupOperator.AND, List.of(group));
+            return new QuerySpec(
+                    group.flattenFilters(), safeSorts, 0, limit, queryTimeoutSeconds, FetchPlan.empty(), root, null);
+        }
+        throw new IllegalArgumentException("Unsupported query node type: " + rootNode.getClass().getName());
     }
 
     /** Direct zero-builder factory for generated repositories and keyset pagination. */

@@ -19,7 +19,108 @@ import java.util.Map;
 
 public final class JdbcWriteBehindSupport {
 
+    private static final byte DRIVER_OTHER = 0;
+    private static final byte DRIVER_POSTGRES = 1;
+    private static final byte DRIVER_MSSQL = 2;
+    private static final byte DRIVER_ORACLE = 3;
+    private static final byte DRIVER_WRAPPER = 4;
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Byte> DRIVER_CLASS_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+
     private JdbcWriteBehindSupport() {
+    }
+
+    /**
+     * Lock-free driver-family classification keyed by concrete {@link Class}. Direct driver
+     * connections skip {@code connection.getMetaData()} completely; pooled wrappers unwrap once via
+     * metadata and classify the physical connection's class without any global lock.
+     */
+    public static boolean isRealPostgres(java.sql.Connection connection) {
+        return classifyDriver(connection) == DRIVER_POSTGRES;
+    }
+
+    public static boolean isRealSqlServer(java.sql.Connection connection) {
+        return classifyDriver(connection) == DRIVER_MSSQL;
+    }
+
+    public static boolean isRealOracle(java.sql.Connection connection) {
+        return classifyDriver(connection) == DRIVER_ORACLE;
+    }
+
+    public static java.sql.Connection physicalConnection(java.sql.Connection connection) {
+        if (connection == null) return null;
+        byte direct = classifyClass(connection.getClass());
+        if (direct != DRIVER_WRAPPER) {
+            return connection;
+        }
+        try {
+            var md = connection.getMetaData();
+            java.sql.Connection physical = md == null ? null : md.getConnection();
+            return physical != null ? physical : connection;
+        } catch (SQLException | RuntimeException ignored) {
+            return connection;
+        }
+    }
+
+    private static byte classifyDriver(java.sql.Connection connection) {
+        if (connection == null) return DRIVER_OTHER;
+        byte direct = classifyClass(connection.getClass());
+        if (direct != DRIVER_WRAPPER) {
+            return direct;
+        }
+        try {
+            var md = connection.getMetaData();
+            if (md == null) return DRIVER_OTHER;
+            java.sql.Connection physical = md.getConnection();
+            if (physical != null && physical != connection) {
+                byte phys = classifyClass(physical.getClass());
+                if (phys != DRIVER_WRAPPER) {
+                    return phys;
+                }
+            }
+            String product = md.getDatabaseProductName();
+            if (product != null) {
+                String lower = product.toLowerCase(java.util.Locale.ROOT);
+                String physName = physical != null ? physical.getClass().getName() : "";
+                String connName = connection.getClass().getName();
+                if (lower.contains("postgresql") && (physName.contains("postgresql") || connName.contains("postgresql"))) {
+                    return DRIVER_POSTGRES;
+                }
+                if (lower.contains("sql server") && (physName.contains("sqlserver") || connName.contains("sqlserver"))) {
+                    return DRIVER_MSSQL;
+                }
+                if (lower.contains("oracle") && (physName.contains("oracle") || connName.contains("oracle"))) {
+                    return DRIVER_ORACLE;
+                }
+            }
+        } catch (SQLException | RuntimeException ignored) {
+            // Fall through to DRIVER_OTHER
+        }
+        return DRIVER_OTHER;
+    }
+
+    private static byte classifyClass(Class<?> cls) {
+        Byte cached = DRIVER_CLASS_CACHE.get(cls);
+        if (cached != null) {
+            return cached.byteValue();
+        }
+        String name = cls.getName();
+        byte kind;
+        if (name.startsWith("org.postgresql.")) {
+            kind = DRIVER_POSTGRES;
+        } else if (name.startsWith("com.microsoft.sqlserver.")) {
+            kind = DRIVER_MSSQL;
+        } else if (name.startsWith("oracle.jdbc.")) {
+            kind = DRIVER_ORACLE;
+        } else if (name.startsWith("org.h2.")) {
+            kind = DRIVER_OTHER;
+        } else {
+            kind = DRIVER_WRAPPER;
+        }
+        if (DRIVER_CLASS_CACHE.size() < 128) {
+            DRIVER_CLASS_CACHE.putIfAbsent(cls, kind);
+        }
+        return kind;
     }
 
     public static String columnValue(QueuedWriteOperation operation, String columnName) {

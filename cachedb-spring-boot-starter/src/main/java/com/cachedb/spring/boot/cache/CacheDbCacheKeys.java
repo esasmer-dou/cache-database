@@ -79,6 +79,63 @@ final class CacheDbCacheKeys {
         return true;
     }
 
+    /**
+     * Returns {@code true} only for canonical immutable scalar key types whose {@code equals}/{@code hashCode}
+     * are strictly injective with {@link #scalar(Object)} and cannot spoof or throw.
+     */
+    static boolean isFastRawKey(Object key) {
+        if (key == null) return false;
+        return key instanceof String
+                || key instanceof Integer
+                || key instanceof Long
+                || key instanceof UUID
+                || key instanceof Boolean
+                || key instanceof Short
+                || key instanceof Byte
+                || key instanceof Character
+                || (key instanceof SimpleKey simple && simple.getClass() == SimpleKey.class && simple.equals(SimpleKey.EMPTY));
+    }
+
+    /** Zero-allocation validation equivalent to {@link #scalar(Object)} for single-param KeyGenerator calls. */
+    static void validateScalar(Object key) {
+        if (key == null) throw new IllegalArgumentException("Null cache keys are not supported");
+        if (key instanceof SimpleKey simple) {
+            if (simple.getClass() == SimpleKey.class && simple.equals(SimpleKey.EMPTY)) return;
+            throw new IllegalArgumentException("Opaque nonempty SimpleKey has no public parameter accessor; set @CacheConfig(keyGenerator=\"cacheDbKeyGenerator\") or return that bean from your existing CachingConfigurer.keyGenerator()");
+        }
+        if (key instanceof String text) {
+            if (text.length() > MAX_INPUT_CHARS) throw new IllegalArgumentException("Cache key input exceeds 65536 characters");
+            unicode(text);
+            return;
+        }
+        if (key instanceof Integer || key instanceof Long || key instanceof UUID
+                || key instanceof Boolean || key instanceof Short || key instanceof Byte) {
+            return;
+        }
+        if (key instanceof Character ch) {
+            if (Character.isSurrogate(ch)) throw new IllegalArgumentException("Malformed Unicode cache identity");
+            return;
+        }
+        if (key instanceof Float number) {
+            if (!Float.isFinite(number)) throw new IllegalArgumentException("Non-finite cache key");
+            return;
+        }
+        if (key instanceof Double number) {
+            if (!Double.isFinite(number)) throw new IllegalArgumentException("Non-finite cache key");
+            return;
+        }
+        if (key instanceof BigInteger integer && integer.getClass() == BigInteger.class) {
+            if (integer.bitLength() > 4096) throw new IllegalArgumentException("Numeric cache key exceeds 4096 bits");
+            return;
+        }
+        if (key instanceof BigDecimal decimal && decimal.getClass() == BigDecimal.class) {
+            if (decimal.unscaledValue().bitLength() > 4096) throw new IllegalArgumentException("Numeric cache key exceeds 4096 bits");
+            if (decimal.toString().length() > MAX_INPUT_CHARS) throw new IllegalArgumentException("Cache key input exceeds 65536 characters");
+            return;
+        }
+        throw new IllegalArgumentException("Unsupported cache key; use an explicit KeyGenerator returning String");
+    }
+
     static String encode(Object key) {
         String raw = scalar(key);
         byte[] bytes = raw.getBytes(StandardCharsets.UTF_8);

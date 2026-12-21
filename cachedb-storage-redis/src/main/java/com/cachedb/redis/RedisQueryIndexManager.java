@@ -1140,8 +1140,15 @@ public final class RedisQueryIndexManager<T, ID> {
         }
     }
 
+    boolean hasTrackedIndexColumns() {
+        return !indexedColumns.isEmpty()
+                || !metadata.compositeExactIndexes().isEmpty()
+                || !metadata.compositeSortColumns().isEmpty()
+                || projectionOwnerNamespace() != null;
+    }
+
     boolean canPrefetchPriorMeta() {
-        return projectionOwnerNamespace() == null;
+        return projectionOwnerNamespace() == null && hasTrackedIndexColumns();
     }
 
     /**
@@ -1396,6 +1403,9 @@ public final class RedisQueryIndexManager<T, ID> {
         Map<ID, T> unique = new LinkedHashMap<>();
         for (T entity : entities) if (entity != null) unique.put(metadata.idAccessor().apply(entity), entity);
         if (unique.isEmpty()) return;
+        if (respectShedding && !hasTrackedIndexColumns()) {
+            return;
+        }
         if (respectShedding && shouldShedIndexWrites()) {
             for (ID id : unique.keySet()) removeById(id);
             markIndexFeaturesDegraded();
@@ -1664,12 +1674,119 @@ public final class RedisQueryIndexManager<T, ID> {
             return;
         }
         invalidateLocalPlannerStatistics();
-        for (int i = 0; i < idValues.size(); i++) {
-            appendDeleteCommands(writePipeline, idValues.get(i), metaValuesList.get(i));
+        if (idValues.size() == 1) {
+            appendDeleteCommands(writePipeline, idValues.get(0), metaValuesList.get(0));
+            if (config.plannerStatisticsPersisted()) {
+                writePipeline.incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
+            }
+            return;
         }
+        String namespace = metadata.redisNamespace();
+        Map<String, String> columnTypes = metadata.columnTypes();
+        LinkedHashMap<String, ArrayList<String>> sremByKey = new LinkedHashMap<>();
+        LinkedHashMap<String, ArrayList<String>> zremByKey = new LinkedHashMap<>();
+        ArrayList<String> delMetaKeys = new ArrayList<>(idValues.size());
+        ArrayList<String> allSetRemovals = new ArrayList<>(idValues.size());
+        for (int i = 0, n = idValues.size(); i < n; i++) {
+            String idValue = idValues.get(i);
+            Map<String, String> metaValues = metaValuesList.get(i);
+            if (metaValues != null) {
+                com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateIndexColumns(metadata, metaValues);
+                RedisCompositeIndexes.validateSortMeta(metaValues);
+            }
+            if (metaValues != null && !metaValues.isEmpty()) {
+                for (Map.Entry<String, String> entry : metaValues.entrySet()) {
+                    String col = entry.getKey();
+                    if (col.equals(PROJECTION_TENANT_MARKER)) {
+                        String k = keyStrategy.indexExactKey(namespace, PROJECTION_TENANT_MARKER, encodeKeyPart(entry.getValue()));
+                        sremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue);
+                        continue;
+                    }
+                    if (col.startsWith(RedisCompositeIndexes.MARKER)) {
+                        sremByKey.computeIfAbsent(entry.getValue(), ignored -> new ArrayList<>()).add(idValue);
+                        continue;
+                    }
+                    if (col.startsWith(RedisCompositeIndexes.SORT_MARKER)) {
+                        String k = RedisCompositeIndexes.sortEntry(entry.getValue()).key();
+                        zremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue);
+                        continue;
+                    }
+                    if (config.exactIndexEnabled()) {
+                        String k = keyStrategy.indexExactKey(namespace, col, encodeKeyPart(entry.getValue()));
+                        sremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue);
+                    }
+                    if ((config.prefixIndexEnabled() || config.textIndexEnabled())
+                            && RedisScoreSupport.isStringColumn(columnTypes, col)) {
+                        RedisIndexMutationPlanner.stringKeys(
+                                keyStrategy, namespace, config, col, decodeValue(entry.getValue()),
+                                k -> sremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue));
+                    }
+                    if (config.rangeIndexEnabled() && RedisScoreSupport.mayHaveScoreIndex(columnTypes, col)) {
+                        String k = keyStrategy.indexSortKey(namespace, col);
+                        zremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue);
+                    }
+                }
+                if (!cachedPartitionedSorts.isEmpty()) {
+                    for (Map.Entry<String, List<String>> entry : cachedPartitionedSorts.entrySet()) {
+                        String exactColumn = entry.getKey();
+                        String serializedExactValue = metaValues.get(exactColumn);
+                        if (serializedExactValue == null) continue;
+                        String encodedExactValue = encodeKeyPart(serializedExactValue);
+                        for (String sortColumn : entry.getValue()) {
+                            String k = keyStrategy.indexPartitionSortKey(namespace, exactColumn, encodedExactValue, sortColumn);
+                            zremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue);
+                        }
+                    }
+                }
+                delMetaKeys.add(keyStrategy.indexMetaKey(namespace, idValue));
+            } else {
+                if (!metadata.compositeSortColumns().isEmpty()) markIndexFeaturesDegraded();
+                if (config.rangeIndexEnabled()) {
+                    for (String column : metadata.columns()) {
+                        if (RedisScoreSupport.mayHaveScoreIndex(columnTypes, column)) {
+                            String k = keyStrategy.indexSortKey(namespace, column);
+                            zremByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idValue);
+                        }
+                    }
+                }
+            }
+            allSetRemovals.add(idValue);
+        }
+        for (Map.Entry<String, ArrayList<String>> e : sremByKey.entrySet()) {
+            ArrayList<String> members = e.getValue();
+            writePipeline.srem(e.getKey(), members.toArray(String[]::new));
+        }
+        for (Map.Entry<String, ArrayList<String>> e : zremByKey.entrySet()) {
+            ArrayList<String> members = e.getValue();
+            writePipeline.zrem(e.getKey(), members.toArray(String[]::new));
+        }
+        if (!delMetaKeys.isEmpty()) {
+            if (!jedis.clustered() || sameClusterSlot(delMetaKeys)) {
+                for (int s = 0; s < delMetaKeys.size(); s += 500) {
+                    int end = Math.min(delMetaKeys.size(), s + 500);
+                    writePipeline.del(delMetaKeys.subList(s, end).toArray(String[]::new));
+                }
+            } else {
+                for (int i = 0; i < delMetaKeys.size(); i++) {
+                    writePipeline.del(delMetaKeys.get(i));
+                }
+            }
+        }
+        writePipeline.srem(keyStrategy.indexAllKey(namespace), allSetRemovals.toArray(String[]::new));
         if (config.plannerStatisticsPersisted()) {
-            writePipeline.incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
+            writePipeline.incr(keyStrategy.indexPlannerEpochKey(namespace));
         }
+    }
+
+    private static boolean sameClusterSlot(List<String> keys) {
+        if (keys.size() <= 1) return true;
+        int first = redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys.get(i)) != first) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void appendDeleteCommands(AbstractPipeline pipeline, String idValue, Map<String, String> metaValues) {
@@ -3312,19 +3429,19 @@ public final class RedisQueryIndexManager<T, ID> {
         List<QueryNode> rawChildren = group.nodes();
         int childCount = rawChildren.size();
         if (childCount >= 2 && childCount <= 64) {
-            ArrayList<String> pureExactKeys = new ArrayList<>(childCount);
-            boolean allExact = true;
+            ArrayList<String> pureSetKeys = new ArrayList<>(childCount);
+            boolean allSingleSet = true;
             for (int i = 0; i < childCount; i++) {
-                String k = exactKey(rawChildren.get(i));
+                String k = singleSetKey(rawChildren.get(i));
                 if (k == null) {
-                    allExact = false;
+                    allSingleSet = false;
                     break;
                 }
-                pureExactKeys.add(k);
+                pureSetKeys.add(k);
             }
-            if (allExact) {
+            if (allSingleSet) {
                 try {
-                    var directIntersection = jedis.intersectSets(pureExactKeys, config.maxMaterializedCandidateIds());
+                    var directIntersection = jedis.intersectSets(pureSetKeys, config.maxMaterializedCandidateIds());
                     if (directIntersection.isPresent()) {
                         return new Resolution(directIntersection.get(), fullyIndexed);
                     }
@@ -3371,11 +3488,11 @@ public final class RedisQueryIndexManager<T, ID> {
         }
         Set<String> candidates = null;
         int start = 0;
-        if (orderedChildren.size() >= 2 && exactKey(orderedChildren.get(0)) != null
+        if (orderedChildren.size() >= 2 && singleSetKey(orderedChildren.get(0)) != null
                 && firstCardinality > 128) {
             var keys = new ArrayList<String>();
             while (start < orderedChildren.size() && keys.size() < 64) {
-                String key = exactKey(orderedChildren.get(start));
+                String key = singleSetKey(orderedChildren.get(start));
                 if (key == null) break;
                 keys.add(key); start++;
             }
@@ -3386,7 +3503,7 @@ public final class RedisQueryIndexManager<T, ID> {
         for (int i = start; i < orderedChildren.size(); i++) {
             if (candidates != null && candidates.isEmpty()) return new Resolution(Set.of(), fullyIndexed);
             QueryNode child = orderedChildren.get(i);
-            String key = exactKey(child);
+            String key = singleSetKey(child);
             if (candidates != null && candidates.size() <= 128 && key != null) {
                 candidates = jedis.probeMembers(key, candidates);
                 continue;

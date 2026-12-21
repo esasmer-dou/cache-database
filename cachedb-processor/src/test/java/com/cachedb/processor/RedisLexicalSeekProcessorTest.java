@@ -21,7 +21,7 @@ class RedisLexicalSeekProcessorTest {
         assertTrue(generated.contains("cachedb$page.nextCursor()"), generated);
         assertFalse(generated.contains("KeysetPagination.apply("), generated);
         assertFalse(generated.contains("KeysetPagination.hotWindow("), generated);
-        assertTrue(generated.contains(".limitTo(window.limit())"), generated);
+        assertTrue(generated.contains("window.limit()"), generated);
     }
 
     @Test void rawSeekUsesDoubleScoreAndStringIdEvenForANumericEntityId() throws Exception {

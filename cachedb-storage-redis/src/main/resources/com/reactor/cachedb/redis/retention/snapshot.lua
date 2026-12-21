@@ -16,10 +16,21 @@ for i=1,n do
     if (j==0 and len>262144) or (j==1 and len>20) or (j==2 and len>1024) or (j==3 and len>8192) then return redis.error_reply('RETENTION_INPUT_LIMIT') end
     bytes=bytes+len
   end
-  for j=1,nf do
-    local len=redis.call('HSTRLEN',KEYS[k+4],fieldNames[j])
-    if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
-    bytes=bytes+len
+  if hlen > 0 then
+    if hlen * 2 < nf then
+      local present=redis.call('HKEYS',KEYS[k+4])
+      for j=1,#present do
+        local len=redis.call('HSTRLEN',KEYS[k+4],present[j])
+        if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+        bytes=bytes+len
+      end
+    else
+      for j=1,nf do
+        local len=redis.call('HSTRLEN',KEYS[k+4],fieldNames[j])
+        if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+        bytes=bytes+len
+      end
+    end
   end
   if guarded and (redis.call('HSTRLEN',KEYS[k+5],'generation')>19 or redis.call('HSTRLEN',KEYS[k+5],'state')>16) then
     return redis.error_reply('RETENTION_INPUT_LIMIT')
@@ -28,6 +39,10 @@ for i=1,n do
 end
 local ownerVals=redis.call('MGET',unpack(ownerKeys))
 local genCache={}
+local eligIdx={}
+local eligGen={}
+local batchKeys={}
+local bk=0
 local result={}
 for i=1,n do
   local k=2+(i-1)*6
@@ -51,15 +66,35 @@ for i=1,n do
   end
   if not eligible then result[i]=false
   else
-    local rowVals=redis.call('MGET',KEYS[k],KEYS[k+1],KEYS[k+2],KEYS[k+3])
-    local row={rowVals[1] or false,rowVals[2] or false,rowVals[3] or false,rowVals[4] or false}
+    eligIdx[#eligIdx+1]=i
+    eligGen[#eligGen+1]=generation
+    bk=bk+1; batchKeys[bk]=KEYS[k]
+    bk=bk+1; batchKeys[bk]=KEYS[k+1]
+    bk=bk+1; batchKeys[bk]=KEYS[k+3]
+  end
+end
+local batchVals=(bk>0) and redis.call('MGET',unpack(batchKeys)) or nil
+local emptyValues=nil
+for idx=1,#eligIdx do
+  local i=eligIdx[idx]
+  local k=2+(i-1)*6
+  local off=(idx-1)*3
+  local row={batchVals[off+1] or false,batchVals[off+2] or false,ownerVals[i] or false,batchVals[off+3] or false}
+  local values
+  if metaHlens[i]==0 then
+    if not emptyValues then
+      emptyValues={}
+      for j=1,nf do emptyValues[j]=false end
+    end
+    values=emptyValues
+  else
     local hvals=redis.call('HMGET',KEYS[k+4],unpack(fieldNames))
-    local values={}
+    values={}
     local known=0
     for j=1,nf do local v=hvals[j]; values[j]=v or false; if v then known=known+1 end end
     if known~=metaHlens[i] then return redis.error_reply('RETENTION_LAYOUT') end
-    row[5]=values; row[6]=generation
-    result[i]=row
   end
+  row[5]=values; row[6]=eligGen[idx]
+  result[i]=row
 end
 return result

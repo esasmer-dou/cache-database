@@ -102,6 +102,111 @@ public final class RedisPageCacheManager<T, ID> {
             return 1
             """;
 
+    private static final int TENANT_BATCH_ADMIT_CHUNK = 256;
+
+    /**
+     * Single-RTT atomic batch fast path for tenant quota admission across multiple rows of the same
+     * tenant when no distributed lock is active, no cross-tenant transfer occurs, and the entire
+     * chunk fits within row and memory budgets without eviction.
+     *
+     * <p>KEYS: [1]=lockKey, [2]=tenantSetKey, [3]=payloadBytesKey, [4..3+n]=ownerKeys
+     * <p>ARGV: [1]=nowMs, [2]=maxHotRows, [3]=memoryBudgetBytes, [4]=count,
+     *          then pairs (id, incomingBytes) for i=1..count.
+     * <p>Returns: 1 (all admitted+reserved), -2 (fallback to per-row admission/eviction).
+     */
+    private static final String ATOMIC_TENANT_ADMIT_BATCH_SCRIPT =
+            """
+            if redis.call('EXISTS', KEYS[1]) == 1 then return -2 end
+            local count = tonumber(ARGV[4])
+            if not count or count < 1 then return 1 end
+            local readKeys = {KEYS[3]}
+            for i = 1, count do readKeys[i + 1] = KEYS[3 + i] end
+            local snap = redis.call('MGET', unpack(readKeys))
+            local curPayload = tonumber(snap[1] or '0') or 0
+            local prefix = KEYS[2] .. '\\n' .. KEYS[3] .. '\\n'
+            local initPrev = {}
+            local hasOwner = {}
+            for i = 1, count do
+                local owner = snap[i + 1]
+                local prevBytes = 0
+                if owner then
+                    hasOwner[i] = true
+                    local nl1 = string.find(owner, '\\n', 1, true)
+                    local prevSet = nl1 and string.sub(owner, 1, nl1 - 1) or owner
+                    if prevSet ~= KEYS[2] then return -2 end
+                    if nl1 then
+                        local nl2 = string.find(owner, '\\n', nl1 + 1, true)
+                        if nl2 then
+                            prevBytes = tonumber(string.sub(owner, nl2 + 1)) or 0
+                        end
+                    end
+                else
+                    hasOwner[i] = false
+                end
+                initPrev[i] = prevBytes
+            end
+            local seenId = {}
+            local prevMap = {}
+            local newMembers = 0
+            local totalDelta = 0
+            for i = 1, count do
+                local id = ARGV[4 + (i - 1) * 2 + 1]
+                local incoming = tonumber(ARGV[4 + (i - 1) * 2 + 2]) or 1
+                if not seenId[id] then
+                    seenId[id] = true
+                    if redis.call('ZSCORE', KEYS[2], id) == false then
+                        newMembers = newMembers + 1
+                    end
+                end
+                local prev = prevMap[id]
+                if prev == nil then prev = initPrev[i] end
+                totalDelta = totalDelta + (incoming - prev)
+                prevMap[id] = incoming
+            end
+            local maxRows = tonumber(ARGV[2]) or 0
+            local sz = nil
+            if maxRows > 0 and newMembers > 0 then
+                sz = redis.call('ZCARD', KEYS[2])
+                if sz + newMembers > maxRows then return -2 end
+            end
+            local nextPayload = curPayload + totalDelta
+            if nextPayload < 0 then nextPayload = 0 end
+            local memBudget = tonumber(ARGV[3]) or 0
+            if memBudget > 0 then
+                if sz == nil then sz = redis.call('ZCARD', KEYS[2]) end
+                local estOverhead = (sz + newMembers) * 112 + 256
+                if nextPayload + estOverhead >= math.floor(memBudget * 0.85) then
+                    local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
+                    local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[3])
+                    local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
+                    if nextPayload + overhead > memBudget then return -2 end
+                end
+            end
+            local ts = ARGV[1]
+            local zargs = {}
+            local zk = 1
+            local msetArgs = {}
+            local mk = 1
+            for i = 1, count do
+                local id = ARGV[4 + (i - 1) * 2 + 1]
+                local incoming = tonumber(ARGV[4 + (i - 1) * 2 + 2]) or 1
+                zargs[zk] = ts; zargs[zk + 1] = id; zk = zk + 2
+                if (not hasOwner[i]) or incoming ~= initPrev[i] then
+                    msetArgs[mk] = KEYS[3 + i]
+                    msetArgs[mk + 1] = prefix .. tostring(prevMap[id])
+                    mk = mk + 2
+                end
+            end
+            redis.call('ZADD', KEYS[2], unpack(zargs))
+            if nextPayload ~= curPayload then
+                redis.call('SET', KEYS[3], tostring(nextPayload))
+            end
+            if mk > 1 then
+                redis.call('MSET', unpack(msetArgs))
+            end
+            return 1
+            """;
+
     /**
      * Single-RTT atomic fast path for post-write/read tenant hot-set access touch and memory
      * reconciliation when no distributed lock is active, ownership matches, and budget is respected.
@@ -268,7 +373,97 @@ public final class RedisPageCacheManager<T, ID> {
         catch (RuntimeException failure) { recentTouches.forget(id); throw failure; }
     }
 
+    private static final int MAX_PENDING_ASYNC_TOUCHES = 4096;
+    private static final int ASYNC_TOUCH_DRAIN_BATCH = 256;
     private final com.reactor.cachedb.core.cache.RecentTouchFilter recentTouches;
+    private final java.util.concurrent.ConcurrentLinkedQueue<ID> pendingAsyncTouches =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.atomic.AtomicInteger pendingAsyncTouchCount =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicBoolean asyncTouchDraining =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Non-blocking hot-set touch hint for coalesced async point-read delivery callbacks.
+     * When debounced ({@code accessDebounceMillis > 0}) and unbounded by a tenant quota,
+     * enqueues the touch into a bounded ring drained asynchronously via 1-RTT {@code recordAccessBatch},
+     * preventing synchronous per-hit {@code ZADD} RTTs inside {@code RedisReadCoalescer.deliverBatch}.
+     */
+    void recordEntityAccessAsync(ID id) {
+        if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) return;
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        CachePolicy policy = effectiveCachePolicy();
+        if (policy.hotEntityLimit() == CachePolicy.DISABLED) return;
+        boolean canDecouple = (contract == null || !contract.tenantQuota().bounded())
+                && policy.accessDebounceMillis() > 0L;
+        if (!canDecouple) {
+            recordEntityAccess(id);
+            return;
+        }
+        if (!recentTouches.acquire(id, policy.accessDebounceMillis())) {
+            return;
+        }
+        int count = pendingAsyncTouchCount.incrementAndGet();
+        if (count > MAX_PENDING_ASYNC_TOUCHES) {
+            pendingAsyncTouchCount.decrementAndGet();
+            recentTouches.forget(id);
+            return;
+        }
+        pendingAsyncTouches.add(id);
+        scheduleAsyncTouchDrain(policy);
+    }
+
+    private void scheduleAsyncTouchDrain(CachePolicy policy) {
+        if (!asyncTouchDraining.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Thread.ofVirtual()
+                    .name("cachedb-async-touch-drain")
+                    .inheritInheritableThreadLocals(false)
+                    .start(() -> drainAsyncTouches(policy));
+        } catch (RuntimeException | Error failed) {
+            asyncTouchDraining.set(false);
+        }
+    }
+
+    private void drainAsyncTouches(CachePolicy policy) {
+        try {
+            java.util.ArrayList<ID> batch = new java.util.ArrayList<>(64);
+            while (true) {
+                batch.clear();
+                while (batch.size() < ASYNC_TOUCH_DRAIN_BATCH) {
+                    ID next = pendingAsyncTouches.poll();
+                    if (next == null) break;
+                    pendingAsyncTouchCount.decrementAndGet();
+                    batch.add(next);
+                }
+                if (batch.isEmpty()) {
+                    asyncTouchDraining.set(false);
+                    if (pendingAsyncTouches.isEmpty() || !asyncTouchDraining.compareAndSet(false, true)) {
+                        return;
+                    }
+                    continue;
+                }
+                if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) {
+                    continue;
+                }
+                try {
+                    List<String> evicted = hotSetManager.recordAccessBatch(metadata.redisNamespace(), batch, policy);
+                    recordEviction(evicted.size());
+                    if (!evicted.isEmpty()) {
+                        removeEvictedEntitiesBatch(evicted);
+                    }
+                } catch (RuntimeException | Error failure) {
+                    for (int i = 0; i < batch.size(); i++) {
+                        recentTouches.forget(batch.get(i));
+                    }
+                }
+            }
+        } finally {
+            asyncTouchDraining.set(false);
+        }
+    }
 
     public void recordEntityAccessBatch(java.util.Collection<ID> ids) {
         if (ids.isEmpty()) return;
@@ -337,18 +532,54 @@ public final class RedisPageCacheManager<T, ID> {
         if (contract != null && contract.tenantQuota().bounded()) {
             return false;
         }
-        return policy.hotEntityLimit() == CachePolicy.DISABLED
-                || !(policy.lruEvictionEnabled() && policy.hotEntityLimit() > 0);
+        return policy.hotEntityLimit() == CachePolicy.DISABLED || policy.hotEntityLimit() > 0;
+    }
+
+    RedisHotSetManager.PipelinedAccessHandle appendFusedWriteAccessHandle(
+            redis.clients.jedis.AbstractPipeline pipeline,
+            java.util.Collection<ID> ids,
+            CachePolicy policy) {
+        if (ids == null || ids.isEmpty()) {
+            return RedisHotSetManager.PipelinedAccessHandle.HANDLED_NO_RESPONSE;
+        }
+        return hotSetManager.appendAccessBatchToPipelineHandle(pipeline, metadata.redisNamespace(), ids, policy);
+    }
+
+    boolean completeFusedWriteAccess(
+            RedisHotSetManager.PipelinedAccessHandle handle,
+            java.util.Collection<ID> ids,
+            CachePolicy policy) {
+        if (handle == null || !handle.executed) {
+            return false;
+        }
+        if (handle.response != null) {
+            List<String> evicted;
+            try {
+                evicted = RedisHotSetManager.parseEvicted(handle.response.get());
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                evicted = hotSetManager.recordAccessBatch(metadata.redisNamespace(), ids, policy);
+            } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
+                String msg = denied.getMessage();
+                if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
+                    evicted = hotSetManager.recordAccessBatch(metadata.redisNamespace(), ids, policy);
+                } else {
+                    throw denied;
+                }
+            }
+            recordEviction(evicted.size());
+            if (!evicted.isEmpty()) {
+                removeEvictedEntitiesBatch(evicted);
+            }
+        }
+        markRecentTouches(ids, policy);
+        return true;
     }
 
     void appendFusedWriteAccess(
             redis.clients.jedis.AbstractPipeline pipeline,
             java.util.Collection<ID> ids,
             CachePolicy policy) {
-        if (ids == null || ids.isEmpty()) {
-            return;
-        }
-        hotSetManager.appendAccessBatchToPipeline(pipeline, metadata.redisNamespace(), ids, policy);
+        appendFusedWriteAccessHandle(pipeline, ids, policy);
     }
 
     void markRecentTouches(java.util.Collection<ID> ids, CachePolicy policy) {
@@ -376,11 +607,12 @@ public final class RedisPageCacheManager<T, ID> {
             tenants.forEach((tenant, ids) -> {
                 String setKey = keyStrategy.tenantHotSetKey(metadata.redisNamespace(), quota.tenantColumn(), tenant);
                 String bytesKey = keyStrategy.tenantHotPayloadBytesKey(metadata.redisNamespace(), quota.tenantColumn(), tenant);
-                var keys = new ArrayList<String>(2 + ids.size() * 2);
-                keys.add(setKey); keys.add(bytesKey);
-                var args = new ArrayList<String>(3 + ids.size());
+                String lockKey = tenantAdmissionLockKey(setKey);
+                var keys = new ArrayList<String>(3 + ids.size() * 2);
+                keys.add(lockKey); keys.add(setKey); keys.add(bytesKey);
+                var args = new ArrayList<String>(4 + ids.size());
                 args.add(Long.toString(System.currentTimeMillis())); args.add(Long.toString(quota.memoryBudgetBytes()));
-                args.add(Integer.toString(ids.size()));
+                args.add(Integer.toString(ids.size())); args.add("1");
                 for (ID id : ids) {
                     keys.add(keyStrategy.tenantHotOwnerKey(metadata.redisNamespace(), id));
                     keys.add(keyStrategy.entityKey(metadata.redisNamespace(), id)); args.add(String.valueOf(id));
@@ -388,11 +620,31 @@ public final class RedisPageCacheManager<T, ID> {
                 boolean sameSlot = true;
                 if (jedis.clustered()) try { jedis.requireSameSlot(keys); } catch (IllegalArgumentException crossSlot) { sameSlot = false; }
                 if (!sameSlot) { ids.forEach(id -> recordTenantAccess(id, columns.get(id), measuredPayloadBytes(id, payloadBytes.get(id)))); return; }
+                // Lock-free 1-RTT fast path when no distributed admission lock is held and budget/ownership are intact.
+                long fastCode = -2L;
+                try {
+                    Object raw = jedis.eval(TENANT_BATCH_TOUCH, keys, args);
+                    if (raw instanceof Number num) {
+                        fastCode = num.longValue();
+                        if (fastCode == 1L) {
+                            return;
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    fastCode = -2L;
+                }
+                final long priorCode = fastCode;
                 try {
                     withTenantAdmissionLock(setKey, () -> {
-                        long updated = ((Number) jedis.eval(TENANT_BATCH_TOUCH, keys, args)).longValue();
+                        if (priorCode == -2L) {
+                            args.set(3, "0");
+                            Object lockedRaw = jedis.eval(TENANT_BATCH_TOUCH, keys, args);
+                            if (lockedRaw instanceof Number n && n.longValue() == 1L) {
+                                return null;
+                            }
+                        }
                         // Ownership changes and pressure retain the existing locked admission/eviction path.
-                        if (updated == 0) for (ID id : ids) recordTenantAccessLocked(id, contract, quota, tenant,
+                        for (ID id : ids) recordTenantAccessLocked(id, contract, quota, tenant,
                                 setKey, bytesKey, measuredPayloadBytes(id, payloadBytes.get(id)));
                         return null;
                     });
@@ -402,61 +654,85 @@ public final class RedisPageCacheManager<T, ID> {
     }
 
     private static final String TENANT_BATCH_TOUCH = """
-            local initialTotal=tonumber(redis.call('GET',KEYS[2]) or '0')
+            if ARGV[4]=='1' and redis.call('EXISTS',KEYS[1])==1 then return -2 end
+            local setKey=KEYS[2]
+            local bytesKey=KEYS[3]
+            local initialTotal=tonumber(redis.call('GET',bytesKey) or '0')
             local total=initialTotal
             local count=tonumber(ARGV[3])
-            local prefix=KEYS[1]..string.char(10)..KEYS[2]..string.char(10)
+            local prefix=setKey..string.char(10)..bytesKey..string.char(10)
             local sizes={}
             local prevSizes={}
-            for i=1,count do
-              local owner=redis.call('GET',KEYS[2*i+1])
-              if not owner or string.sub(owner,1,#prefix) ~= prefix then return 0 end
-              local previous=tonumber(string.sub(owner,#prefix+1))
-              local slen=redis.call('STRLEN',KEYS[2*i+2])
-              if not previous or not slen or slen <= 0 then return 0 end
-              local measured=slen+128
-              total=total-previous+measured
-              sizes[i]=measured
-              prevSizes[i]=previous
+            local chunk=256
+            local idx=1
+            while idx <= count do
+              local stop=math.min(count, idx+chunk-1)
+              local okeys={}
+              local ok=1
+              for i=idx,stop do okeys[ok]=KEYS[2*i+2]; ok=ok+1 end
+              local owners=redis.call('MGET',unpack(okeys))
+              for i=idx,stop do
+                local owner=owners[i-idx+1]
+                if not owner or string.sub(owner,1,#prefix) ~= prefix then return 0 end
+                local previous=tonumber(string.sub(owner,#prefix+1))
+                local slen=redis.call('STRLEN',KEYS[2*i+3])
+                if not previous or not slen or slen <= 0 then return 0 end
+                local measured=slen+128
+                total=total-previous+measured
+                sizes[i]=measured
+                prevSizes[i]=previous
+              end
+              idx=stop+1
             end
             local budget=tonumber(ARGV[2])
             if total < 0 then return 0 end
             if budget > 0 then
-              local sz=redis.call('ZCARD',KEYS[1])
+              local sz=redis.call('ZCARD',setKey)
               local estOverhead=sz*112+256
               if total+estOverhead >= math.floor(budget*0.85) then
                 total=initialTotal
                 for i=1,count do
-                  local m=redis.pcall('MEMORY','USAGE',KEYS[2*i+2])
+                  local m=redis.pcall('MEMORY','USAGE',KEYS[2*i+3])
                   if type(m)=='number' and m > 0 then sizes[i]=m end
                   total=total-prevSizes[i]+sizes[i]
                 end
-                local m1=redis.pcall('MEMORY','USAGE',KEYS[1])
-                local m2=redis.pcall('MEMORY','USAGE',KEYS[2])
+                local m1=redis.pcall('MEMORY','USAGE',setKey)
+                local m2=redis.pcall('MEMORY','USAGE',bytesKey)
                 local overhead=(type(m1)=='number' and m1 or 0)+(type(m2)=='number' and m2 or 0)
                 if total < 0 or total+overhead > budget then return 0 end
               end
             end
             local ts=ARGV[1]
-            local chunk=500
-            local idx=1
+            local zchunk=500
+            idx=1
             while idx <= count do
-              local stop=math.min(count, idx+chunk-1)
+              local stop=math.min(count, idx+zchunk-1)
               local zargs={}
               local k=1
               for i=idx,stop do
-                zargs[k]=ts; zargs[k+1]=ARGV[i+3]; k=k+2
+                zargs[k]=ts; zargs[k+1]=ARGV[i+4]; k=k+2
               end
-              redis.call('ZADD',KEYS[1],unpack(zargs))
+              redis.call('ZADD',setKey,unpack(zargs))
               idx=stop+1
             end
+            local msetArgs={}
+            local mk=1
             for i=1,count do
               if sizes[i] ~= prevSizes[i] then
-                redis.call('SET',KEYS[2*i+1],prefix..tostring(sizes[i]))
+                msetArgs[mk]=KEYS[2*i+2]
+                msetArgs[mk+1]=prefix..tostring(sizes[i])
+                mk=mk+2
+                if mk > 512 then
+                  redis.call('MSET',unpack(msetArgs))
+                  msetArgs={}; mk=1
+                end
               end
             end
+            if mk > 1 then
+              redis.call('MSET',unpack(msetArgs))
+            end
             if total ~= initialTotal then
-              redis.call('SET',KEYS[2],tostring(total))
+              redis.call('SET',bytesKey,tostring(total))
             end
             return 1
             """;
@@ -548,6 +824,91 @@ public final class RedisPageCacheManager<T, ID> {
     public void removeEntity(ID id) {
         if (!queryIndexManager.hasCompositeSortIndexes()) { removeEntityUnfenced(id, true); return; }
         queryIndexManager.withCompositeMutation(() -> { removeEntityUnfenced(id, true); return null; });
+    }
+
+    void removeEntitiesBatch(List<ID> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        if (ids.size() == 1) {
+            removeEntity(ids.get(0));
+            return;
+        }
+        if (!queryIndexManager.hasCompositeSortIndexes()) {
+            removeEntitiesBatchUnfenced(ids);
+            return;
+        }
+        queryIndexManager.withCompositeMutation(() -> {
+            removeEntitiesBatchUnfenced(ids);
+            return null;
+        });
+    }
+
+    private void removeEntitiesBatchUnfenced(List<ID> ids) {
+        int count = ids.size();
+        String namespace = metadata.redisNamespace();
+        ArrayList<String> idStrings = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            ID id = ids.get(i);
+            recentTouches.forget(id);
+            idStrings.add(String.valueOf(id));
+        }
+        var readPipeline = openPipelineQuietly(jedis);
+        if (readPipeline == null) {
+            for (int i = 0; i < count; i++) {
+                removeEntityUnfenced(ids.get(i), true);
+            }
+            return;
+        }
+        List<redis.clients.jedis.Response<String>> ownerResponses = new ArrayList<>(count);
+        List<redis.clients.jedis.Response<Map<String, String>>> metaResponses = new ArrayList<>(count);
+        try (readPipeline) {
+            for (int i = 0; i < count; i++) {
+                String idValue = idStrings.get(i);
+                ownerResponses.add(readPipeline.get(keyStrategy.tenantHotOwnerKey(namespace, idValue)));
+                metaResponses.add(readPipeline.hgetAll(keyStrategy.indexMetaKey(namespace, idValue)));
+            }
+            readPipeline.sync();
+        }
+        List<Map<String, String>> metaValuesList = new ArrayList<>(count);
+        List<ID> activeTenantOwners = null;
+        List<String> staleOwnerKeys = null;
+        for (int i = 0; i < count; i++) {
+            String rawOwner = ownerResponses.get(i).get();
+            if (rawOwner != null) {
+                TenantOwnerRecord ownerRecord = TenantOwnerRecord.decode(rawOwner);
+                if (ownerRecord.tenantSetKey() != null) {
+                    if (activeTenantOwners == null) {
+                        activeTenantOwners = new ArrayList<>();
+                    }
+                    activeTenantOwners.add(ids.get(i));
+                } else {
+                    if (staleOwnerKeys == null) {
+                        staleOwnerKeys = new ArrayList<>();
+                    }
+                    staleOwnerKeys.add(keyStrategy.tenantHotOwnerKey(namespace, idStrings.get(i)));
+                }
+            }
+            metaValuesList.add(metaResponses.get(i).get());
+        }
+        try (var writePipeline = jedis.pipeline()) {
+            for (int i = 0; i < count; i++) {
+                writePipeline.del(keyStrategy.entityKey(namespace, idStrings.get(i)));
+            }
+            writePipeline.zrem(keyStrategy.hotSetKey(namespace), idStrings.toArray(String[]::new));
+            if (staleOwnerKeys != null) {
+                for (int i = 0; i < staleOwnerKeys.size(); i++) {
+                    writePipeline.del(staleOwnerKeys.get(i));
+                }
+            }
+            queryIndexManager.appendBatchDeleteCommands(writePipeline, idStrings, metaValuesList);
+            writePipeline.sync();
+        }
+        if (activeTenantOwners != null) {
+            for (int i = 0; i < activeTenantOwners.size(); i++) {
+                removeTenantMembership(activeTenantOwners.get(i));
+            }
+        }
     }
 
     void removeEntityAfterKeyDeleted(ID id) {
@@ -819,6 +1180,8 @@ public final class RedisPageCacheManager<T, ID> {
         ArrayList<ID> idObjs = new ArrayList<>(size);
         String[] idStrings = new String[size];
         ArrayList<String> encodedList = new ArrayList<>(size);
+        ArrayList<Map<String, Object>> columnsList = new ArrayList<>(size);
+        ArrayList<Long> payloadBytesList = new ArrayList<>(size);
         LinkedHashMap<ID, T> entityMap = LinkedHashMap.newLinkedHashMap(size);
         LinkedHashMap<ID, Map<String, Object>> columnsMap = LinkedHashMap.newLinkedHashMap(size);
         LinkedHashMap<ID, Long> payloadBytesMap = LinkedHashMap.newLinkedHashMap(size);
@@ -829,8 +1192,7 @@ public final class RedisPageCacheManager<T, ID> {
             queryIndexManager.validateCompositeValues(columns);
             String encoded = codec.toRedisValue(entity);
             long payloadBytes = estimatePayloadBytes(encoded);
-            if (!shouldCacheEntity(columns, CacheAdmissionSource.READ, effectiveCachePolicy)
-                    || !allowTenantQuota(id, columns, payloadBytes)) {
+            if (!shouldCacheEntity(columns, CacheAdmissionSource.READ, effectiveCachePolicy)) {
                 if (effectiveCachePolicy.hotPolicy().evictWhenRejected()) {
                     removeEntity(id);
                 }
@@ -839,23 +1201,44 @@ public final class RedisPageCacheManager<T, ID> {
             idObjs.add(id);
             idStrings[i] = String.valueOf(id);
             encodedList.add(encoded);
+            columnsList.add(columns);
+            payloadBytesList.add(payloadBytes);
             entityMap.put(id, entity);
             columnsMap.put(id, columns);
             payloadBytesMap.put(id, payloadBytes);
+        }
+        if (isTenantQuotaBounded()) {
+            boolean[] quotaAdmitted = allowTenantQuotaBatch(idObjs, columnsList, payloadBytesList);
+            for (int i = 0; i < size; i++) {
+                if (!quotaAdmitted[i]) {
+                    if (effectiveCachePolicy.hotPolicy().evictWhenRejected()) {
+                        removeEntity(idObjs.get(i));
+                    }
+                    return;
+                }
+            }
         }
         String namespace = metadata.redisNamespace();
         String pageKey = keyStrategy.pageKey(namespace, pageWindow.pageNumber());
         Runnable writePage = () -> {
             var writePipeline = openPipelineQuietly(jedis);
+            Map<ID, Map<String, String>> priorMetas = null;
             if (writePipeline != null) {
+                boolean prefetchMeta = queryIndexManager.canPrefetchPriorMeta();
+                ArrayList<redis.clients.jedis.Response<Map<String, String>>> metaResponses =
+                        prefetchMeta ? new ArrayList<>(size) : null;
                 try (writePipeline) {
                     long entityTtl = effectiveCachePolicy.entityTtlSeconds();
                     for (int i = 0; i < size; i++) {
-                        String entityKey = keyStrategy.entityKey(namespace, idObjs.get(i));
+                        ID idObj = idObjs.get(i);
+                        String entityKey = keyStrategy.entityKey(namespace, idObj);
                         if (entityTtl > 0) {
                             writePipeline.setex(entityKey, entityTtl, encodedList.get(i));
                         } else {
                             writePipeline.set(entityKey, encodedList.get(i));
+                        }
+                        if (prefetchMeta) {
+                            metaResponses.add(writePipeline.hgetAll(keyStrategy.indexMetaKey(namespace, idObj)));
                         }
                     }
                     writePipeline.del(pageKey);
@@ -864,6 +1247,12 @@ public final class RedisPageCacheManager<T, ID> {
                         writePipeline.expire(pageKey, effectiveCachePolicy.pageTtlSeconds());
                     }
                     writePipeline.sync();
+                }
+                if (prefetchMeta) {
+                    priorMetas = LinkedHashMap.newLinkedHashMap(size);
+                    for (int i = 0; i < size; i++) {
+                        priorMetas.put(idObjs.get(i), metaResponses.get(i).get());
+                    }
                 }
             } else {
                 long entityTtl = effectiveCachePolicy.entityTtlSeconds();
@@ -881,8 +1270,24 @@ public final class RedisPageCacheManager<T, ID> {
                     jedis.commands().expire(pageKey, effectiveCachePolicy.pageTtlSeconds());
                 }
             }
-            queryIndexManager.reindexBatchWithColumns(entityMap, columnsMap);
-            recordEntityAccessBatch(columnsMap, payloadBytesMap);
+            if (priorMetas != null) {
+                boolean canFuse = canFuseWriteAccess(effectiveCachePolicy);
+                RedisHotSetManager.PipelinedAccessHandle[] handleBox = canFuse
+                        ? new RedisHotSetManager.PipelinedAccessHandle[1] : null;
+                boolean hotSetFused = queryIndexManager.reindexBatchWithPriorMeta(
+                        entityMap,
+                        columnsMap,
+                        priorMetas,
+                        canFuse
+                                ? pipe -> handleBox[0] = appendFusedWriteAccessHandle(pipe, idObjs, effectiveCachePolicy)
+                                : null);
+                if (!hotSetFused || !completeFusedWriteAccess(handleBox[0], idObjs, effectiveCachePolicy)) {
+                    recordEntityAccessBatch(columnsMap, payloadBytesMap);
+                }
+            } else {
+                queryIndexManager.reindexBatchWithColumns(entityMap, columnsMap);
+                recordEntityAccessBatch(columnsMap, payloadBytesMap);
+            }
         };
         if (queryIndexManager.hasCompositeSortIndexes()) {
             queryIndexManager.withCompositeMutation(() -> {
@@ -953,6 +1358,118 @@ public final class RedisPageCacheManager<T, ID> {
         if (policy.hotPolicy().mode() == com.reactor.cachedb.core.cache.EntityHotPolicyMode.COUNT_WINDOW)
             return policy.admissionEnabled();
         return policy.shouldAdmit(entity, codec, CacheAdmissionSource.SERVE);
+    }
+
+    boolean isTenantQuotaBounded() {
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        return contract != null && contract.tenantQuota().bounded();
+    }
+
+    /**
+     * Batched lock-free tenant quota admission: groups rows by tenant and validates/reserves up to
+     * 256 rows per tenant in a single Lua EVALSHA RTT, falling back to per-row admission only on
+     * lock contention, cross-tenant transfer, or budget/row eviction pressure.
+     */
+    boolean[] allowTenantQuotaBatch(
+            List<ID> ids,
+            List<Map<String, Object>> columnsList,
+            List<Long> estimatedPayloadBytesList) {
+        int n = ids.size();
+        boolean[] results = new boolean[n];
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        if (contract == null || !contract.tenantQuota().bounded()) {
+            java.util.Arrays.fill(results, true);
+            return results;
+        }
+        TenantCacheQuota quota = contract.tenantQuota();
+        LinkedHashMap<Object, ArrayList<Integer>> byTenant = new LinkedHashMap<>(4);
+        for (int i = 0; i < n; i++) {
+            Object tenantValue = columnValue(columnsList.get(i), quota.tenantColumn());
+            if (tenantValue == null) {
+                recordTenantAdmission(contract, "missing-tenant", false);
+                results[i] = false;
+            } else {
+                byTenant.computeIfAbsent(tenantValue, ignored -> new ArrayList<>()).add(i);
+            }
+        }
+        for (Map.Entry<Object, ArrayList<Integer>> group : byTenant.entrySet()) {
+            Object tenantValue = group.getKey();
+            ArrayList<Integer> indices = group.getValue();
+            int groupSize = indices.size();
+            if (groupSize == 1) {
+                int idx = indices.get(0);
+                results[idx] = allowTenantQuota(
+                        ids.get(idx), columnsList.get(idx), estimatedPayloadBytesList.get(idx));
+                continue;
+            }
+            String tenantSetKey = keyStrategy.tenantHotSetKey(
+                    metadata.redisNamespace(), quota.tenantColumn(), tenantValue);
+            String payloadBytesKey = keyStrategy.tenantHotPayloadBytesKey(
+                    metadata.redisNamespace(), quota.tenantColumn(), tenantValue);
+            String lockKey = tenantAdmissionLockKey(tenantSetKey);
+            String tenantStr = String.valueOf(tenantValue);
+            for (int start = 0; start < groupSize; start += TENANT_BATCH_ADMIT_CHUNK) {
+                int end = Math.min(groupSize, start + TENANT_BATCH_ADMIT_CHUNK);
+                int chunkSize = end - start;
+                if (tryAllowTenantQuotaBatchChunk(
+                        ids, estimatedPayloadBytesList, indices, start, chunkSize,
+                        tenantSetKey, payloadBytesKey, lockKey, quota)) {
+                    for (int j = start; j < end; j++) {
+                        results[indices.get(j)] = true;
+                        recordTenantAdmission(contract, tenantStr, true);
+                    }
+                } else {
+                    for (int j = start; j < end; j++) {
+                        int idx = indices.get(j);
+                        results[idx] = allowTenantQuota(
+                                ids.get(idx), columnsList.get(idx), estimatedPayloadBytesList.get(idx));
+                    }
+                }
+            }
+        }
+        return results;
+    }
+
+    private boolean tryAllowTenantQuotaBatchChunk(
+            List<ID> ids,
+            List<Long> estimatedPayloadBytesList,
+            List<Integer> indices,
+            int start,
+            int chunkSize,
+            String tenantSetKey,
+            String payloadBytesKey,
+            String lockKey,
+            TenantCacheQuota quota) {
+        ArrayList<String> keys = new ArrayList<>(3 + chunkSize);
+        keys.add(lockKey);
+        keys.add(tenantSetKey);
+        keys.add(payloadBytesKey);
+        ArrayList<String> args = new ArrayList<>(4 + chunkSize * 2);
+        args.add(Long.toString(System.currentTimeMillis()));
+        args.add(Long.toString(quota.maxHotRows()));
+        args.add(Long.toString(quota.memoryBudgetBytes()));
+        args.add(Integer.toString(chunkSize));
+        String ns = metadata.redisNamespace();
+        for (int j = 0; j < chunkSize; j++) {
+            int idx = indices.get(start + j);
+            ID id = ids.get(idx);
+            keys.add(keyStrategy.tenantHotOwnerKey(ns, id));
+            args.add(String.valueOf(id));
+            args.add(Long.toString(Math.max(1L, estimatedPayloadBytesList.get(idx))));
+        }
+        if (jedis.clustered()) {
+            try {
+                jedis.requireSameSlot(keys);
+            } catch (IllegalArgumentException crossSlot) {
+                return false;
+            }
+        }
+        try {
+            Object raw = jedis.eval(ATOMIC_TENANT_ADMIT_BATCH_SCRIPT, keys, args);
+            return raw instanceof Number num && num.longValue() == 1L;
+        } catch (RuntimeException unsupportedOrDenied) {
+            return false;
+        }
     }
 
     boolean allowTenantQuota(ID id, Map<String, Object> columns) {

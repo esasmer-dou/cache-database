@@ -7,8 +7,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -35,76 +34,143 @@ public final class PayloadCompressionCodec {
         }
         return lut;
     }
-    private static final int MAX_POOLED_CODECS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
-    private static final AtomicReference<DeflaterSlot> DEFLATER_STACK = new AtomicReference<>();
-    private static final AtomicInteger DEFLATER_COUNT = new AtomicInteger();
-    private static final AtomicReference<InflaterSlot> INFLATER_STACK = new AtomicReference<>();
-    private static final AtomicInteger INFLATER_COUNT = new AtomicInteger();
+    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
+    private static final int VT_POOL_STRIDE_SHIFT = 4;
+    private static final ThreadLocal<CodecHolder> PLATFORM_CODECS = ThreadLocal.withInitial(CodecHolder::new);
+    private static final AtomicReferenceArray<DeflaterSlot> VT_DEFLATER_POOL =
+            new AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+    private static final AtomicReferenceArray<InflaterSlot> VT_INFLATER_POOL =
+            new AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+
+    private static final class CodecHolder {
+        DeflaterSlot deflater;
+        boolean deflaterInUse;
+        InflaterSlot inflater;
+        boolean inflaterInUse;
+    }
 
     private static final class DeflaterSlot {
         final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
         final byte[] scratch = new byte[SCRATCH_BLOCK_SIZE];
-        DeflaterSlot next;
+        CodecHolder owner;
+        int vtSlot = -1;
     }
 
     private static final class InflaterSlot {
         final Inflater inflater = new Inflater();
         final byte[] scratch = new byte[SCRATCH_BLOCK_SIZE];
-        InflaterSlot next;
+        CodecHolder owner;
+        int vtSlot = -1;
     }
 
     private PayloadCompressionCodec() {}
 
+    private static int vtStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static int vtNextStripe(int slot) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
+    }
+
     private static DeflaterSlot borrowDeflater() {
-        while (true) {
-            DeflaterSlot head = DEFLATER_STACK.get();
-            if (head == null) return new DeflaterSlot();
-            if (DEFLATER_STACK.compareAndSet(head, head.next)) {
-                DEFLATER_COUNT.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            CodecHolder holder = PLATFORM_CODECS.get();
+            if (!holder.deflaterInUse) {
+                holder.deflaterInUse = true;
+                DeflaterSlot slot = holder.deflater;
+                if (slot == null) {
+                    slot = new DeflaterSlot();
+                    slot.owner = holder;
+                    holder.deflater = slot;
+                }
+                return slot;
             }
         }
+        int stripe = vtStripe();
+        DeflaterSlot slot = VT_DEFLATER_POOL.getOpaque(stripe) != null ? VT_DEFLATER_POOL.getAndSet(stripe, null) : null;
+        if (slot != null) {
+            slot.vtSlot = stripe;
+            return slot;
+        }
+        int alt = vtNextStripe(stripe);
+        slot = VT_DEFLATER_POOL.getOpaque(alt) != null ? VT_DEFLATER_POOL.getAndSet(alt, null) : null;
+        if (slot != null) {
+            slot.vtSlot = alt;
+            return slot;
+        }
+        slot = new DeflaterSlot();
+        slot.vtSlot = stripe;
+        return slot;
     }
 
     private static void releaseDeflater(DeflaterSlot slot) {
         slot.deflater.reset();
-        if (DEFLATER_COUNT.incrementAndGet() <= MAX_POOLED_CODECS) {
-            while (true) {
-                DeflaterSlot head = DEFLATER_STACK.get();
-                slot.next = head;
-                if (DEFLATER_STACK.compareAndSet(head, slot)) return;
-            }
-        } else {
-            DEFLATER_COUNT.decrementAndGet();
-            slot.deflater.end();
+        CodecHolder owner = slot.owner;
+        if (owner != null) {
+            owner.deflaterInUse = false;
+            return;
         }
+        int stripe = slot.vtSlot;
+        slot.vtSlot = -1;
+        if (stripe >= 0) {
+            if (VT_DEFLATER_POOL.compareAndSet(stripe, null, slot)
+                    || VT_DEFLATER_POOL.compareAndSet(vtNextStripe(stripe), null, slot)) {
+                return;
+            }
+        }
+        slot.deflater.end();
     }
 
     private static InflaterSlot borrowInflater() {
-        while (true) {
-            InflaterSlot head = INFLATER_STACK.get();
-            if (head == null) return new InflaterSlot();
-            if (INFLATER_STACK.compareAndSet(head, head.next)) {
-                INFLATER_COUNT.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            CodecHolder holder = PLATFORM_CODECS.get();
+            if (!holder.inflaterInUse) {
+                holder.inflaterInUse = true;
+                InflaterSlot slot = holder.inflater;
+                if (slot == null) {
+                    slot = new InflaterSlot();
+                    slot.owner = holder;
+                    holder.inflater = slot;
+                }
+                return slot;
             }
         }
+        int stripe = vtStripe();
+        InflaterSlot slot = VT_INFLATER_POOL.getOpaque(stripe) != null ? VT_INFLATER_POOL.getAndSet(stripe, null) : null;
+        if (slot != null) {
+            slot.vtSlot = stripe;
+            return slot;
+        }
+        int alt = vtNextStripe(stripe);
+        slot = VT_INFLATER_POOL.getOpaque(alt) != null ? VT_INFLATER_POOL.getAndSet(alt, null) : null;
+        if (slot != null) {
+            slot.vtSlot = alt;
+            return slot;
+        }
+        slot = new InflaterSlot();
+        slot.vtSlot = stripe;
+        return slot;
     }
 
     private static void releaseInflater(InflaterSlot slot) {
         slot.inflater.reset();
-        if (INFLATER_COUNT.incrementAndGet() <= MAX_POOLED_CODECS) {
-            while (true) {
-                InflaterSlot head = INFLATER_STACK.get();
-                slot.next = head;
-                if (INFLATER_STACK.compareAndSet(head, slot)) return;
-            }
-        } else {
-            INFLATER_COUNT.decrementAndGet();
-            slot.inflater.end();
+        CodecHolder owner = slot.owner;
+        if (owner != null) {
+            owner.inflaterInUse = false;
+            return;
         }
+        int stripe = slot.vtSlot;
+        slot.vtSlot = -1;
+        if (stripe >= 0) {
+            if (VT_INFLATER_POOL.compareAndSet(stripe, null, slot)
+                    || VT_INFLATER_POOL.compareAndSet(vtNextStripe(stripe), null, slot)) {
+                return;
+            }
+        }
+        slot.inflater.end();
     }
 
     /**

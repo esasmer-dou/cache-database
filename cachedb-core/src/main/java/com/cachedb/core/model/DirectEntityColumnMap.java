@@ -21,6 +21,7 @@ public final class DirectEntityColumnMap<T> extends AbstractMap<String, Object> 
     private final List<String> columns;
     private final Map<String, String> columnTypes;
     private final EntityCodec<T> codec;
+    private final boolean ordinalAccess;
     private Set<Entry<String, Object>> entrySetView;
 
     public DirectEntityColumnMap(T entity, EntityMetadata<T, ?> metadata, EntityCodec<T> codec) {
@@ -29,6 +30,7 @@ public final class DirectEntityColumnMap<T> extends AbstractMap<String, Object> 
         this.columns = metadata.columns();
         this.columnTypes = metadata.columnTypes();
         this.codec = Objects.requireNonNull(codec, "codec");
+        this.ordinalAccess = codec.ordinalColumnAccess();
     }
 
     public static <T> Map<String, Object> viewOrColumns(
@@ -71,6 +73,12 @@ public final class DirectEntityColumnMap<T> extends AbstractMap<String, Object> 
     @Override
     public void forEach(BiConsumer<? super String, ? super Object> action) {
         Objects.requireNonNull(action, "action");
+        if (ordinalAccess) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                action.accept(columns.get(i), codec.entityColumnValueAt(entity, i));
+            }
+            return;
+        }
         for (int i = 0, n = columns.size(); i < n; i++) {
             String col = columns.get(i);
             action.accept(col, codec.entityColumnValue(entity, col));
@@ -97,8 +105,12 @@ public final class DirectEntityColumnMap<T> extends AbstractMap<String, Object> 
                             if (index >= columns.size()) {
                                 throw new NoSuchElementException();
                             }
-                            String col = columns.get(index++);
-                            return new SimpleImmutableEntry<>(col, codec.entityColumnValue(entity, col));
+                            int i = index++;
+                            String col = columns.get(i);
+                            Object val = ordinalAccess
+                                    ? codec.entityColumnValueAt(entity, i)
+                                    : codec.entityColumnValue(entity, col);
+                            return new SimpleImmutableEntry<>(col, val);
                         }
                     };
                 }

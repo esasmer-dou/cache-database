@@ -10,7 +10,8 @@ import java.util.concurrent.locks.ReentrantLock;
 final class EncryptedJdbcSchemaGuard {
     private static final int MAX_MAPPINGS = 4096;
     private record CheckedSchema(String table, Map<String, Long> capacities) {}
-    private final Map<EntityMetadata<?, ?>, CheckedSchema> verified = new HashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<EntityMetadata<?, ?>, CheckedSchema> verified =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
     private final ReentrantLock lock = new ReentrantLock();
 
     private static String escaped(String value, String escape) {
@@ -18,28 +19,32 @@ final class EncryptedJdbcSchemaGuard {
     }
 
     boolean verifyCached(EntityMetadata<?, ?> metadata, Map<String, String> values) {
-        CheckedSchema schema;
-        lock.lock();
-        try { schema = verified.get(metadata); }
-        finally { lock.unlock(); }
+        CheckedSchema schema = verified.get(metadata);
         if (schema == null) {
-            return metadata.encryptedColumns().values().stream().noneMatch(EncryptedColumnDescriptor::encryptsSource);
+            return noEncryptedSourceColumns(metadata);
         }
         verifyValues(metadata, schema, values);
         return true;
     }
 
+    private static boolean noEncryptedSourceColumns(EntityMetadata<?, ?> metadata) {
+        Map<String, EncryptedColumnDescriptor> cols = metadata.encryptedColumns();
+        if (cols.isEmpty()) return true;
+        for (EncryptedColumnDescriptor d : cols.values()) {
+            if (d.encryptsSource()) return false;
+        }
+        return true;
+    }
+
     void verify(DatabaseMetaData database, EntityMetadata<?, ?> metadata, Map<String, String> values) throws SQLException {
         if (verifyCached(metadata, values)) return;
-        if (metadata.encryptedColumns().values().stream().noneMatch(EncryptedColumnDescriptor::encryptsSource)) return;
-        lock.lock();
-        try {
-            if (verified.containsKey(metadata)) {
-                verifyValues(metadata, verified.get(metadata), values);
-                return;
-            }
-            if (verified.size() >= MAX_MAPPINGS) throw EncryptedCodecSupport.unbound();
-        } finally { lock.unlock(); }
+        if (noEncryptedSourceColumns(metadata)) return;
+        CheckedSchema existing = verified.get(metadata);
+        if (existing != null) {
+            verifyValues(metadata, existing, values);
+            return;
+        }
+        if (verified.size() >= MAX_MAPPINGS) throw EncryptedCodecSupport.unbound();
         // JDBC metadata access is never performed while holding the local cache lock.
         var required = new HashMap<String, String>();
         metadata.encryptedColumns().forEach((column, descriptor) -> {

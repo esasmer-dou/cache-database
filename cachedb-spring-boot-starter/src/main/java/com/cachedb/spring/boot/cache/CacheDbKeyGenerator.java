@@ -12,8 +12,11 @@ public final class CacheDbKeyGenerator implements KeyGenerator {
         if (params.length == 0) return SimpleKey.EMPTY;
         if (params.length == 1 && params[0] != null) {
             Object scalar = params[0];
-            String part = CacheDbCacheKeys.scalar(scalar); // Validate bounded native identity without reflection.
-            if (!(scalar instanceof String text) || !text.startsWith(RESERVED)) return scalar;
+            if (!(scalar instanceof String text) || !text.startsWith(RESERVED)) {
+                CacheDbCacheKeys.validateScalar(scalar); // Zero-allocation validation without reflection.
+                return scalar;
+            }
+            String part = CacheDbCacheKeys.scalar(scalar);
             return bounded(RESERVED + "single:" + part.length() + ":" + part);
         }
         StringBuilder key = new StringBuilder(RESERVED + "args:" + params.length + ":");

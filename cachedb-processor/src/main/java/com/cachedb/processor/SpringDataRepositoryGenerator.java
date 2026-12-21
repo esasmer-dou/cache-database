@@ -283,11 +283,11 @@ final class SpringDataRepositoryGenerator {
             sorts.add(QUERY + "QuerySort.asc(" + quote(idColumn) + ")");
         }
         String query;
+        String nodeList = "java.util.List.of(" + String.join(", ", nodes) + ")";
         if (parameters.isEmpty()) {
             String specConst = "Q_" + methodIdx;
-            String init = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ")";
-            if (!sorts.isEmpty()) init += ".orderBy(" + String.join(", ", sorts) + ")";
-            init += ".withQueryTimeoutSeconds(30)";
+            String sortList = sorts.isEmpty() ? "java.util.List.of()" : "java.util.List.of(" + String.join(", ", sorts) + ")";
+            String init = QUERY + "QuerySpec.ofAndNodes(" + nodeList + ", " + sortList + ", 100, 30)";
             constants.append("  private static final ").append(QUERY).append("QuerySpec ").append(specConst)
                     .append(" = ").append(init).append(";\n");
             query = specConst;
@@ -295,9 +295,9 @@ final class SpringDataRepositoryGenerator {
             String sortConst = "S_" + methodIdx;
             constants.append("  private static final java.util.List<").append(QUERY).append("QuerySort> ")
                     .append(sortConst).append(" = java.util.List.of(").append(String.join(", ", sorts)).append(");\n");
-            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ").orderBy(" + sortConst + ").withQueryTimeoutSeconds(30)";
+            query = QUERY + "QuerySpec.ofAndNodes(" + nodeList + ", " + sortConst + ", 100, 30)";
         } else {
-            query = QUERY + "QuerySpec.allOf(" + String.join(", ", nodes) + ").withQueryTimeoutSeconds(30)";
+            query = QUERY + "QuerySpec.ofAndNodes(" + nodeList + ", java.util.List.of(), 100, 30)";
         }
         StringBuilder body = new StringBuilder(nullChecks).append("    var query = ").append(query).append(";\n");
         if (action.equals("count")) return body + "    return countMatching(query);\n";

@@ -38,8 +38,11 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
     private final int adaptiveBatchCeiling;
     private final java.util.concurrent.ConcurrentHashMap<SqlShapeKey, MssqlShapePlan> shapePlanCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
-    private final java.util.concurrent.locks.ReentrantLock realSqlServerLock = new java.util.concurrent.locks.ReentrantLock();
-    private final java.util.WeakHashMap<Connection, Boolean> realSqlServerCache = new java.util.WeakHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<PatchShapePlan, String> patchOpenJsonSqlCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+    private final java.util.concurrent.atomic.AtomicReferenceArray<java.lang.ref.WeakReference<Connection>>
+            configuredDedicatedLockTimeout = new java.util.concurrent.atomic.AtomicReferenceArray<>(16);
+    private final ThreadLocal<StatementCache> activeStatementCache = new ThreadLocal<>();
 
     private record SqlShapeKey(
             OperationType type,
@@ -177,17 +180,22 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                     if (operations.size() <= chunkSize) {
                         executeInTransaction(connection, prepared);
                     } else {
-                        // Hoist LOCK_TIMEOUT session settings once across all chunks on this borrowed connection.
-                        SessionSettings batchSettings = createLockTimeoutSettings();
+                        // Hoist BOTH session settings (LOCK_TIMEOUT + isolation) AND StatementCache across all chunks.
+                        boolean compoundHandled = isRealSqlServer(connection)
+                                && options.lockTimeoutEnabled()
+                                && options.restoreLockTimeoutAfterTransaction()
+                                && toSqlServerIsolationCode(options.transactionIsolation()) > 0;
+                        SessionSettings batchSettings = createSessionSettings(connection, compoundHandled);
+                        Integer perChunkIsolation = compoundHandled ? null : options.transactionIsolation();
                         boolean applied = false;
-                        try {
+                        try (StatementCache sharedStatements = new StatementCache(connection)) {
                             if (batchSettings != null) {
                                 batchSettings.apply(connection);
                                 applied = true;
                             }
                             for (int start = 0; start < operations.size(); start += chunkSize) {
                                 int end = Math.min(operations.size(), start + chunkSize);
-                                executeInTransaction(connection, prepared.slice(start, end), null);
+                                executeInTransaction(connection, prepared.slice(start, end), perChunkIsolation, null, sharedStatements);
                             }
                         } finally {
                             if (applied) {
@@ -206,39 +214,96 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         }
     }
 
-    private SessionSettings createLockTimeoutSettings() {
-        return options.lockTimeoutEnabled() ? new SessionSettings() {
-            private int previousTimeout;
-            private boolean restore;
+    private SessionSettings createSessionSettings(Connection conn, boolean includeIsolation) {
+        if (!options.lockTimeoutEnabled()) {
+            return null;
+        }
+        final int targetTimeout = options.lockTimeoutMillis();
+        final Integer targetJdbcIso = includeIsolation ? options.transactionIsolation() : null;
+        final int targetSqlIso = targetJdbcIso == null ? -1 : toSqlServerIsolationCode(targetJdbcIso);
+        return new SessionSettings() {
+            private int previousTimeout = targetTimeout;
+            private int previousSqlIso = targetSqlIso;
+            private boolean restoreTimeout;
+            private boolean restoreIso;
+
             @Override
             public void apply(Connection connection) throws SQLException {
+                boolean realMssql = isRealSqlServer(connection);
                 if (options.restoreLockTimeoutAfterTransaction()) {
-                    if (isRealSqlServer(connection)) {
-                        previousTimeout = swapLockTimeout(connection, options.lockTimeoutMillis());
-                        restore = true;
+                    if (realMssql) {
+                        if (targetSqlIso > 0) {
+                            int[] prev = swapLockTimeoutAndIsolation(connection, targetTimeout, targetSqlIso);
+                            previousTimeout = prev[0];
+                            previousSqlIso = prev[1];
+                            restoreTimeout = previousTimeout != targetTimeout;
+                            restoreIso = previousSqlIso > 0 && previousSqlIso != targetSqlIso;
+                            return;
+                        }
+                        previousTimeout = swapLockTimeout(connection, targetTimeout);
+                        restoreTimeout = previousTimeout != targetTimeout;
                         return;
                     }
                     previousTimeout = currentLockTimeout(connection);
-                    restore = true;
+                    restoreTimeout = true;
+                    setLockTimeout(connection, targetTimeout);
+                    return;
                 }
-                setLockTimeout(connection, options.lockTimeoutMillis());
+                // Dedicated pool: apply SET LOCK_TIMEOUT once per physical SQL Server connection.
+                if (realMssql) {
+                    Connection physical = JdbcWriteBehindSupport.physicalConnection(connection);
+                    int slot = System.identityHashCode(physical) & 15;
+                    var ref = configuredDedicatedLockTimeout.get(slot);
+                    if (ref != null && ref.get() == physical) {
+                        return;
+                    }
+                    setLockTimeout(connection, targetTimeout);
+                    configuredDedicatedLockTimeout.set(slot, new java.lang.ref.WeakReference<>(physical));
+                    return;
+                }
+                setLockTimeout(connection, targetTimeout);
             }
+
             @Override
             public void restore(Connection connection) throws SQLException {
-                if (restore) setLockTimeout(connection, previousTimeout);
+                if (!restoreTimeout && !restoreIso) {
+                    return;
+                }
+                if (restoreTimeout && restoreIso) {
+                    restoreLockTimeoutAndIsolation(connection, previousTimeout, previousSqlIso);
+                } else if (restoreTimeout) {
+                    setLockTimeout(connection, previousTimeout);
+                } else {
+                    setSqlServerIsolation(connection, previousSqlIso);
+                }
             }
-        } : null;
+        };
     }
 
     private void executeInTransaction(Connection connection, PreparedWrites operations)
             throws SQLException {
-        executeInTransaction(connection, operations, createLockTimeoutSettings());
+        boolean compoundHandled = isRealSqlServer(connection)
+                && options.lockTimeoutEnabled()
+                && options.restoreLockTimeoutAfterTransaction()
+                && toSqlServerIsolationCode(options.transactionIsolation()) > 0;
+        SessionSettings settings = createSessionSettings(connection, compoundHandled);
+        Integer isolation = compoundHandled ? null : options.transactionIsolation();
+        executeInTransaction(connection, operations, isolation, settings, null);
     }
 
-    private void executeInTransaction(Connection connection, PreparedWrites operations, SessionSettings settings)
+    private void executeInTransaction(
+            Connection connection,
+            PreparedWrites operations,
+            Integer isolation,
+            SessionSettings settings,
+            StatementCache sharedStatements)
             throws SQLException {
-        inTransaction(connection, operations, options.transactionIsolation(), settings, accepted -> {
-            try (StatementCache statements = new StatementCache(connection)) {
+        inTransaction(connection, operations, isolation, settings, accepted -> {
+            StatementCache owned = sharedStatements == null ? new StatementCache(connection) : null;
+            StatementCache statements = sharedStatements != null ? sharedStatements : owned;
+            StatementCache previousCache = activeStatementCache.get();
+            activeStatementCache.set(statements);
+            try {
                 int index = 0;
                 while (index < accepted.size()) {
                     QueuedWriteOperation operation = accepted.get(index);
@@ -250,8 +315,115 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                             ? deleteConsecutiveBatch(statements, accepted, index)
                             : upsertConsecutiveBatch(statements, accepted, index);
                 }
+            } finally {
+                if (previousCache == null) activeStatementCache.remove();
+                else activeStatementCache.set(previousCache);
+                if (owned != null) owned.close();
             }
         });
+    }
+
+    @Override
+    protected void executePatchRun(
+            Connection connection, PatchShapePlan plan, List<QueuedWriteOperation> operations) throws SQLException {
+        if (operations.size() > 1
+                && isRealSqlServer(connection)
+                && allIdsWithin450(operations, plan.idKind())) {
+            String patchSql = cachedPatchOpenJsonSql(plan);
+            if (patchSql != null) {
+                var runs = JdbcWriteBehindSupport.partitionDistinctIdentityBatches(operations, operations.size());
+                for (var run : runs) {
+                    if (run.size() > 1) {
+                        patchOpenJson(connection, plan, patchSql, run);
+                    } else {
+                        executePatchJdbcBatch(connection, plan, run);
+                    }
+                }
+                return;
+            }
+        }
+        executePatchJdbcBatch(connection, plan, operations);
+    }
+
+    private static final String PATCH_OPENJSON_UNSUPPORTED = "";
+
+    private String cachedPatchOpenJsonSql(PatchShapePlan plan) {
+        String cached = patchOpenJsonSqlCache.get(plan);
+        if (cached != null) {
+            return cached.isEmpty() ? null : cached;
+        }
+        String idSqlType = mssqlOpenJsonType(plan.idKind());
+        JdbcWriteBehindSupport.ColumnKind[] changeKinds = plan.changeKinds();
+        String[] changeSqlTypes = new String[changeKinds.length];
+        boolean eligible = idSqlType != null && plan.versionColumn() != null;
+        if (eligible) {
+            for (int i = 0; i < changeKinds.length; i++) {
+                String t = mssqlOpenJsonType(changeKinds[i]);
+                if (t == null) {
+                    eligible = false;
+                    break;
+                }
+                changeSqlTypes[i] = t;
+            }
+        }
+        String sql = eligible
+                ? dialect.patchOpenJsonSql(
+                        plan.tableName(), plan.idColumn(), plan.versionColumn(),
+                        plan.changeColumns(), changeSqlTypes, idSqlType)
+                : null;
+        if (patchOpenJsonSqlCache.size() < 256) {
+            patchOpenJsonSqlCache.putIfAbsent(plan, sql == null ? PATCH_OPENJSON_UNSUPPORTED : sql);
+        }
+        return sql;
+    }
+
+    private void patchOpenJson(
+            Connection connection, PatchShapePlan plan, String patchSql, List<QueuedWriteOperation> run)
+            throws SQLException {
+        List<String> changeCols = plan.changeColumns();
+        JdbcWriteBehindSupport.ColumnKind[] changeKinds = plan.changeKinds();
+        int changeCount = changeCols.size();
+        boolean numericId = plan.idKind() != JdbcWriteBehindSupport.ColumnKind.STRING;
+        StringBuilder json = new StringBuilder(run.size() * (changeCount * 16 + 32) + 2);
+        json.append('[');
+        for (int r = 0, n = run.size(); r < n; r++) {
+            if (r > 0) json.append(',');
+            QueuedWriteOperation op = run.get(r);
+            json.append("{\"id\":");
+            if (numericId) json.append(op.id());
+            else appendJsonString(json, op.id());
+            json.append(",\"v\":").append(op.version());
+            Map<String, String> cols = op.columns();
+            for (int c = 0; c < changeCount; c++) {
+                json.append(",\"c").append(c).append("\":");
+                String val = cols.get(changeCols.get(c));
+                if (val == null) {
+                    json.append("null");
+                } else {
+                    switch (changeKinds[c]) {
+                        case INT, LONG, SHORT, BYTE, DOUBLE, FLOAT -> json.append(val);
+                        case BOOLEAN -> json.append(Boolean.parseBoolean(val) ? "true" : "false");
+                        default -> appendJsonString(json, val);
+                    }
+                }
+            }
+            json.append('}');
+        }
+        json.append(']');
+        StatementCache cached = activeStatementCache.get();
+        int affected;
+        if (cached != null) {
+            PreparedStatement statement = cached.get(patchSql);
+            statement.setString(1, json.toString());
+            affected = statement.executeUpdate();
+        } else {
+            try (PreparedStatement statement = prepareStatement(connection, patchSql)) {
+                statement.setString(1, json.toString());
+                affected = statement.executeUpdate();
+            }
+        }
+        VersionGuardedWriteSupport.verifyAggregateOutcome(
+                connection, entityRegistry, run, affected, options.queryTimeoutSeconds());
     }
 
     @Override
@@ -800,42 +972,63 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         }
     }
 
-    private Connection physicalConnection(Connection connection) {
-        try {
-            var md = connection.getMetaData();
-            return md == null ? connection : (md.getConnection() != null ? md.getConnection() : connection);
-        } catch (SQLException | RuntimeException ignored) {
-            return connection;
+    private boolean isRealSqlServer(Connection connection) {
+        return JdbcWriteBehindSupport.isRealSqlServer(connection);
+    }
+
+    private static int toSqlServerIsolationCode(int jdbcIsolation) {
+        return switch (jdbcIsolation) {
+            case Connection.TRANSACTION_READ_UNCOMMITTED -> 1;
+            case Connection.TRANSACTION_READ_COMMITTED -> 2;
+            case Connection.TRANSACTION_REPEATABLE_READ -> 3;
+            case Connection.TRANSACTION_SERIALIZABLE -> 4;
+            default -> -1;
+        };
+    }
+
+    private static String sqlServerIsolationClause(int sqlIsoCode) {
+        return switch (sqlIsoCode) {
+            case 1 -> "READ UNCOMMITTED";
+            case 2 -> "READ COMMITTED";
+            case 3 -> "REPEATABLE READ";
+            case 4 -> "SERIALIZABLE";
+            case 5 -> "SNAPSHOT";
+            default -> "READ COMMITTED";
+        };
+    }
+
+    private int[] swapLockTimeoutAndIsolation(
+            Connection connection, int lockTimeoutMillis, int targetSqlIso) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            applyQueryTimeout(statement);
+            String sql = "DECLARE @p INT = @@LOCK_TIMEOUT, "
+                    + "@i SMALLINT = (SELECT transaction_isolation_level FROM sys.dm_exec_sessions WHERE session_id = @@SPID); "
+                    + "IF @p <> " + lockTimeoutMillis + " SET LOCK_TIMEOUT " + lockTimeoutMillis + "; "
+                    + "IF @i <> " + targetSqlIso + " SET TRANSACTION ISOLATION LEVEL " + sqlServerIsolationClause(targetSqlIso) + "; "
+                    + "SELECT @p, @i";
+            try (ResultSet resultSet = statement.executeQuery(sql)) {
+                if (resultSet.next()) {
+                    return new int[] {resultSet.getInt(1), resultSet.getInt(2)};
+                }
+            }
+        }
+        return new int[] {MssqlWriteBehindOptions.LOCK_TIMEOUT_WAIT_FOREVER, -1};
+    }
+
+    private void restoreLockTimeoutAndIsolation(
+            Connection connection, int lockTimeoutMillis, int sqlIsoCode) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            applyQueryTimeout(statement);
+            statement.execute("SET LOCK_TIMEOUT " + lockTimeoutMillis
+                    + "; SET TRANSACTION ISOLATION LEVEL " + sqlServerIsolationClause(sqlIsoCode));
         }
     }
 
-    private boolean isRealSqlServer(Connection connection) {
-        Connection physical = physicalConnection(connection);
-        realSqlServerLock.lock();
-        try {
-            Boolean cached = realSqlServerCache.get(physical);
-            if (cached != null) return cached;
-        } finally {
-            realSqlServerLock.unlock();
+    private void setSqlServerIsolation(Connection connection, int sqlIsoCode) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            applyQueryTimeout(statement);
+            statement.execute("SET TRANSACTION ISOLATION LEVEL " + sqlServerIsolationClause(sqlIsoCode));
         }
-        boolean result = false;
-        try {
-            var md = connection.getMetaData();
-            String product = md == null ? null : md.getDatabaseProductName();
-            if (product != null && product.toLowerCase(java.util.Locale.ROOT).contains("sql server")) {
-                result = (physical != null && physical.getClass().getName().contains("sqlserver"))
-                        || connection.getClass().getName().contains("sqlserver");
-            }
-        } catch (SQLException ignored) {
-            result = false;
-        }
-        realSqlServerLock.lock();
-        try {
-            realSqlServerCache.put(physical, result);
-        } finally {
-            realSqlServerLock.unlock();
-        }
-        return result;
     }
 
     private int swapLockTimeout(Connection connection, int lockTimeoutMillis) throws SQLException {

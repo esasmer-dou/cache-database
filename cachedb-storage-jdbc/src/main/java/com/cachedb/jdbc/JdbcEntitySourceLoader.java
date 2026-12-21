@@ -57,9 +57,12 @@ public final class JdbcEntitySourceLoader<T, ID>
     private final String loadByIdNoTenantSql;
     private final String loadVersionByIdNoTenantSql;
     private final String loadPageNoTenantSql;
+    private final String loadPageFirstNoTenantSql;
     private final Set<String> allowedColumns;
     private final JdbcQueryDialect dialect;
     private final boolean postgresDialect;
+    private final boolean mssqlDialect;
+    private final boolean oracleDialect;
     private volatile CachedLoaderMapping cachedMapping;
 
     private record CachedLoaderMapping(
@@ -143,8 +146,10 @@ public final class JdbcEntitySourceLoader<T, ID>
         } else {
             this.tenantColumnSql = null;
         }
-        this.postgresDialect = this.dialect.name() != null
-                && this.dialect.name().toLowerCase(Locale.ROOT).contains("postgres");
+        String dialectLower = this.dialect.name() == null ? "" : this.dialect.name().toLowerCase(Locale.ROOT);
+        this.postgresDialect = dialectLower.contains("postgres");
+        this.mssqlDialect = dialectLower.contains("mssql") || dialectLower.contains("sqlserver") || dialectLower.contains("sql server");
+        this.oracleDialect = dialectLower.contains("oracle");
         this.loadByIdSqlPrefix = "SELECT " + this.selectListSql + " FROM " + this.tableName + " WHERE " + this.idColumnSql + " = ?";
         this.loadVersionByIdSqlPrefix = this.versionColumnSql == null
                 ? null
@@ -157,12 +162,13 @@ public final class JdbcEntitySourceLoader<T, ID>
                 : (this.deletedPredicateSql.isEmpty()
                         ? this.loadVersionByIdSqlPrefix
                         : this.loadVersionByIdSqlPrefix + this.deletedPredicateSql);
-        this.loadPageNoTenantSql = "SELECT " + this.selectListSql
+        String pagePrefix = "SELECT " + this.selectListSql
                 + " FROM " + this.tableName
                 + " WHERE 1 = 1"
                 + this.deletedPredicateSql
-                + " ORDER BY " + this.idColumnSql + " ASC"
-                + this.dialect.offsetFetchClause();
+                + " ORDER BY " + this.idColumnSql + " ASC";
+        this.loadPageNoTenantSql = pagePrefix + this.dialect.offsetFetchClause();
+        this.loadPageFirstNoTenantSql = pagePrefix + this.dialect.fetchFirstClause();
     }
 
     @Override
@@ -181,8 +187,7 @@ public final class JdbcEntitySourceLoader<T, ID>
             String active = activePredicate(parameters);
             sql = active.isEmpty() ? loadByIdSqlPrefix : loadByIdSqlPrefix + active;
         }
-        List<VersionedEntity<T>> rows = executeVersioned(sql, parameters, 1);
-        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+        return executeSingleVersioned(sql, parameters, tenant);
     }
 
     @Override public Map<ID, String> loadTenantOwners(java.util.Collection<ID> ids) {
@@ -191,26 +196,72 @@ public final class JdbcEntitySourceLoader<T, ID>
         if (metadata.tenantFieldName() == null || ids == null || ids.isEmpty() || ids.size() > 500)
             throw new IllegalArgumentException("Ownership lookup needs 1..500 identities and a tenant column");
         var requested = new LinkedHashMap<String, ID>();
-        for (ID id : ids) if (requested.put(Objects.requireNonNull(id).toString(), id) != null)
-            throw new IllegalArgumentException("Ownership identities must be unique");
-        String sql = "SELECT " + requireAllowedColumn(metadata.idColumn()) + ", "
-                + requireAllowedColumn(metadata.tenantFieldName()) + " FROM " + tableName + " WHERE "
-                + requireAllowedColumn(metadata.idColumn()) + " IN (" + String.join(",", java.util.Collections.nCopies(ids.size(), "?")) + ")";
-        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(sql)) {
-            statement.setQueryTimeout(queryTimeoutSeconds); statement.setMaxRows(ids.size() + 1);
-            statement.setFetchSize(Math.min(128, ids.size()));
-            int index = 1; for (ID id : ids) dialect.bindParameter(statement, index++, id);
-            var result = new LinkedHashMap<ID, String>();
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    ID id = requested.get(rows.getString(1));
-                    String tenant = rows.getString(2);
-                    if (id == null || result.containsKey(id) || tenant == null || tenant.isBlank() || tenant.length() > 256)
-                        throw new IllegalStateException("Invalid or duplicate source ownership row");
-                    result.put(id, tenant);
+        ArrayList<Object> idList = new ArrayList<>(ids.size());
+        for (ID id : ids) {
+            if (requested.put(Objects.requireNonNull(id).toString(), id) != null)
+                throw new IllegalArgumentException("Ownership identities must be unique");
+            idList.add(id);
+        }
+        String idCol = requireAllowedColumn(metadata.idColumn());
+        String tenantCol = requireAllowedColumn(metadata.tenantFieldName());
+        String sql = null;
+        PgAnyArrayParam pgAny = null;
+        String jsonParam = null;
+        if (ids.size() >= 16) {
+            if (postgresDialect) {
+                pgAny = tryBuildPgAnyArray(idList);
+                if (pgAny != null) {
+                    sql = "SELECT " + idCol + ", " + tenantCol + " FROM " + tableName + " WHERE " + idCol + " = ANY(?)";
+                }
+            } else if (mssqlDialect) {
+                JsonInParam jsonIn = tryBuildJsonInParam(idList, false);
+                if (jsonIn != null) {
+                    jsonParam = jsonIn.json();
+                    sql = "SELECT " + idCol + ", " + tenantCol + " FROM " + tableName + " WHERE " + idCol
+                            + " IN (SELECT CAST([value] AS " + jsonIn.sqlType() + ") FROM OPENJSON(?))";
+                }
+            } else if (oracleDialect) {
+                JsonInParam jsonIn = tryBuildJsonInParam(idList, true);
+                if (jsonIn != null && com.reactor.cachedb.core.codec.Utf8Length.of(jsonIn.json()) <= 4_000) {
+                    jsonParam = jsonIn.json();
+                    sql = "SELECT " + idCol + ", " + tenantCol + " FROM " + tableName + " WHERE " + idCol
+                            + " IN (SELECT v FROM JSON_TABLE(?, '$[*]' COLUMNS (v " + jsonIn.sqlType() + " PATH '$')))";
                 }
             }
-            return java.util.Collections.unmodifiableMap(result);
+        }
+        if (sql == null) {
+            sql = "SELECT " + idCol + ", " + tenantCol + " FROM " + tableName + " WHERE " + idCol
+                    + " IN (" + String.join(",", java.util.Collections.nCopies(ids.size(), "?")) + ")";
+        }
+        try (var connection = dataSource.getConnection()) {
+            java.sql.Array sqlArray = null;
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setQueryTimeout(queryTimeoutSeconds); statement.setMaxRows(ids.size() + 1);
+                statement.setFetchSize(Math.min(128, ids.size()));
+                if (pgAny != null) {
+                    sqlArray = connection.createArrayOf(pgAny.pgTypeName(), pgAny.elements());
+                    statement.setArray(1, sqlArray);
+                } else if (jsonParam != null) {
+                    statement.setString(1, jsonParam);
+                } else {
+                    int index = 1; for (ID id : ids) dialect.bindParameter(statement, index++, id);
+                }
+                var result = new LinkedHashMap<ID, String>();
+                try (var rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        ID id = requested.get(rows.getString(1));
+                        String tenant = rows.getString(2);
+                        if (id == null || result.containsKey(id) || tenant == null || tenant.isBlank() || tenant.length() > 256)
+                            throw new IllegalStateException("Invalid or duplicate source ownership row");
+                        result.put(id, tenant);
+                    }
+                }
+                return java.util.Collections.unmodifiableMap(result);
+            } finally {
+                if (sqlArray != null) {
+                    try { sqlArray.free(); } catch (SQLException | UnsupportedOperationException ignored) { }
+                }
+            }
         } catch (SQLException failure) {
             if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata)) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
             throw new IllegalStateException("Tenant ownership source lookup failed", failure);
@@ -260,11 +311,16 @@ public final class JdbcEntitySourceLoader<T, ID>
             return loadVersionedQuery(QuerySpec.allOf().offsetBy(normalized.offset()).limitTo(boundedLimit(normalized.pageSize()))
                     .orderBy(QuerySort.asc(metadata.idColumn())));
         int pageSize = boundedLimit(normalized.pageSize());
+        int offset = Math.max(0, normalized.offset());
         ArrayList<Object> parameters = new ArrayList<>(3);
         if (deletedColumnSql != null) {
             parameters.add(metadata.deletedMarkerValue());
         }
-        parameters.add(Math.max(0, normalized.offset()));
+        if (offset == 0) {
+            parameters.add(pageSize);
+            return executeVersioned(loadPageFirstNoTenantSql, parameters, pageSize);
+        }
+        parameters.add(offset);
         parameters.add(pageSize);
         return executeVersioned(loadPageNoTenantSql, parameters, pageSize);
     }
@@ -278,18 +334,93 @@ public final class JdbcEntitySourceLoader<T, ID>
             if (descriptor != null) codec.indexQueryValue(filter.column(), filter.value());
         }
         QuerySpec normalized = querySpec == null ? QuerySpec.builder().limit(Math.min(maxRows, 100)).build() : querySpec;
+        // TenantAccess.scoped already enforces and appends the tenant_id = ? predicate when active.
         normalized = com.reactor.cachedb.core.tenant.TenantAccess.scoped(metadata, normalized);
         int limit = boundedLimit(normalized.limit());
+        int offset = Math.max(0, normalized.offset());
         ArrayList<Object> parameters = new ArrayList<>();
         String sql = "SELECT " + selectList()
                 + " FROM " + tableName
                 + " WHERE " + renderNode(normalized.rootGroup(), parameters)
-                + activePredicate(parameters)
+                + deletedOnlyPredicate(parameters)
                 + renderOrderBy(normalized.sorts())
-                + dialect.offsetFetchClause();
-        parameters.add(Math.max(0, normalized.offset()));
+                + (offset == 0 ? dialect.fetchFirstClause() : dialect.offsetFetchClause());
+        if (offset > 0) {
+            parameters.add(offset);
+        }
         parameters.add(limit);
         return executeVersioned(sql, parameters, limit, normalized.queryTimeoutSeconds());
+    }
+
+    private Optional<VersionedEntity<T>> executeSingleVersioned(
+            String sql, List<Object> parameters, String expectedTenant) {
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setQueryTimeout(queryTimeoutSeconds);
+            statement.setFetchSize(1);
+            statement.setMaxRows(1);
+            for (int index = 0; index < parameters.size(); index++) {
+                dialect.bindParameter(statement, index + 1, parameters.get(index));
+            }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                if (!resultSet.next()) {
+                    return Optional.empty();
+                }
+                boolean directRs = codec.directResultSetAccess();
+                CachedLoaderMapping mapping = resolveMapping(resultSet, directRs);
+                if (directRs) {
+                    T entity = codec.fromResultSet(resultSet, mapping.ordinals());
+                    verifyExpectedTenant(expectedTenant, entity);
+                    return Optional.of(new VersionedEntity<>(entity, versionFromResultSet(resultSet, mapping.versionOrdinal())));
+                }
+                RowSchema rowSchema = mapping.rowSchema();
+                Map<String, Object> columns = rowSchema.readRow(resultSet);
+                T entity = codec.fromColumns(columns);
+                verifyExpectedTenant(expectedTenant, entity);
+                return Optional.of(new VersionedEntity<>(entity, versionFromRow(rowSchema, columns)));
+            }
+        } catch (SQLException exception) {
+            if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata))
+                throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
+            throw new IllegalStateException("JDBC source load failed for " + metadata.entityName() + ": "
+                    + exception.getMessage(), exception);
+        } catch (com.reactor.cachedb.core.crypto.CacheEncryptionException safe) {
+            throw new com.reactor.cachedb.core.crypto.CacheEncryptionException(safe.code());
+        } catch (com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException safe) {
+            throw safe;
+        } catch (RuntimeException failure) {
+            if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata))
+                throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
+            throw failure;
+        }
+    }
+
+    private CachedLoaderMapping resolveMapping(ResultSet resultSet, boolean directRs) throws SQLException {
+        ResultSetMetaData md = resultSet.getMetaData();
+        int colCount = md.getColumnCount();
+        CachedLoaderMapping cached = cachedMapping;
+        if (cached != null && cached.columnCount() == colCount) {
+            return cached;
+        }
+        String[] columnLabels = extractColumnLabels(md);
+        int[] ordinals = null;
+        int versionOrdinal = -1;
+        RowSchema rowSchema = null;
+        if (directRs) {
+            ordinals = codec.resolveResultSetOrdinals(columnLabels);
+            versionOrdinal = findVersionOrdinal(columnLabels);
+        } else {
+            rowSchema = RowSchema.of(columnLabels, metadata.versionColumn());
+        }
+        CachedLoaderMapping created = new CachedLoaderMapping(colCount, ordinals, versionOrdinal, rowSchema);
+        cachedMapping = created;
+        return created;
+    }
+
+    private void verifyExpectedTenant(String expectedTenant, T entity) {
+        if (expectedTenant != null && !expectedTenant.equals(metadata.extractTenantId(entity))) {
+            throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(metadata.entityName());
+        }
     }
 
     private List<VersionedEntity<T>> executeVersioned(String sql, List<Object> parameters, int expectedLimit) {
@@ -303,8 +434,11 @@ public final class JdbcEntitySourceLoader<T, ID>
             int queryTimeoutOverrideSeconds
     ) {
         int boundedExpectedLimit = boundedLimit(expectedLimit);
+        String expectedTenant = com.reactor.cachedb.core.tenant.TenantAccess.active(metadata);
         try (Connection connection = dataSource.getConnection()) {
-            boolean streamPg = boundedExpectedLimit > 256 && (postgresDialect || isRealPostgres(connection)) && connection.getAutoCommit();
+            boolean streamPg = boundedExpectedLimit > 2_048
+                    && (postgresDialect || JdbcWriteBehindSupport.isRealPostgres(connection))
+                    && connection.getAutoCommit();
             if (streamPg) {
                 connection.setAutoCommit(false);
             }
@@ -314,7 +448,7 @@ public final class JdbcEntitySourceLoader<T, ID>
                         ? queryTimeoutOverrideSeconds
                         : queryTimeoutSeconds);
                 statement.setFetchSize(streamPg
-                        ? Math.min(256, boundedExpectedLimit)
+                        ? Math.min(1_024, boundedExpectedLimit)
                         : Math.min(boundedExpectedLimit, maxRows));
                 statement.setMaxRows(boundedExpectedLimit);
                 for (int index = 0; index < parameters.size(); index++) {
@@ -341,34 +475,21 @@ public final class JdbcEntitySourceLoader<T, ID>
                                     + " for " + metadata.entityName());
                         }
                         if (!mappingResolved) {
-                            ResultSetMetaData md = resultSet.getMetaData();
-                            int colCount = md.getColumnCount();
-                            CachedLoaderMapping cached = cachedMapping;
-                            if (cached != null && cached.columnCount() == colCount) {
-                                ordinals = cached.ordinals();
-                                versionOrdinal = cached.versionOrdinal();
-                                rowSchema = cached.rowSchema();
-                            } else {
-                                String[] columnLabels = extractColumnLabels(md);
-                                if (directRs) {
-                                    ordinals = codec.resolveResultSetOrdinals(columnLabels);
-                                    versionOrdinal = findVersionOrdinal(columnLabels);
-                                } else {
-                                    rowSchema = RowSchema.of(columnLabels);
-                                }
-                                cachedMapping = new CachedLoaderMapping(colCount, ordinals, versionOrdinal, rowSchema);
-                            }
+                            CachedLoaderMapping mapping = resolveMapping(resultSet, directRs);
+                            ordinals = mapping.ordinals();
+                            versionOrdinal = mapping.versionOrdinal();
+                            rowSchema = mapping.rowSchema();
                             mappingResolved = true;
                         }
                         if (directRs) {
                             T entity = codec.fromResultSet(resultSet, ordinals);
-                            com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, entity);
+                            verifyExpectedTenant(expectedTenant, entity);
                             rows.add(new VersionedEntity<>(entity, versionFromResultSet(resultSet, versionOrdinal)));
                         } else {
                             Map<String, Object> columns = rowSchema.readRow(resultSet);
                             T entity = codec.fromColumns(columns);
-                            com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, entity);
-                            rows.add(new VersionedEntity<>(entity, versionFrom(columns)));
+                            verifyExpectedTenant(expectedTenant, entity);
+                            rows.add(new VersionedEntity<>(entity, versionFromRow(rowSchema, columns)));
                         }
                     }
                     return List.copyOf(rows);
@@ -398,6 +519,33 @@ public final class JdbcEntitySourceLoader<T, ID>
                 throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
             throw failure;
         }
+    }
+
+    private long versionFromRow(RowSchema rowSchema, Map<String, Object> columns) {
+        if (rowSchema != null && rowSchema.versionIndex >= 0 && columns instanceof RowSchema.IndexedRowMap irm) {
+            return parseVersionObject(irm.valueAt(rowSchema.versionIndex));
+        }
+        return versionFrom(columns);
+    }
+
+    private long parseVersionObject(Object value) {
+        if (value == null) {
+            return 1L;
+        }
+        long version;
+        if (value instanceof Number number) {
+            version = number.longValue();
+        } else {
+            try {
+                version = Long.parseLong(String.valueOf(value));
+            } catch (NumberFormatException ignored) {
+                throw invalidVersion(metadata.versionColumn(), value);
+            }
+        }
+        if (version < 0L) {
+            throw invalidVersion(metadata.versionColumn(), value);
+        }
+        return Math.max(1L, version);
     }
 
     private long versionFrom(Map<String, Object> columns) {
@@ -521,24 +669,34 @@ public final class JdbcEntitySourceLoader<T, ID>
         private final String[] labels;
         private final Map<String, Integer> exactIndex;
         private final Map<String, Integer> lowerIndex;
+        final int versionIndex;
 
-        private RowSchema(String[] labels, Map<String, Integer> exactIndex, Map<String, Integer> lowerIndex) {
+        private RowSchema(String[] labels, Map<String, Integer> exactIndex, Map<String, Integer> lowerIndex, int versionIndex) {
             this.labels = labels;
             this.exactIndex = exactIndex;
             this.lowerIndex = lowerIndex;
+            this.versionIndex = versionIndex;
         }
 
         static RowSchema of(String[] labels) {
+            return of(labels, null);
+        }
+
+        static RowSchema of(String[] labels, String versionColumn) {
             var exact = java.util.HashMap.<String, Integer>newHashMap(labels.length);
             var lower = java.util.HashMap.<String, Integer>newHashMap(labels.length);
+            int verIdx = -1;
             for (int i = 0; i < labels.length; i++) {
                 String label = labels[i];
                 if (label != null) {
                     exact.put(label, i);
                     lower.putIfAbsent(label.toLowerCase(java.util.Locale.ROOT), i);
+                    if (verIdx < 0 && versionColumn != null && label.equalsIgnoreCase(versionColumn)) {
+                        verIdx = i;
+                    }
                 }
             }
-            return new RowSchema(labels, exact, lower);
+            return new RowSchema(labels, exact, lower, verIdx);
         }
 
         Map<String, Object> readRow(ResultSet rs) throws SQLException {
@@ -556,6 +714,10 @@ public final class JdbcEntitySourceLoader<T, ID>
             private IndexedRowMap(RowSchema schema, Object[] values) {
                 this.schema = schema;
                 this.values = values;
+            }
+
+            Object valueAt(int idx) {
+                return values[idx];
             }
 
             @Override
@@ -660,11 +822,25 @@ public final class JdbcEntitySourceLoader<T, ID>
             throw new IllegalArgumentException("IN filter for " + metadata.entityName()
                     + " has " + values.size() + " values but maxRows=" + maxRows);
         }
-        if (postgresDialect && values.size() >= 16) {
-            PgAnyArrayParam pgAny = tryBuildPgAnyArray(values);
-            if (pgAny != null) {
-                parameters.add(pgAny);
-                return column + " = ANY(?)";
+        if (values.size() >= 16) {
+            if (postgresDialect) {
+                PgAnyArrayParam pgAny = tryBuildPgAnyArray(values);
+                if (pgAny != null) {
+                    parameters.add(pgAny);
+                    return column + " = ANY(?)";
+                }
+            } else if (mssqlDialect) {
+                JsonInParam jsonIn = tryBuildJsonInParam(values, false);
+                if (jsonIn != null) {
+                    parameters.add(jsonIn.json());
+                    return column + " IN (SELECT CAST([value] AS " + jsonIn.sqlType() + ") FROM OPENJSON(?))";
+                }
+            } else if (oracleDialect) {
+                JsonInParam jsonIn = tryBuildJsonInParam(values, true);
+                if (jsonIn != null && com.reactor.cachedb.core.codec.Utf8Length.of(jsonIn.json()) <= 4_000) {
+                    parameters.add(jsonIn.json());
+                    return column + " IN (SELECT v FROM JSON_TABLE(?, '$[*]' COLUMNS (v " + jsonIn.sqlType() + " PATH '$')))";
+                }
             }
         }
         int chunkSize = Math.max(1, dialect.maxInListExpressions());
@@ -714,35 +890,120 @@ public final class JdbcEntitySourceLoader<T, ID>
         return joiner.toString();
     }
 
-    private static PgAnyArrayParam tryBuildPgAnyArray(List<Object> values) {
+    private record JsonInParam(String sqlType, String json) {}
+
+    private static JsonInParam tryBuildJsonInParam(List<Object> values, boolean oracle) {
         Object first = values.get(0);
         if (first == null) return null;
-        String pgType;
+        String sqlType;
+        boolean numeric;
         Class<?> expectedClass;
         if (first instanceof Long) {
-            pgType = "int8";
+            sqlType = oracle ? "NUMBER(19)" : "BIGINT";
+            numeric = true;
             expectedClass = Long.class;
         } else if (first instanceof Integer) {
-            pgType = "int4";
+            sqlType = oracle ? "NUMBER(10)" : "INT";
+            numeric = true;
             expectedClass = Integer.class;
         } else if (first instanceof String) {
-            pgType = "text";
+            sqlType = oracle ? "VARCHAR2(4000)" : "NVARCHAR(450)";
+            numeric = false;
             expectedClass = String.class;
-        } else if (first instanceof java.util.UUID) {
-            pgType = "uuid";
-            expectedClass = java.util.UUID.class;
         } else {
             return null;
         }
-        Object[] elements = new Object[values.size()];
+        StringBuilder sb = new StringBuilder(values.size() * 16 + 2);
+        sb.append('[');
         for (int i = 0; i < values.size(); i++) {
             Object v = values.get(i);
             if (v == null || v.getClass() != expectedClass) {
                 return null;
             }
-            elements[i] = v;
+            if (i > 0) sb.append(',');
+            if (numeric) {
+                sb.append(v);
+            } else {
+                String s = (String) v;
+                if (!oracle && s.length() > 450) return null;
+                if (oracle && (s.isEmpty() || com.reactor.cachedb.core.codec.Utf8Length.of(s) > 4_000)) return null;
+                appendJsonLiteral(sb, s);
+            }
         }
-        return new PgAnyArrayParam(pgType, elements);
+        sb.append(']');
+        return new JsonInParam(sqlType, sb.toString());
+    }
+
+    private static void appendJsonLiteral(StringBuilder out, String value) {
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+            }
+        }
+        out.append('"');
+    }
+
+    private static PgAnyArrayParam tryBuildPgAnyArray(List<Object> values) {
+        Object first = values.get(0);
+        if (first == null) return null;
+        int n = values.size();
+        if (first instanceof Long) {
+            Long[] elements = new Long[n];
+            for (int i = 0; i < n; i++) {
+                Object v = values.get(i);
+                if (!(v instanceof Long l)) return null;
+                elements[i] = l;
+            }
+            return new PgAnyArrayParam("int8", elements);
+        }
+        if (first instanceof Integer) {
+            Integer[] elements = new Integer[n];
+            for (int i = 0; i < n; i++) {
+                Object v = values.get(i);
+                if (!(v instanceof Integer iv)) return null;
+                elements[i] = iv;
+            }
+            return new PgAnyArrayParam("int4", elements);
+        }
+        if (first instanceof String) {
+            String[] elements = new String[n];
+            for (int i = 0; i < n; i++) {
+                Object v = values.get(i);
+                if (!(v instanceof String s)) return null;
+                elements[i] = s;
+            }
+            return new PgAnyArrayParam("text", elements);
+        }
+        if (first instanceof java.util.UUID) {
+            java.util.UUID[] elements = new java.util.UUID[n];
+            for (int i = 0; i < n; i++) {
+                Object v = values.get(i);
+                if (!(v instanceof java.util.UUID u)) return null;
+                elements[i] = u;
+            }
+            return new PgAnyArrayParam("uuid", elements);
+        }
+        return null;
+    }
+
+    private String deletedOnlyPredicate(List<Object> parameters) {
+        if (deletedColumnSql == null) {
+            return "";
+        }
+        parameters.add(metadata.deletedMarkerValue());
+        return deletedPredicateSql;
     }
 
     private String activePredicate(List<Object> parameters) {

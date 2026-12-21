@@ -45,8 +45,8 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
         String sql = validateReadOnlySql(query.sql());
         int probeLimit = Math.min(10_001, query.maxRows() + 1);
         try (Connection connection = dataSource.getConnection()) {
-            boolean isPg = postgresDialect || isRealPostgres(connection);
-            boolean pgStream = query.maxRows() > 256 && isPg && connection.getAutoCommit();
+            boolean isPg = postgresDialect || JdbcWriteBehindSupport.isRealPostgres(connection);
+            boolean pgStream = query.maxRows() > 2_048 && isPg && connection.getAutoCommit();
             if (pgStream) {
                 connection.setAutoCommit(false);
             }
@@ -62,7 +62,7 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
             }
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setQueryTimeout(query.queryTimeoutSeconds());
-                statement.setFetchSize(pgStream ? Math.min(256, query.maxRows()) : Math.min(query.maxRows(), 1_000));
+                statement.setFetchSize(pgStream ? Math.min(1_024, query.maxRows()) : Math.min(query.maxRows(), 1_000));
                 statement.setMaxRows(probeLimit);
                 for (int index = 0; index < query.parameters().size(); index++) {
                     dialect.bindParameter(statement, index + 1, query.parameters().get(index));

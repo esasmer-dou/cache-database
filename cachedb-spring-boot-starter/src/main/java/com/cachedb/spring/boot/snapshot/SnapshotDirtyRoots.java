@@ -9,12 +9,22 @@ final class SnapshotDirtyRoots {
     long pendingCount() { return redis.commands().scard(keys.get(0)); }
     private static final String MARK = """
             local cap=tonumber(ARGV[2])
-            if redis.call('SCARD',KEYS[1]) > cap or redis.call('SCARD',KEYS[2]) > cap then return -2 end
-            local count=#redis.call('SUNION',KEYS[1],KEYS[2])
-            for i=3,#ARGV do
-              if redis.call('SISMEMBER',KEYS[1],ARGV[i]) == 0 and redis.call('SISMEMBER',KEYS[2],ARGV[i]) == 0 then count=count+1 end
+            local c1=redis.call('SCARD',KEYS[1])
+            local c2=redis.call('SCARD',KEYS[2])
+            if c1 > cap or c2 > cap then return -2 end
+            local incoming=#ARGV-2
+            if c1 + c2 + incoming > cap then
+              local count=(c2 == 0) and c1 or #redis.call('SUNION',KEYS[1],KEYS[2])
+              for s=3,#ARGV,500 do
+                local e=math.min(#ARGV,s+499)
+                local in1=redis.call('SMISMEMBER',KEYS[1],unpack(ARGV,s,e))
+                local in2=(c2 > 0) and redis.call('SMISMEMBER',KEYS[2],unpack(ARGV,s,e)) or nil
+                for k=1,(e-s+1) do
+                  if in1[k] == 0 and (c2 == 0 or in2[k] == 0) then count=count+1 end
+                end
+              end
+              if count > cap then return -1 end
             end
-            if count > cap then return -1 end
             local added=redis.call('SADD',KEYS[1],ARGV[3])
             redis.call('PEXPIRE',KEYS[1],ARGV[1])
             for i=4,#ARGV,500 do added=added+redis.call('SADD',KEYS[1],unpack(ARGV,i,math.min(i+499,#ARGV))) end

@@ -131,6 +131,17 @@ public interface EntityCodec<T> {
         return columnValue(toColumns(entity), columnName);
     }
 
+    /** True when {@link #entityColumnValueAt(Object, int)} provides O(1) ordinal column access. */
+    default boolean ordinalColumnAccess() {
+        return false;
+    }
+
+    /** O(1) ordinal column lookup matching {@code EntityMetadata.columns()} order. */
+    default Object entityColumnValueAt(T entity, int columnIndex) {
+        throw new UnsupportedOperationException(
+                getClass().getName() + " does not support ordinal column access.");
+    }
+
     default boolean directResultSetAccess() {
         return false;
     }

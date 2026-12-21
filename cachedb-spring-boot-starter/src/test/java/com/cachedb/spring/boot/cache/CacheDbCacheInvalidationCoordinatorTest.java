@@ -121,10 +121,10 @@ class CacheDbCacheInvalidationCoordinatorTest {
                 var ticket = coordinator.beforeFetch(partition, HASH, key);
                 assertTrue(partition.admit(ticket, value, "1" + "x".repeat(64), 10000));
             }
-            assertEquals(2, partition.entries.size());
+            assertEquals(2, partition.totalEntries.get());
             var tooLarge = coordinator.beforeFetch(partition, HASH, KEY);
             assertFalse(partition.admit(tooLarge, value, "1" + "x".repeat(4096), 10000));
-            assertTrue(partition.bytes <= 4096);
+            assertTrue(partition.totalBytes.get() <= 4096);
         }
     }
 

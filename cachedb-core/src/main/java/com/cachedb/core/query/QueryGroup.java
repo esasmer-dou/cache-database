@@ -8,11 +8,20 @@ public record QueryGroup(
         List<QueryNode> nodes
 ) implements QueryNode {
 
+    public static final QueryGroup EMPTY_AND = new QueryGroup(QueryGroupOperator.AND, List.of());
+
     public QueryGroup {
         nodes = List.copyOf(nodes);
     }
 
+    public static QueryGroup empty() {
+        return EMPTY_AND;
+    }
+
     public static QueryGroup and(QueryNode... nodes) {
+        if (nodes == null || nodes.length == 0) {
+            return EMPTY_AND;
+        }
         return new QueryGroup(QueryGroupOperator.AND, List.of(nodes));
     }
 

@@ -49,8 +49,39 @@ final class RedisCausalReads {
     }
 
     private static void readGroups(RedisClientOperations redis, Map<Integer, List<Key>> groups, String[] values) {
+        if (groups.isEmpty()) return;
+        if (groups.size() > 1 && redis instanceof JedisClusterOperations clusterOps) {
+            redis.clients.jedis.ClusterPipeline pipeline = clusterOps.commands().pipelined();
+            if (pipeline != null) {
+                try (pipeline) {
+                    var groupList = new ArrayList<List<Key>>(groups.size());
+                    var responses = new ArrayList<redis.clients.jedis.Response<List<String>>>(groups.size());
+                    for (List<Key> group : groups.values()) {
+                        String[] slotKeys = new String[group.size()];
+                        for (int i = 0; i < group.size(); i++) slotKeys[i] = group.get(i).name();
+                        groupList.add(group);
+                        responses.add(pipeline.mget(slotKeys));
+                    }
+                    pipeline.sync();
+                    for (int g = 0; g < groupList.size(); g++) {
+                        List<Key> group = groupList.get(g);
+                        List<String> reply = responses.get(g).get();
+                        if (reply == null || reply.size() != group.size()) {
+                            throw new IllegalStateException("Incomplete causal Redis reply");
+                        }
+                        for (int i = 0; i < group.size(); i++) values[group.get(i).position()] = reply.get(i);
+                    }
+                    return;
+                } catch (RuntimeException failure) {
+                    RedisTopologyChangeSource.failure(redis, failure);
+                    throw failure;
+                }
+            }
+        }
         for (List<Key> group : groups.values()) {
-            var reply = redis.mget(group.stream().map(Key::name).toArray(String[]::new));
+            String[] slotKeys = new String[group.size()];
+            for (int i = 0; i < group.size(); i++) slotKeys[i] = group.get(i).name();
+            var reply = redis.mget(slotKeys);
             if (reply.size() != group.size()) throw new IllegalStateException("Incomplete causal Redis reply");
             for (int i = 0; i < group.size(); i++) values[group.get(i).position()] = reply.get(i);
         }

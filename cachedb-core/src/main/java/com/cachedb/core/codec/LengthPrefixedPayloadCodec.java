@@ -44,6 +44,21 @@ public final class LengthPrefixedPayloadCodec {
         if (value != null) target.append(value);
     }
 
+    /** Appends name and value directly without allocating an intermediate {@code fieldPrefix(name)} String. */
+    public static void appendNamedField(StringBuilder target, String name, String value) {
+        Objects.requireNonNull(target, "target");
+        int nameLen = name == null ? -1 : name.length();
+        int valLen = value == null ? -1 : value.length();
+        long total = (long) target.length()
+                + digitCount(nameLen) + 1 + Math.max(0, nameLen)
+                + digitCount(valLen) + 1 + Math.max(0, valLen);
+        if (total > MAX_PAYLOAD_CHARS) throw new IllegalArgumentException("Payload exceeds character limit");
+        target.append(nameLen).append(':');
+        if (name != null) target.append(name);
+        target.append(valLen).append(':');
+        if (value != null) target.append(value);
+    }
+
     public static void appendLongField(StringBuilder target, String namePrefix, long value) {
         Objects.requireNonNull(target, "target");
         Objects.requireNonNull(namePrefix, "namePrefix");

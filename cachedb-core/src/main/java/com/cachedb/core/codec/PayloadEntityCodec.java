@@ -219,6 +219,10 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
     }
     public boolean directColumnAccess() { return delegate.directColumnAccess(); }
     public Object entityColumnValue(T entity, String column) { return delegate.entityColumnValue(entity, column); }
+    @Override public boolean ordinalColumnAccess() { return delegate.ordinalColumnAccess(); }
+    @Override public Object entityColumnValueAt(T entity, int columnIndex) {
+        return delegate.entityColumnValueAt(entity, columnIndex);
+    }
     public Object columnValue(Map<String, Object> columns, String column) { return delegate.columnValue(columns, column); }
     public Map<String, Object> normalizePatchColumns(Map<String, Object> updates) { return delegate.normalizePatchColumns(updates); }
 }

@@ -26,43 +26,81 @@ public final class WindowCursor {
     private static final String REDIS_LEXICAL_VERSION = "3-redis-score-lex-id";
     private static final String REDIS_LONG_LEXICAL_VERSION = "4-redis-long-lex-id";
     private static final int FINGERPRINT_CACHE_MAX = 1_024;
-    private static final int MAX_POOLED_DIGESTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
+    private static final int VT_POOL_STRIDE_SHIFT = 4;
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
-    private static final java.util.concurrent.atomic.AtomicReference<DigestSlot> DIGEST_POOL =
-            new java.util.concurrent.atomic.AtomicReference<>();
-    private static final java.util.concurrent.atomic.AtomicInteger DIGEST_POOL_SIZE =
-            new java.util.concurrent.atomic.AtomicInteger();
+    private static final ThreadLocal<DigestHolder> PLATFORM_DIGEST = ThreadLocal.withInitial(DigestHolder::new);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<DigestSlot> VT_DIGEST_POOL =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
     private static final java.util.concurrent.ConcurrentHashMap<String, String> CONTRACT_FINGERPRINT_CACHE =
             new java.util.concurrent.ConcurrentHashMap<>(64);
 
     private static final class DigestSlot {
         final MessageDigest digest = initSha256Prototype();
-        DigestSlot next;
+        DigestHolder owner;
+        int vtSlot = -1;
+    }
+
+    private static final class DigestHolder {
+        DigestSlot slot;
+        boolean inUse;
+    }
+
+    private static int vtStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static int vtNextStripe(int slot) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
     }
 
     private static DigestSlot borrowDigest() {
-        while (true) {
-            DigestSlot head = DIGEST_POOL.get();
-            if (head == null) return new DigestSlot();
-            if (DIGEST_POOL.compareAndSet(head, head.next)) {
-                DIGEST_POOL_SIZE.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            DigestHolder holder = PLATFORM_DIGEST.get();
+            if (!holder.inUse) {
+                holder.inUse = true;
+                DigestSlot slot = holder.slot;
+                if (slot == null) {
+                    slot = new DigestSlot();
+                    slot.owner = holder;
+                    holder.slot = slot;
+                }
+                return slot;
             }
         }
+        int stripe = vtStripe();
+        DigestSlot slot = VT_DIGEST_POOL.getOpaque(stripe) != null ? VT_DIGEST_POOL.getAndSet(stripe, null) : null;
+        if (slot != null) {
+            slot.vtSlot = stripe;
+            return slot;
+        }
+        int alt = vtNextStripe(stripe);
+        slot = VT_DIGEST_POOL.getOpaque(alt) != null ? VT_DIGEST_POOL.getAndSet(alt, null) : null;
+        if (slot != null) {
+            slot.vtSlot = alt;
+            return slot;
+        }
+        slot = new DigestSlot();
+        slot.vtSlot = stripe;
+        return slot;
     }
 
     private static void releaseDigest(DigestSlot slot) {
         slot.digest.reset();
-        if (DIGEST_POOL_SIZE.incrementAndGet() <= MAX_POOLED_DIGESTS) {
-            while (true) {
-                DigestSlot head = DIGEST_POOL.get();
-                slot.next = head;
-                if (DIGEST_POOL.compareAndSet(head, slot)) return;
+        DigestHolder owner = slot.owner;
+        if (owner != null) {
+            owner.inUse = false;
+            return;
+        }
+        int stripe = slot.vtSlot;
+        slot.vtSlot = -1;
+        if (stripe >= 0) {
+            if (!VT_DIGEST_POOL.compareAndSet(stripe, null, slot)) {
+                VT_DIGEST_POOL.compareAndSet(vtNextStripe(stripe), null, slot);
             }
-        } else {
-            DIGEST_POOL_SIZE.decrementAndGet();
         }
     }
 
@@ -71,9 +109,12 @@ public final class WindowCursor {
 
     public static String encode(Map<String, ?> values) {
         requireSortValues(values);
-        LinkedHashMap<String, String> encoded = LinkedHashMap.newLinkedHashMap(values.size());
-        values.forEach((key, value) -> encoded.put(requireKey(key), encodeValue(value)));
-        return encodePayload(encoded);
+        StringBuilder sb = new StringBuilder(values.size() * 28 + 16);
+        for (Map.Entry<String, ?> entry : values.entrySet()) {
+            String key = requireKey(entry.getKey());
+            LengthPrefixedPayloadCodec.appendNamedField(sb, key, encodeValue(entry.getValue()));
+        }
+        return encodeRawPayload(sb.toString());
     }
 
     public static String encode(Map<String, ?> values, String contract) {
@@ -98,27 +139,17 @@ public final class WindowCursor {
         if (contractFingerprint == null || contractFingerprint.isBlank()) {
             throw new IllegalArgumentException("cursor contract fingerprint must not be blank");
         }
-        LinkedHashMap<String, String> encoded = LinkedHashMap.newLinkedHashMap(values.size() + 2);
-        encoded.put(VERSION_KEY, CONTRACT_VERSION);
-        encoded.put(CONTRACT_KEY, contractFingerprint);
-        values.forEach((key, value) -> {
-            String normalizedKey = requireKey(key);
+        StringBuilder sb = new StringBuilder(96 + values.size() * 28);
+        LengthPrefixedPayloadCodec.appendField(sb, VERSION_PREFIX, CONTRACT_VERSION);
+        LengthPrefixedPayloadCodec.appendField(sb, CONTRACT_PREFIX, contractFingerprint);
+        for (Map.Entry<String, ?> entry : values.entrySet()) {
+            String normalizedKey = requireKey(entry.getKey());
             if (VERSION_KEY.equals(normalizedKey) || CONTRACT_KEY.equals(normalizedKey)) {
                 throw new IllegalArgumentException("Cursor sort field uses a reserved CacheDB name: " + normalizedKey);
             }
-            encoded.put(normalizedKey, encodeValue(value));
-        });
-        return encodePayload(encoded);
-    }
-
-    private static String encodePayload(Map<String, String> encoded) {
-        String token = URL_ENCODER.encodeToString(
-                LengthPrefixedPayloadCodec.encode(encoded).getBytes(StandardCharsets.UTF_8)
-        );
-        if (token.length() > MAX_TOKEN_LENGTH) {
-            throw new IllegalArgumentException("cursor exceeds " + MAX_TOKEN_LENGTH + " characters");
+            LengthPrefixedPayloadCodec.appendNamedField(sb, normalizedKey, encodeValue(entry.getValue()));
         }
-        return token;
+        return encodeRawPayload(sb.toString());
     }
 
     public static Map<String, Object> decode(String token) {
@@ -156,34 +187,56 @@ public final class WindowCursor {
                     throw new IllegalArgumentException("Invalid Redis cursor UTF-8", invalid);
                 }
             } else payload = new String(bytes, StandardCharsets.UTF_8);
-            LinkedHashMap<String, Object> decoded = new LinkedHashMap<>();
-            Map<String, String> fields;
-            if (REDIS_LONG_LEXICAL_VERSION.equals(expectedVersion)) {
-                fields = new LinkedHashMap<>();
-                var cursor = LengthPrefixedPayloadCodec.cursor(payload);
-                while (cursor.next()) {
+            LinkedHashMap<String, Object> decoded = LinkedHashMap.newLinkedHashMap(4);
+            String version = null;
+            String actualFingerprint = null;
+            boolean strictDup = REDIS_LONG_LEXICAL_VERSION.equals(expectedVersion);
+            boolean contractVerified = !requireContract;
+            java.util.ArrayList<String> deferredKeys = null;
+            java.util.ArrayList<String> deferredValues = null;
+            var cursor = LengthPrefixedPayloadCodec.cursor(payload);
+            while (cursor.next()) {
+                if (cursor.nameEquals(VERSION_KEY)) {
+                    if (strictDup && version != null) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    version = cursor.value();
+                    if (requireContract && !contractVerified && actualFingerprint != null) {
+                        verifyContract(expectedVersion, version, expectedFingerprint, actualFingerprint);
+                        contractVerified = true;
+                    }
+                } else if (cursor.nameEquals(CONTRACT_KEY)) {
+                    if (strictDup && actualFingerprint != null) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    actualFingerprint = cursor.value();
+                    if (requireContract && !contractVerified && version != null) {
+                        verifyContract(expectedVersion, version, expectedFingerprint, actualFingerprint);
+                        contractVerified = true;
+                    }
+                } else if (contractVerified) {
                     String key = cursor.name();
-                    if (fields.containsKey(key)) throw new IllegalArgumentException("Duplicate Long cursor field");
-                    fields.put(key, cursor.value());
+                    String rawVal = cursor.value();
+                    if (strictDup && decoded.containsKey(key)) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    decoded.put(requireKey(key), decodeValue(rawVal));
+                } else {
+                    if (deferredKeys == null) {
+                        deferredKeys = new java.util.ArrayList<>(4);
+                        deferredValues = new java.util.ArrayList<>(4);
+                    }
+                    deferredKeys.add(cursor.name());
+                    deferredValues.add(cursor.value());
                 }
-            } else fields = LengthPrefixedPayloadCodec.decode(payload);
-            String version = fields.get(VERSION_KEY);
-            String actualFingerprint = fields.get(CONTRACT_KEY);
-            boolean contractPresent = version != null || actualFingerprint != null;
-            if (requireContract && (!expectedVersion.equals(version) || actualFingerprint == null)) {
-                throw new CursorContractMismatchException(expectedFingerprint, actualFingerprint);
             }
-            if (contractPresent && (!expectedVersion.equals(version) || actualFingerprint == null)) {
+            boolean contractPresent = version != null || actualFingerprint != null;
+            if (requireContract) {
+                verifyContract(expectedVersion, version, expectedFingerprint, actualFingerprint);
+            } else if (contractPresent && (!expectedVersion.equals(version) || actualFingerprint == null)) {
                 throw new IllegalArgumentException("Unsupported CacheDB cursor contract format");
             }
-            if (requireContract && !constantTimeEquals(expectedFingerprint, actualFingerprint)) {
-                throw new CursorContractMismatchException(expectedFingerprint, actualFingerprint);
-            }
-            fields.forEach((key, value) -> {
-                if (!VERSION_KEY.equals(key) && !CONTRACT_KEY.equals(key)) {
-                    decoded.put(requireKey(key), decodeValue(value));
+            if (deferredKeys != null) {
+                for (int i = 0; i < deferredKeys.size(); i++) {
+                    String key = deferredKeys.get(i);
+                    if (strictDup && decoded.containsKey(key)) throw new IllegalArgumentException("Duplicate Long cursor field");
+                    decoded.put(requireKey(key), decodeValue(deferredValues.get(i)));
                 }
-            });
+            }
             if (decoded.isEmpty() || decoded.size() > MAX_SORT_VALUES) {
                 throw new IllegalArgumentException("cursor has an invalid number of values");
             }
@@ -192,6 +245,16 @@ public final class WindowCursor {
             throw failure;
         } catch (IllegalArgumentException failure) {
             throw new IllegalArgumentException("Invalid CacheDB cursor", failure);
+        }
+    }
+
+    private static void verifyContract(
+            String expectedVersion, String actualVersion, String expectedFingerprint, String actualFingerprint) {
+        if (!expectedVersion.equals(actualVersion) || actualFingerprint == null) {
+            throw new CursorContractMismatchException(expectedFingerprint, actualFingerprint);
+        }
+        if (!constantTimeEquals(expectedFingerprint, actualFingerprint)) {
+            throw new CursorContractMismatchException(expectedFingerprint, actualFingerprint);
         }
     }
 

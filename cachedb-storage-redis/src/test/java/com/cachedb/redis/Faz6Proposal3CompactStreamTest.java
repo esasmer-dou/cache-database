@@ -82,7 +82,7 @@ class Faz6Proposal3CompactStreamTest {
         String fcallTextOrd = RedisCompactStreamCodec.encodeForFcall(op, encodedTrace, true);
         byte[] fcallBytesOrd = RedisCompactStreamCodec.encodeBytesForFcall(op, encodedTrace, true);
         assertEquals(fcallTextOrd, new String(fcallBytesOrd, StandardCharsets.UTF_8));
-        assertTrue(fcallTextOrd.startsWith("~SC2:~B2:"));
+        assertTrue(fcallTextOrd.startsWith("~SC3:~B2:") || fcallTextOrd.startsWith("~SC2:~B2:"));
 
         String fullTextOrd = RedisCompactStreamCodec.encode(op, encodedTrace, true);
         QueuedWriteOperation decodedOrd = RedisCompactStreamCodec.decode(

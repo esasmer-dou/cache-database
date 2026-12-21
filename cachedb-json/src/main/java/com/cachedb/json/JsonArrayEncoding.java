@@ -10,44 +10,86 @@ import java.util.Objects;
 
 /** Kept off the decode-only initialization path. One UTF-8 encoder is shared across roots. */
 final class JsonArrayEncoding {
-    private static final int MAX_POOLED_SLOTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
+    private static final int VT_POOL_STRIDE_SHIFT = 4;
     private static final int MAX_RETAINED_CAPACITY = 16_384;
-    private static final java.util.concurrent.atomic.AtomicReference<SingleEncodeSlot> SLOT_POOL =
-            new java.util.concurrent.atomic.AtomicReference<>();
-    private static final java.util.concurrent.atomic.AtomicInteger SLOT_COUNT =
-            new java.util.concurrent.atomic.AtomicInteger();
+    private static final ThreadLocal<EncodeHolder> PLATFORM_SLOTS = ThreadLocal.withInitial(EncodeHolder::new);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<SingleEncodeSlot> VT_SLOT_POOL =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+
+    private static final class EncodeHolder {
+        SingleEncodeSlot slot;
+        boolean inUse;
+    }
 
     private static final class SingleEncodeSlot {
-        final BoundedStringBuilderWriter bounded = new BoundedStringBuilderWriter(0, true);
+        final StringBuilder sb = new StringBuilder(256);
         JsonTokenWriter tokenWriter;
-        SingleEncodeSlot next;
+        EncodeHolder owner;
+        int vtSlot = -1;
+    }
+
+    private static int vtStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static int vtNextStripe(int slot) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
     }
 
     private static SingleEncodeSlot borrowSlot() {
-        while (true) {
-            SingleEncodeSlot head = SLOT_POOL.get();
-            if (head == null) return new SingleEncodeSlot();
-            if (SLOT_POOL.compareAndSet(head, head.next)) {
-                SLOT_COUNT.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            EncodeHolder holder = PLATFORM_SLOTS.get();
+            if (!holder.inUse) {
+                holder.inUse = true;
+                SingleEncodeSlot slot = holder.slot;
+                if (slot == null) {
+                    slot = new SingleEncodeSlot();
+                    slot.owner = holder;
+                    holder.slot = slot;
+                }
+                return slot;
             }
         }
+        int stripe = vtStripe();
+        SingleEncodeSlot slot = VT_SLOT_POOL.getOpaque(stripe) != null ? VT_SLOT_POOL.getAndSet(stripe, null) : null;
+        if (slot != null) {
+            slot.vtSlot = stripe;
+            return slot;
+        }
+        int alt = vtNextStripe(stripe);
+        slot = VT_SLOT_POOL.getOpaque(alt) != null ? VT_SLOT_POOL.getAndSet(alt, null) : null;
+        if (slot != null) {
+            slot.vtSlot = alt;
+            return slot;
+        }
+        slot = new SingleEncodeSlot();
+        slot.vtSlot = stripe;
+        return slot;
     }
 
     private static void releaseSlot(SingleEncodeSlot slot) {
-        if (slot.bounded.sb.capacity() > MAX_RETAINED_CAPACITY) {
+        boolean oversized = slot.sb.capacity() > MAX_RETAINED_CAPACITY;
+        EncodeHolder owner = slot.owner;
+        if (owner != null) {
+            if (oversized) {
+                owner.slot = null;
+            } else {
+                slot.sb.setLength(0);
+            }
+            owner.inUse = false;
             return;
         }
-        slot.bounded.reset(0);
-        if (SLOT_COUNT.incrementAndGet() <= MAX_POOLED_SLOTS) {
-            while (true) {
-                SingleEncodeSlot head = SLOT_POOL.get();
-                slot.next = head;
-                if (SLOT_POOL.compareAndSet(head, slot)) return;
-            }
-        } else {
-            SLOT_COUNT.decrementAndGet();
+        int stripe = slot.vtSlot;
+        slot.vtSlot = -1;
+        if (oversized || stripe < 0) {
+            return;
+        }
+        slot.sb.setLength(0);
+        if (!VT_SLOT_POOL.compareAndSet(stripe, null, slot)) {
+            VT_SLOT_POOL.compareAndSet(vtNextStripe(stripe), null, slot);
         }
     }
 
@@ -57,13 +99,13 @@ final class JsonArrayEncoding {
             throws IOException {
         Objects.requireNonNull(value, "value");
         if (codec instanceof GeneratedJsonWriter<?> direct) {
-            // JsonTokenWriter already validates every Unicode surrogate before writing.
+            // JsonTokenWriter already validates every Unicode surrogate and appends directly to StringBuilder.
             SingleEncodeSlot slot = borrowSlot();
             try {
-                slot.bounded.reset(limits.maxDocumentChars());
+                slot.sb.setLength(0);
                 JsonTokenWriter writer = slot.tokenWriter;
                 if (writer == null || !writer.usesLimits(limits)) {
-                    writer = new JsonTokenWriter(slot.bounded, limits);
+                    writer = new JsonTokenWriter(slot.sb, limits);
                     slot.tokenWriter = writer;
                 } else {
                     writer.reset();
@@ -72,7 +114,7 @@ final class JsonArrayEncoding {
                 GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
                 generated.writeValue(writer, value, limits);
                 writer.close();
-                return slot.bounded.finishString();
+                return slot.sb.toString();
             } finally {
                 releaseSlot(slot);
             }

@@ -158,17 +158,50 @@ public final class MssqlDatabaseDialect implements JdbcDatabaseDialect {
         if (idAlias == null || verAlias == null || updateSet.length() == 0) {
             return null;
         }
-        return "DECLARE @src TABLE (" + tableCols + "); "
+        return "SET NOCOUNT ON; "
+                + "DECLARE @src TABLE (" + tableCols + "); "
+                + "DECLARE @n INT; "
                 + "INSERT INTO @src SELECT * FROM OPENJSON(?) WITH (" + jsonCols + "); "
+                + "SET @n = @@ROWCOUNT; "
                 + "UPDATE t SET " + updateSet
                 + " FROM " + operation.tableName() + " AS t WITH (UPDLOCK, HOLDLOCK)"
                 + " INNER JOIN @src AS s ON t." + idCol + " = s." + idAlias
                 + " WHERE t." + verCol + " IS NULL OR t." + verCol + " <= s." + verAlias + "; "
+                + "IF @@ROWCOUNT < @n "
                 + "INSERT INTO " + operation.tableName() + " (" + insertCols + ")"
                 + " SELECT " + insertSelect + " FROM @src AS s"
                 + " WHERE NOT EXISTS ("
                 + "SELECT 1 FROM " + operation.tableName() + " AS t WITH (UPDLOCK, HOLDLOCK)"
                 + " WHERE t." + idCol + " = s." + idAlias + ");";
+    }
+
+    /** 1-RTT set-based OPENJSON bulk PATCH preserving version-guarded idempotency. */
+    String patchOpenJsonSql(
+            String tableName,
+            String idCol,
+            String verCol,
+            List<String> changeCols,
+            String[] changeSqlTypes,
+            String idSqlType) {
+        if (changeCols.isEmpty() || verCol == null || idSqlType == null) {
+            return null;
+        }
+        String effectiveIdType = "NVARCHAR(MAX)".equals(idSqlType) ? "NVARCHAR(450)" : idSqlType;
+        StringJoiner jsonCols = new StringJoiner(", ");
+        jsonCols.add("id " + effectiveIdType + " '$.id'");
+        jsonCols.add("v BIGINT '$.v'");
+        StringJoiner setClause = new StringJoiner(", ");
+        for (int i = 0; i < changeCols.size(); i++) {
+            String alias = "c" + i;
+            jsonCols.add(alias + " " + changeSqlTypes[i] + " '$." + alias + "'");
+            setClause.add("t." + changeCols.get(i) + " = s." + alias);
+        }
+        setClause.add("t." + verCol + " = s.v");
+        return "UPDATE t SET " + setClause
+                + " FROM " + tableName + " AS t WITH (UPDLOCK, HOLDLOCK)"
+                + " INNER JOIN OPENJSON(?) WITH (" + jsonCols + ") AS s"
+                + " ON t." + idCol + " = s.id"
+                + " WHERE t." + verCol + " IS NULL OR t." + verCol + " <= s.v";
     }
 
     @Override

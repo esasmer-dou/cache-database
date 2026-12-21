@@ -26,8 +26,11 @@ public final class RedisRecoveryStreams {
             DeadLetterRecoveryConfig config,
             Map<String, String> fields) {
         requireLegacyFields(fields);
-        jedis.commands().xadd(config.reconciliationStreamKey(), XAddParams.xAddParams(), fields);
-        trimIfConfigured(jedis, config.reconciliationStreamKey(), config.reconciliationMaxLength());
+        XAddParams params = XAddParams.xAddParams();
+        if (config.reconciliationMaxLength() > 0) {
+            params.maxLen(config.reconciliationMaxLength()).approximateTrimming();
+        }
+        jedis.commands().xadd(config.reconciliationStreamKey(), params, fields);
     }
 
     /** Reconciliation is a producer too: preserve and atomically fence every original pair. */
@@ -92,8 +95,11 @@ public final class RedisRecoveryStreams {
         archiveFields.put("status", status);
         archiveFields.put("archivedAt", Instant.now().toString());
         archiveFields.put("note", note == null ? "" : note);
-        jedis.commands().xadd(config.archiveStreamKey(), XAddParams.xAddParams(), archiveFields);
-        trimIfConfigured(jedis, config.archiveStreamKey(), config.archiveMaxLength());
+        XAddParams params = XAddParams.xAddParams();
+        if (config.archiveMaxLength() > 0) {
+            params.maxLen(config.archiveMaxLength()).approximateTrimming();
+        }
+        jedis.commands().xadd(config.archiveStreamKey(), params, archiveFields);
     }
 
     public static void trimDeadLetter(

@@ -48,6 +48,21 @@ public final class RedisHotSetManager {
             return evicted
             """;
 
+    private static final String RECORD_ACCESS_BATCH_SHA1 = RedisScriptCache.sha1Hex(RECORD_ACCESS_BATCH_SCRIPT);
+    private static final String RECORD_ACCESS_SHA1 = RedisScriptCache.sha1Hex(RECORD_ACCESS_SCRIPT);
+
+    static final class PipelinedAccessHandle {
+        static final PipelinedAccessHandle HANDLED_NO_RESPONSE = new PipelinedAccessHandle(null, true);
+        static final PipelinedAccessHandle NOT_HANDLED = new PipelinedAccessHandle(null, false);
+        final redis.clients.jedis.Response<Object> response;
+        final boolean executed;
+
+        PipelinedAccessHandle(redis.clients.jedis.Response<Object> response, boolean executed) {
+            this.response = response;
+            this.executed = executed;
+        }
+    }
+
     private final RedisClientOperations jedis;
     private final RedisKeyStrategy keyStrategy;
 
@@ -122,11 +137,85 @@ public final class RedisHotSetManager {
     }
 
     /**
-     * Appends hot-set touch command directly to an existing write pipeline when no LRU eviction
-     * script is required, eliminating an extra network round trip on write paths.
-     *
-     * @return {@code true} if the hot-set update was handled (or disabled); {@code false} if LRU eviction Lua is required.
+     * Appends hot-set touch (direct {@code ZADD} or pipelined {@code EVALSHA}/{@code EVAL} when LRU
+     * eviction is active) directly to an existing write pipeline, eliminating the 3rd write RTT even
+     * under {@link CachePolicy#defaults()}.
      */
+    <ID> PipelinedAccessHandle appendAccessBatchToPipelineHandle(
+            redis.clients.jedis.AbstractPipeline pipeline,
+            String namespace,
+            java.util.Collection<ID> ids,
+            CachePolicy policy) {
+        if (ids == null || ids.isEmpty() || policy.hotEntityLimit() == CachePolicy.DISABLED) {
+            return PipelinedAccessHandle.HANDLED_NO_RESPONSE;
+        }
+        if (ids.size() > MAX_BATCH_IDS) {
+            throw new IllegalArgumentException("At most 10000 hot-set IDs");
+        }
+        boolean evict = policy.lruEvictionEnabled() && policy.hotEntityLimit() > 0;
+        long now = System.currentTimeMillis();
+        String hotKey = keyStrategy.hotSetKey(namespace);
+        if (!evict) {
+            double score = (double) now;
+            if (ids.size() == 1) {
+                ID id = ids.iterator().next();
+                String value = String.valueOf(java.util.Objects.requireNonNull(id, "id"));
+                if (value.isBlank() || value.length() > 1024) {
+                    throw new IllegalArgumentException("Invalid hot-set ID");
+                }
+                pipeline.zadd(hotKey, score, value);
+                return PipelinedAccessHandle.HANDLED_NO_RESPONSE;
+            }
+            java.util.Map<String, Double> scores = java.util.LinkedHashMap.newLinkedHashMap(ids.size());
+            Double boxed = score;
+            for (ID id : ids) {
+                String value = String.valueOf(java.util.Objects.requireNonNull(id, "id"));
+                if (value.isBlank() || value.length() > 1024) {
+                    throw new IllegalArgumentException("Invalid hot-set ID");
+                }
+                scores.put(value, boxed);
+            }
+            pipeline.zadd(hotKey, scores);
+            return PipelinedAccessHandle.HANDLED_NO_RESPONSE;
+        }
+        boolean useEvalsha = RedisScriptCache.supportsEvalsha(jedis.commands());
+        if (ids.size() == 1) {
+            ID id = ids.iterator().next();
+            String value = String.valueOf(java.util.Objects.requireNonNull(id, "id"));
+            if (value.isBlank() || value.length() > 1024) {
+                throw new IllegalArgumentException("Invalid hot-set ID");
+            }
+            List<String> keys = List.of(hotKey);
+            List<String> args = List.of(
+                    Long.toString(now),
+                    value,
+                    Integer.toString(policy.hotEntityLimit()),
+                    "1");
+            redis.clients.jedis.Response<Object> resp = useEvalsha
+                    ? pipeline.evalsha(RECORD_ACCESS_SHA1, keys, args)
+                    : pipeline.eval(RECORD_ACCESS_SCRIPT, keys, args);
+            return new PipelinedAccessHandle(resp, true);
+        }
+        java.util.Set<String> unique = java.util.LinkedHashSet.newLinkedHashSet(ids.size());
+        for (ID id : ids) {
+            String value = String.valueOf(java.util.Objects.requireNonNull(id, "id"));
+            if (value.isBlank() || value.length() > 1024) {
+                throw new IllegalArgumentException("Invalid hot-set ID");
+            }
+            unique.add(value);
+        }
+        var arguments = new java.util.ArrayList<String>(unique.size() + 3);
+        arguments.add(Long.toString(now));
+        arguments.add(Integer.toString(policy.hotEntityLimit()));
+        arguments.add("1");
+        arguments.addAll(unique);
+        List<String> keys = List.of(hotKey);
+        redis.clients.jedis.Response<Object> resp = useEvalsha
+                ? pipeline.evalsha(RECORD_ACCESS_BATCH_SHA1, keys, arguments)
+                : pipeline.eval(RECORD_ACCESS_BATCH_SCRIPT, keys, arguments);
+        return new PipelinedAccessHandle(resp, true);
+    }
+
     <ID> boolean appendAccessBatchToPipeline(
             redis.clients.jedis.AbstractPipeline pipeline,
             String namespace,
@@ -138,31 +227,14 @@ public final class RedisHotSetManager {
         if (policy.lruEvictionEnabled() && policy.hotEntityLimit() > 0) {
             return false;
         }
-        if (ids.size() > MAX_BATCH_IDS) {
-            throw new IllegalArgumentException("At most 10000 hot-set IDs");
+        return appendAccessBatchToPipelineHandle(pipeline, namespace, ids, policy).executed;
+    }
+
+    static List<String> parseEvicted(Object result) {
+        if (!(result instanceof List<?> values) || values.isEmpty()) {
+            return List.of();
         }
-        double score = (double) System.currentTimeMillis();
-        String hotKey = keyStrategy.hotSetKey(namespace);
-        if (ids.size() == 1) {
-            ID id = ids.iterator().next();
-            String value = String.valueOf(java.util.Objects.requireNonNull(id, "id"));
-            if (value.isBlank() || value.length() > 1024) {
-                throw new IllegalArgumentException("Invalid hot-set ID");
-            }
-            pipeline.zadd(hotKey, score, value);
-            return true;
-        }
-        java.util.Map<String, Double> scores = java.util.LinkedHashMap.newLinkedHashMap(ids.size());
-        Double boxed = score;
-        for (ID id : ids) {
-            String value = String.valueOf(java.util.Objects.requireNonNull(id, "id"));
-            if (value.isBlank() || value.length() > 1024) {
-                throw new IllegalArgumentException("Invalid hot-set ID");
-            }
-            scores.put(value, boxed);
-        }
-        pipeline.zadd(hotKey, scores);
-        return true;
+        return toStringList(values);
     }
 
     private static List<String> toStringList(List<?> values) {

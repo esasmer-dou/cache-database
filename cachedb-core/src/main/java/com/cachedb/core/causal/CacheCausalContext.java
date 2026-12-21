@@ -93,7 +93,12 @@ public final class CacheCausalContext {
 
     public static String encodeToken() {
         Scope scope = CURRENT.get();
-        return scope == null || scope.values.isEmpty() ? "" : encode(scope.values);
+        if (scope == null || scope.values.isEmpty()) return "";
+        String cached = scope.encodedToken;
+        if (cached != null) return cached;
+        String encoded = encode(scope.values);
+        scope.encodedToken = encoded;
+        return encoded;
     }
 
     private static LinkedHashMap<Key, Long> currentValues() {
@@ -104,23 +109,57 @@ public final class CacheCausalContext {
     private static Scope bindEmpty() {
         Scope previous = CURRENT.get();
         if (previous != null && previous.depth >= 64) throw new IllegalStateException("Causal scope nesting exceeds 64");
-        Scope scope = new Scope(EMPTY_VALUES, previous);
+        Scope scope = new Scope(EMPTY_VALUES, previous, "");
         CURRENT.set(scope);
         return scope;
     }
 
-    private static Scope bindValidated(Map<Key, Long> values, boolean validateTokenLength) {
-        if (values.isEmpty()) return bindEmpty();
-        if (values.size() > MAX_ENTRIES) throw new IllegalArgumentException("Too many causal entries");
-        if (validateTokenLength) encode(values);
+    private static Scope bindValidated(LinkedHashMap<Key, Long> ownedValues, boolean validateTokenLength) {
+        if (ownedValues.isEmpty()) return bindEmpty();
+        if (ownedValues.size() > MAX_ENTRIES) throw new IllegalArgumentException("Too many causal entries");
+        String encoded = validateTokenLength ? encode(ownedValues) : null;
         Scope previous = CURRENT.get();
         if (previous != null && previous.depth >= 64) throw new IllegalStateException("Causal scope nesting exceeds 64");
-        Scope scope = new Scope(Collections.unmodifiableMap(new LinkedHashMap<>(values)), previous);
+        Scope scope = new Scope(Collections.unmodifiableMap(ownedValues), previous, encoded);
         CURRENT.set(scope);
         return scope;
     }
 
-    private static Map<Key, Long> captureSnapshot() {
+    /** Immutable snapshot of the current causal requirements for flat async context capture. */
+    public static final class Snapshot {
+        public static final Snapshot EMPTY = new Snapshot(EMPTY_VALUES, "");
+        private final Map<Key, Long> values;
+        private final String encodedToken;
+
+        private Snapshot(Map<Key, Long> values, String encodedToken) {
+            this.values = values;
+            this.encodedToken = encodedToken;
+        }
+
+        public boolean isEmpty() {
+            return values.isEmpty();
+        }
+    }
+
+    public static Snapshot captureSnapshot() {
+        Scope scope = CURRENT.get();
+        if (scope == null || scope.values.isEmpty()) return Snapshot.EMPTY;
+        return new Snapshot(scope.values, scope.encodedToken);
+    }
+
+    /** Restores a captured snapshot, returning {@code null} when both captured and ambient scopes are empty. */
+    public static Scope restoreSnapshot(Snapshot snapshot) {
+        if (snapshot == null || snapshot.values.isEmpty()) {
+            return CURRENT.get() == null ? null : bindEmpty();
+        }
+        Scope previous = CURRENT.get();
+        if (previous != null && previous.depth >= 64) throw new IllegalStateException("Causal scope nesting exceeds 64");
+        Scope scope = new Scope(snapshot.values, previous, snapshot.encodedToken);
+        CURRENT.set(scope);
+        return scope;
+    }
+
+    private static Map<Key, Long> captureValues() {
         Scope scope = CURRENT.get();
         if (scope == null || scope.values.isEmpty()) return EMPTY_VALUES;
         return scope.values;
@@ -129,7 +168,7 @@ public final class CacheCausalContext {
     /** Captures bounded immutable requirements; an empty capture masks the worker's scope too. */
     public static Runnable wrap(Runnable task) {
         Objects.requireNonNull(task, "task");
-        Map<Key, Long> captured = captureSnapshot();
+        Map<Key, Long> captured = captureValues();
         if (captured.isEmpty()) {
             return () -> {
                 if (CURRENT.get() == null) {
@@ -144,7 +183,7 @@ public final class CacheCausalContext {
         return () -> {
             Scope previous = CURRENT.get();
             if (previous != null && previous.depth >= 64) throw new IllegalStateException("Causal scope nesting exceeds 64");
-            Scope scope = new Scope(captured, previous);
+            Scope scope = new Scope(captured, previous, null);
             CURRENT.set(scope);
             try { task.run(); } finally { restore(scope); }
         };
@@ -152,7 +191,7 @@ public final class CacheCausalContext {
 
     public static <V> java.util.concurrent.Callable<V> wrap(java.util.concurrent.Callable<V> task) {
         Objects.requireNonNull(task, "task");
-        Map<Key, Long> captured = captureSnapshot();
+        Map<Key, Long> captured = captureValues();
         if (captured.isEmpty()) {
             return () -> {
                 if (CURRENT.get() == null) {
@@ -165,7 +204,7 @@ public final class CacheCausalContext {
         return () -> {
             Scope previous = CURRENT.get();
             if (previous != null && previous.depth >= 64) throw new IllegalStateException("Causal scope nesting exceeds 64");
-            Scope scope = new Scope(captured, previous);
+            Scope scope = new Scope(captured, previous, null);
             CURRENT.set(scope);
             try { return task.call(); } finally { restore(scope); }
         };
@@ -173,7 +212,7 @@ public final class CacheCausalContext {
 
     public static <V> java.util.function.Supplier<V> wrap(java.util.function.Supplier<V> task) {
         Objects.requireNonNull(task, "task");
-        Map<Key, Long> captured = captureSnapshot();
+        Map<Key, Long> captured = captureValues();
         if (captured.isEmpty()) {
             return () -> {
                 if (CURRENT.get() == null) {
@@ -186,7 +225,7 @@ public final class CacheCausalContext {
         return () -> {
             Scope previous = CURRENT.get();
             if (previous != null && previous.depth >= 64) throw new IllegalStateException("Causal scope nesting exceeds 64");
-            Scope scope = new Scope(captured, previous);
+            Scope scope = new Scope(captured, previous, null);
             CURRENT.set(scope);
             try { return task.get(); } finally { restore(scope); }
         };
@@ -195,6 +234,15 @@ public final class CacheCausalContext {
     private static void restore(Scope scope) {
         scope.closed = true;
         if (scope.previous == null) CURRENT.remove(); else CURRENT.set(scope.previous);
+    }
+
+    /** Restores a captured async scope unconditionally, scrubbing any leaked inner scopes. */
+    public static void restoreForce(Scope scope) {
+        if (scope != null) {
+            restore(scope);
+        } else if (CURRENT.get() != null) {
+            CURRENT.remove();
+        }
     }
 
     private static String encode(Map<Key, Long> values) {
@@ -222,20 +270,38 @@ public final class CacheCausalContext {
     }
 
     private static String decodeSlice(String value, int start, int end) {
-        var bytes = new java.io.ByteArrayOutputStream(end - start);
+        int len = end - start;
+        boolean special = false;
+        for (int i = start; i < end; i++) {
+            char c = value.charAt(i);
+            if (c > 127) throw new IllegalArgumentException("Causal identities must be URL encoded");
+            if (c == '%' || c == '+') {
+                special = true;
+            }
+        }
+        if (!special) {
+            return value.substring(start, end);
+        }
+        byte[] buf = new byte[len];
+        int pos = 0;
+        boolean nonAscii = false;
         for (int i = start; i < end; i++) {
             char c = value.charAt(i);
             if (c == '%') {
                 if (i + 2 >= end) throw new IllegalArgumentException("Malformed causal encoding");
                 int high = Character.digit(value.charAt(++i), 16), low = Character.digit(value.charAt(++i), 16);
                 if (high < 0 || low < 0) throw new IllegalArgumentException("Malformed causal encoding");
-                bytes.write(high * 16 + low);
+                int b = (high << 4) | low;
+                if (b >= 0x80) nonAscii = true;
+                buf[pos++] = (byte) b;
             } else {
-                if (c > 127) throw new IllegalArgumentException("Causal identities must be URL encoded");
-                bytes.write(c == '+' ? ' ' : c);
+                buf[pos++] = (byte) (c == '+' ? ' ' : c);
             }
         }
-        try { return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString(); }
+        if (!nonAscii) {
+            return new String(buf, 0, pos, StandardCharsets.US_ASCII);
+        }
+        try { return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(buf, 0, pos)).toString(); }
         catch (java.nio.charset.CharacterCodingException invalid) { throw new IllegalArgumentException("Invalid causal UTF-8", invalid); }
     }
 
@@ -244,9 +310,11 @@ public final class CacheCausalContext {
         private final Scope previous;
         private final Thread owner = Thread.currentThread();
         private final int depth;
+        private volatile String encodedToken;
         private boolean closed;
-        private Scope(Map<Key, Long> values, Scope previous) {
+        private Scope(Map<Key, Long> values, Scope previous, String encodedToken) {
             this.values = values; this.previous = previous; depth = previous == null ? 1 : previous.depth + 1;
+            this.encodedToken = encodedToken;
         }
         @Override public void close() {
             if (Thread.currentThread() != owner) throw new IllegalStateException("Causal scope belongs to another thread");

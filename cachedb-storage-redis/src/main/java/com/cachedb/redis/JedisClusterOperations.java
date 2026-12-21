@@ -178,16 +178,16 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
     @Override
     public long delete(String... keys) {
         if (keys.length == 0) return 0L;
+        if (keys.length == 1 || allSameSlot(keys)) {
+            try { return client.del(keys); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+        }
         Map<Integer, List<String>> groups = HashMap.newHashMap(Math.min(keys.length, 64));
         for (var key : keys)
             groups.computeIfAbsent(
                             redis.clients.jedis.util.JedisClusterCRC16.getSlot(key),
                             ignored -> new ArrayList<>())
                     .add(key);
-        if (groups.size() == 1) {
-            try { return client.del(keys); }
-            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
-        }
         ClusterPipeline pipeline = client.pipelined();
         if (pipeline != null) {
             try (pipeline) {
@@ -211,6 +211,10 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
 
     public List<String> mget(String... keys) {
         if (keys.length == 0) return List.of();
+        if (keys.length == 1 || allSameSlot(keys)) {
+            try { return client.mget(keys); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+        }
         List<String> values = new ArrayList<>(Collections.nCopies(keys.length, null));
         Map<Integer, List<Integer>> groups = LinkedHashMap.newLinkedHashMap(Math.min(keys.length, 64));
         for (int i = 0; i < keys.length; i++)
@@ -218,10 +222,6 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
                             redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[i]),
                             s -> new ArrayList<>())
                     .add(i);
-        if (groups.size() == 1) {
-            try { return client.mget(keys); }
-            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
-        }
         ClusterPipeline pipeline = client.pipelined();
         if (pipeline != null) {
             try (pipeline) {
@@ -257,6 +257,10 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
     @Override
     public List<byte[]> mgetBytes(byte[]... keys) {
         if (keys.length == 0) return List.of();
+        if (keys.length == 1 || allSameSlotBytes(keys)) {
+            try { return client.mget(keys); }
+            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
+        }
         List<byte[]> values = new ArrayList<>(Collections.nCopies(keys.length, null));
         Map<Integer, List<Integer>> groups = LinkedHashMap.newLinkedHashMap(Math.min(keys.length, 64));
         for (int i = 0; i < keys.length; i++) {
@@ -264,10 +268,6 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
                             redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[i]),
                             s -> new ArrayList<>())
                     .add(i);
-        }
-        if (groups.size() == 1) {
-            try { return client.mget(keys); }
-            catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
         }
         ClusterPipeline pipeline = client.pipelined();
         if (pipeline != null) {
@@ -301,6 +301,44 @@ public final class JedisClusterOperations implements RedisClientOperations, Redi
             for (int i = 0; i < indices.size(); i++) values.set(indices.get(i), group.get(i));
         }
         return values;
+    }
+
+    static boolean allSameSlot(String[] keys) {
+        if (keys.length <= 1) return true;
+        String first = keys[0];
+        int s = first.indexOf('{');
+        int e = s >= 0 ? first.indexOf('}', s + 1) : -1;
+        if (e > s + 1) {
+            int tagLen = e - s - 1;
+            boolean allMatched = true;
+            for (int i = 1; i < keys.length; i++) {
+                String k = keys[i];
+                int ks = k.indexOf('{');
+                int ke = ks >= 0 ? k.indexOf('}', ks + 1) : -1;
+                if (ke - ks - 1 != tagLen || !first.regionMatches(s + 1, k, ks + 1, tagLen)) {
+                    allMatched = false;
+                    break;
+                }
+            }
+            if (allMatched) return true;
+        }
+        int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(first);
+        for (int i = 1; i < keys.length; i++) {
+            if (redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[i]) != slot) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean allSameSlotBytes(byte[][] keys) {
+        int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[0]);
+        for (int i = 1; i < keys.length; i++) {
+            if (redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys[i]) != slot) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public ScanResult<String> scan(String cursor, ScanParams params) {

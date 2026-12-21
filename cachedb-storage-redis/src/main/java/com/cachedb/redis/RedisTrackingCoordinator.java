@@ -502,6 +502,13 @@ final class RedisTrackingCoordinator implements AutoCloseable {
             }
             return sessions.isEmpty() ? 0 : now + minimum;
         }
+        private static boolean matchesBytesOrString(Object raw, byte[] expectedBytes, String expectedStr) {
+            if (raw instanceof byte[] bytes) {
+                return java.util.Arrays.equals(bytes, expectedBytes);
+            }
+            return expectedStr.equals(raw);
+        }
+
         void stop() { failed.set(true); for (Session session : sessions) session.stop(); }
         void awaitStopped(long until) {
             for (Session session : sessions) {
@@ -628,6 +635,9 @@ final class RedisTrackingCoordinator implements AutoCloseable {
         private void readSubscription() throws InterruptedException {
             Connection connection = subscriber.connection();
             String channel = epoch.tracking ? INVALIDATE : keys.nearInvalidationChannel();
+            byte[] channelBytes = channel.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] messageBytes = "message".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] pongBytes = "pong".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
             requireLive();
             connection.sendCommand(Command.SUBSCRIBE, channel);
             Object reply = connection.getOne();
@@ -664,14 +674,17 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                         throw new IllegalStateException("Subscription heartbeat round exceeded its health budget");
                     if (!(raw instanceof List<?> message) || message.size() < 2 || message.size() > 3)
                         throw new IllegalStateException("Invalid RESP2 subscription reply");
-                    String kind = RedisTrackingTopology.text(message.get(0));
-                    if ("pong".equals(kind) && message.size() == 2
-                            && token.equals(RedisTrackingTopology.text(message.get(1)))) {
-                        received = true;
-                    } else if ("message".equals(kind) && message.size() == 3
-                            && channel.equals(RedisTrackingTopology.text(message.get(1)))) {
+                    Object rawKind = message.get(0);
+                    Object rawChannel = message.get(1);
+                    if (message.size() == 3
+                            && matchesBytesOrString(rawKind, messageBytes, "message")
+                            && matchesBytesOrString(rawChannel, channelBytes, channel)) {
                         drainedMessages++;
                         acceptPayload(message.get(2));
+                    } else if (message.size() == 2
+                            && matchesBytesOrString(rawKind, pongBytes, "pong")
+                            && token.equals(RedisTrackingTopology.text(rawChannel))) {
+                        received = true;
                     } else throw new IllegalStateException("Unexpected subscription reply");
                 }
                 long now = System.nanoTime();
@@ -746,6 +759,13 @@ final class RedisTrackingCoordinator implements AutoCloseable {
                 pause(config.heartbeatMillis());
             }
         }
+        private static boolean matchesBytesOrString(Object raw, byte[] expectedBytes, String expectedStr) {
+            if (raw instanceof byte[] bytes) {
+                return java.util.Arrays.equals(bytes, expectedBytes);
+            }
+            return expectedStr.equals(raw);
+        }
+
         void stop() {
             Thread r, c;
             handoff.lock();

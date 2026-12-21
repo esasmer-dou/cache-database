@@ -21,6 +21,7 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
     private final Map<String, String> properties;
     private final List<QuerySort> defaultIdSort;
     private final boolean protectedEntity;
+    private final List<String> protectedMetadataHeader;
 
     protected AbstractCacheDbSpringDataRepository(CacheSession session, EntityMetadata<T, ID> metadata,
             EntityCodec<T> codec, Map<String, String> properties) {
@@ -31,6 +32,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         this.properties = Map.copyOf(properties);
         this.defaultIdSort = List.of(QuerySort.asc(metadata.idColumn()));
         this.protectedEntity = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata);
+        this.protectedMetadataHeader = this.protectedEntity
+                ? SpringDataQueryFingerprint.buildProtectedMetadataHeader(metadata) : null;
         this.delegate = session.repository(metadata, this.codec);
     }
 
@@ -152,7 +155,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
     protected final long deleteMatchingCount(QuerySpec query) {
         scope();
         int limit = completeSelectionLimit(MAX_DELETE + 1, "Derived delete");
-        var rows = read(checked(ordered(query, Sort.unsorted()).limitTo(limit)));
+        // No ORDER BY required purely to count and delete all matching rows under the complete-selection ceiling.
+        var rows = read(checked(query.limitTo(limit)));
         if (rows.size() >= limit)
             throw new IllegalStateException("Derived delete reached its complete-selection capacity (" + limit
                     + "); the whole match set is unproven. No deletes were attempted; use explicit known IDs or a bounded administrative job");
@@ -221,10 +225,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         boolean eagerFingerprint = !keyset.isInitial() || protectedEntity || codec.encryptedMapping();
         String eagerFp = null;
         if (eagerFingerprint) {
-            String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
-            // Compute uncached fingerprint once: prevents per-parameter queries from thrashing
-            // WindowCursor.CONTRACT_FINGERPRINT_CACHE and eliminates double SHA-256 hashing.
-            eagerFp = WindowCursor.contractFingerprintUncached(expected);
+            eagerFp = SpringDataQueryFingerprint.windowFingerprintChecked(
+                    query, route, scope, stable, metadata, codec, protectedMetadataHeader);
         }
         Map<String, Object> decodedCursor = null;
         if (!keyset.isInitial()) {
@@ -257,7 +259,13 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
         // KeysetPagination adds the cursor's lexicographic filter. Do not duplicate existing ORDER BY.
         var base = QuerySpec.where(query.rootGroup()).withQueryTimeoutSeconds(30);
         var keysetQuery = KeysetPagination.applyDecoded(base, size, scanSorts, decodedCursor);
-        var raw = read(decodedCursor == null ? keysetQuery : checked(keysetQuery));
+        // query was already validated by checked(...) above; only validate cursor sort roles when encrypted.
+        if (decodedCursor != null && protectedEntity) {
+            for (int i = 0; i < stable.size(); i++) {
+                com.reactor.cachedb.core.crypto.EncryptedStorageChecks.rejectProtectedRole(metadata, stable.get(i).column());
+            }
+        }
+        var raw = read(keysetQuery);
         boolean more = raw.size() > size;
         int take = Math.min(size, raw.size());
         List<T> immutableContent;
@@ -303,8 +311,8 @@ public abstract class AbstractCacheDbSpringDataRepository<T, ID> implements Cach
             }
             String fp = fpHolder[0];
             if (fp == null) {
-                String expected = SpringDataQueryFingerprint.contractChecked(query, route, scope, stable, metadata, codec);
-                fp = WindowCursor.contractFingerprintUncached(expected);
+                fp = SpringDataQueryFingerprint.windowFingerprintChecked(
+                        query, route, scope, stable, metadata, codec, protectedMetadataHeader);
                 fpHolder[0] = fp;
             }
             T row = immutableContent.get(index);

@@ -8,39 +8,77 @@ import java.util.Objects;
 /** One bounded UTF-8 buffer, retaining JDK replacement and split-surrogate/flush semantics. */
 final class JsonUtf8Writer extends Writer {
     private static final int BUFFER_SIZE = 8192;
-    private static final int MAX_POOLED = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
-    private static final java.util.concurrent.atomic.AtomicReference<BufferNode> POOL =
-            new java.util.concurrent.atomic.AtomicReference<>();
-    private static final java.util.concurrent.atomic.AtomicInteger POOL_COUNT =
-            new java.util.concurrent.atomic.AtomicInteger();
+    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
+    private static final int VT_POOL_STRIDE_SHIFT = 4;
+    private static final ThreadLocal<BufferHolder> PLATFORM_BUFFERS = ThreadLocal.withInitial(BufferHolder::new);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<BufferNode> VT_POOL =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+
+    private static final class BufferHolder {
+        BufferNode node;
+        boolean inUse;
+    }
 
     private static final class BufferNode {
         final byte[] buf = new byte[BUFFER_SIZE];
-        BufferNode next;
+        BufferHolder owner;
+        int vtSlot = -1;
+    }
+
+    private static int vtStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static int vtNextStripe(int slot) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
     }
 
     private static BufferNode borrowBuffer() {
-        while (true) {
-            BufferNode head = POOL.get();
-            if (head == null) return new BufferNode();
-            if (POOL.compareAndSet(head, head.next)) {
-                POOL_COUNT.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            BufferHolder holder = PLATFORM_BUFFERS.get();
+            if (!holder.inUse) {
+                holder.inUse = true;
+                BufferNode node = holder.node;
+                if (node == null) {
+                    node = new BufferNode();
+                    node.owner = holder;
+                    holder.node = node;
+                }
+                return node;
             }
         }
+        int stripe = vtStripe();
+        BufferNode node = VT_POOL.getOpaque(stripe) != null ? VT_POOL.getAndSet(stripe, null) : null;
+        if (node != null) {
+            node.vtSlot = stripe;
+            return node;
+        }
+        int alt = vtNextStripe(stripe);
+        node = VT_POOL.getOpaque(alt) != null ? VT_POOL.getAndSet(alt, null) : null;
+        if (node != null) {
+            node.vtSlot = alt;
+            return node;
+        }
+        node = new BufferNode();
+        node.vtSlot = stripe;
+        return node;
     }
 
     private static void releaseBuffer(BufferNode node) {
         if (node == null) return;
-        if (POOL_COUNT.incrementAndGet() <= MAX_POOLED) {
-            while (true) {
-                BufferNode head = POOL.get();
-                node.next = head;
-                if (POOL.compareAndSet(head, node)) return;
+        BufferHolder owner = node.owner;
+        if (owner != null) {
+            owner.inUse = false;
+            return;
+        }
+        int stripe = node.vtSlot;
+        node.vtSlot = -1;
+        if (stripe >= 0) {
+            if (!VT_POOL.compareAndSet(stripe, null, node)) {
+                VT_POOL.compareAndSet(vtNextStripe(stripe), null, node);
             }
-        } else {
-            POOL_COUNT.decrementAndGet();
         }
     }
 

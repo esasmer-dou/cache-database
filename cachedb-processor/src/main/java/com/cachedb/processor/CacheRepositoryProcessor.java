@@ -1813,26 +1813,50 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         for (AggregateMethod aggregate : model.aggregateMethods()) {
             out.append("    @Override public ").append(aggregate.returnType()).append(' ').append(aggregate.name())
                     .append('(').append(renderParameters(aggregate.parameters())).append(") {\n")
-                    .append("        var filters = com.reactor.cachedb.core.query.QuerySpec.builder();\n");
-            aggregate.filters().forEach((column, param) -> out.append("        filters.filter(com.reactor.cachedb.core.query.QueryFilter.eq(")
-                    .append(quote(column)).append(", ").append(param.name()).append("));\n"));
+                    .append("        var group = ");
+            if (aggregate.filters().isEmpty()) {
+                out.append("com.reactor.cachedb.core.query.QueryGroup.empty();\n");
+            } else {
+                out.append("com.reactor.cachedb.core.query.QueryGroup.and(");
+                int idx = 0;
+                for (var entry : aggregate.filters().entrySet()) {
+                    if (idx++ > 0) out.append(", ");
+                    out.append("com.reactor.cachedb.core.query.QueryFilter.eq(")
+                            .append(quote(entry.getKey())).append(", ").append(entry.getValue().name()).append(')');
+                }
+                out.append(");\n");
+            }
             out.append("        var result = hotRepository.aggregate(new com.reactor.cachedb.core.query.AggregateSpec(")
                     .append("com.reactor.cachedb.core.query.AggregateFunction.").append(aggregate.function()).append(", ")
-                    .append(quote(aggregate.field())).append(", filters.build().rootGroup()));\n        return result");
+                    .append(quote(aggregate.field())).append(", group));\n        return result");
             if (!aggregate.returnType().equals("com.reactor.cachedb.core.query.AggregateResult"))
                 out.append('.').append(switch (aggregate.function()) { case "COUNT" -> "count"; case "SUM" -> "sum";
                     case "MIN" -> "min"; case "MAX" -> "max"; default -> "average"; }).append("()");
             out.append(";\n    }\n");
         }
         out.append("    @Override public java.util.Map<String, com.reactor.cachedb.core.query.AggregateResult> aggregateBy(String group, com.reactor.cachedb.core.query.AggregateSpec spec) { return hotRepository.aggregateBy(group, spec); }\n");
-        for (FacetMethod facet : model.facetMethods()) {
+        for (int facetIndex = 0; facetIndex < model.facetMethods().size(); facetIndex++) {
+            FacetMethod facet = model.facetMethods().get(facetIndex);
             out.append("    @Override public ").append(facet.returnType()).append(' ').append(facet.name()).append('(')
-                    .append(renderParameters(facet.parameters())).append(") {\n        var filters = com.reactor.cachedb.core.query.QuerySpec.builder();\n");
-            facet.filters().forEach((column, param) -> out.append("        filters.filter(com.reactor.cachedb.core.query.QueryFilter.eq(")
-                    .append(quote(column)).append(", ").append(param.name()).append("));\n"));
-            facet.constants().forEach(filter -> out.append("        filters.filter(").append(filter).append(");\n"));
+                    .append(renderParameters(facet.parameters())).append(") {\n        var group = ");
+            if (facet.filters().isEmpty() && facet.constants().isEmpty()) {
+                out.append("com.reactor.cachedb.core.query.QueryGroup.empty();\n");
+            } else {
+                out.append("com.reactor.cachedb.core.query.QueryGroup.and(");
+                int idx = 0;
+                for (var entry : facet.filters().entrySet()) {
+                    if (idx++ > 0) out.append(", ");
+                    out.append("com.reactor.cachedb.core.query.QueryFilter.eq(")
+                            .append(quote(entry.getKey())).append(", ").append(entry.getValue().name()).append(')');
+                }
+                for (int cIdx = 0; cIdx < facet.constants().size(); cIdx++) {
+                    if (idx++ > 0) out.append(", ");
+                    out.append(facetFilterConstant(facetIndex, cIdx));
+                }
+                out.append(");\n");
+            }
             out.append("        var result = hotRepository.aggregateBy(").append(quote(facet.group())).append(", new com.reactor.cachedb.core.query.AggregateSpec(com.reactor.cachedb.core.query.AggregateFunction.")
-                    .append(facet.function()).append(", ").append(quote(facet.field())).append(", filters.build().rootGroup()));\n");
+                    .append(facet.function()).append(", ").append(quote(facet.field())).append(", group));\n");
             if (facet.returnType().contains("AggregateResult")) out.append("        return result;\n");
             else {
                 String type = facet.returnType().contains("BigDecimal") ? "java.math.BigDecimal" : "java.lang.Long";
@@ -2095,12 +2119,20 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
             out.append("        com.reactor.cachedb.core.route.RouteCoverage cachedb$coverage = cacheDatabase.routeCoverage(")
                     .append(quote(route.routeName())).append(", ").append(scopeExpression(route.coverageScopeParameter()))
                     .append(", ").append(stalenessConstant(route)).append(");\n");
-            out.append("        return com.reactor.cachedb.core.query.KeysetPagination.hotWindow(cachedb$rows, cachedb$window, sorts")
-                    .append(capitalize(route.name())).append("(), ").append(extractor(model, route))
-                    .append(", cachedb$coverage, ").append(quote(route.routeName())).append(", ")
-                    .append(scopeExpression(route.coverageScopeParameter())).append(")")
-                    .append(route.pageReturn() ? ".completePage()" : "")
-                    .append(";\n");
+            if (route.coverageScopeParameter().isBlank()) {
+                out.append("        return com.reactor.cachedb.core.query.KeysetPagination.hotWindowWithFingerprint(cachedb$rows, cachedb$window, sorts")
+                        .append(capitalize(route.name())).append("(), ").append(extractor(model, route))
+                        .append(", cachedb$coverage, ").append(cursorFpConstant(route)).append(")")
+                        .append(route.pageReturn() ? ".completePage()" : "")
+                        .append(";\n");
+            } else {
+                out.append("        return com.reactor.cachedb.core.query.KeysetPagination.hotWindow(cachedb$rows, cachedb$window, sorts")
+                        .append(capitalize(route.name())).append("(), ").append(extractor(model, route))
+                        .append(", cachedb$coverage, ").append(quote(route.routeName())).append(", ")
+                        .append(scopeExpression(route.coverageScopeParameter())).append(")")
+                        .append(route.pageReturn() ? ".completePage()" : "")
+                        .append(";\n");
+            }
         } else {
             if (route.projection() == null) {
                 out.append("        java.util.List<").append(rawType)
@@ -2110,12 +2142,20 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                         .append("> cachedb$sourceRows = cachedb$sourceRepository().query(cachedb$query);\n");
                 renderSourceProjectionMapping(out, model, route.projection(), "cachedb$sourceRows");
             }
-            out.append("        return com.reactor.cachedb.core.query.KeysetPagination.sourceWindow(cachedb$rows, cachedb$window, sorts")
-                    .append(capitalize(route.name())).append("(), ").append(extractor(model, route)).append(", ")
-                    .append(quote(route.routeName())).append(", ")
-                    .append(scopeExpression(route.coverageScopeParameter())).append(")")
-                    .append(route.pageReturn() ? ".page()" : "")
-                    .append(";\n");
+            if (route.coverageScopeParameter().isBlank()) {
+                out.append("        return com.reactor.cachedb.core.query.KeysetPagination.sourceWindowWithFingerprint(cachedb$rows, cachedb$window, sorts")
+                        .append(capitalize(route.name())).append("(), ").append(extractor(model, route)).append(", ")
+                        .append(cursorFpConstant(route)).append(")")
+                        .append(route.pageReturn() ? ".page()" : "")
+                        .append(";\n");
+            } else {
+                out.append("        return com.reactor.cachedb.core.query.KeysetPagination.sourceWindow(cachedb$rows, cachedb$window, sorts")
+                        .append(capitalize(route.name())).append("(), ").append(extractor(model, route)).append(", ")
+                        .append(quote(route.routeName())).append(", ")
+                        .append(scopeExpression(route.coverageScopeParameter())).append(")")
+                        .append(route.pageReturn() ? ".page()" : "")
+                        .append(";\n");
+            }
         }
         out.append("    }\n\n");
     }
@@ -2145,18 +2185,21 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         String suffix = capitalize(route.name());
         out.append("    private com.reactor.cachedb.core.query.QuerySpec build").append(suffix).append("Query(")
                 .append(renderBuilderParameters(route)).append(") {\n");
-        out.append("        com.reactor.cachedb.core.query.QuerySpec base = ").append(renderBaseQuery(route.query()));
-        if (route.queryTimeoutSeconds() > 0) {
-            out.append(".withQueryTimeoutSeconds(").append(route.queryTimeoutSeconds()).append(')');
-        }
-        out.append(";\n");
         if (!route.query().redisCompositeIndex().isEmpty()) {
-            out.append("        return base.orderBy(sorts").append(suffix)
-                    .append("()).limitTo(window.limit());\n    }\n\n");
+            out.append("        return ").append(renderDirectBaseQuery(route, sortsConstant(route), "window.limit()")).append(";\n    }\n\n");
         } else {
-            out.append("        return com.reactor.cachedb.core.query.KeysetPagination.apply(base, window, sorts")
-                    .append(suffix).append("(), ").append(quote(route.routeName())).append(", ")
-                    .append(scopeExpression(route.coverageScopeParameter())).append(");\n    }\n\n");
+            String baseExpr = isAllConstantQuery(route.query())
+                    ? baseQueryConstant(route)
+                    : renderDirectBaseQuery(route, "java.util.List.of()", "100");
+            out.append("        com.reactor.cachedb.core.query.QuerySpec base = ").append(baseExpr).append(";\n");
+            if (route.coverageScopeParameter().isBlank()) {
+                out.append("        return com.reactor.cachedb.core.query.KeysetPagination.applyWithFingerprint(base, window, sorts")
+                        .append(suffix).append("(), ").append(cursorFpConstant(route)).append(");\n    }\n\n");
+            } else {
+                out.append("        return com.reactor.cachedb.core.query.KeysetPagination.apply(base, window, sorts")
+                        .append(suffix).append("(), ").append(quote(route.routeName())).append(", ")
+                        .append(scopeExpression(route.coverageScopeParameter())).append(");\n    }\n\n");
+            }
         }
         out.append("    private java.util.List<com.reactor.cachedb.core.query.QuerySort> sorts").append(suffix).append("() {\n")
                 .append("        return ").append(sortsConstant(route)).append(";\n    }\n\n");
@@ -2168,6 +2211,28 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                     .append(sortsConstant(route)).append(" = java.util.List.of(");
             appendSortDefinitions(out, route);
             out.append(");\n");
+            if (route.coverageScopeParameter().isBlank() && route.query().redisCompositeIndex().isEmpty()) {
+                out.append("    private static final String ").append(cursorFpConstant(route))
+                        .append(" = com.reactor.cachedb.core.query.KeysetPagination.cursorContractFingerprint(")
+                        .append(quote(route.routeName())).append(", \"global\", ")
+                        .append(sortsConstant(route)).append(");\n");
+            }
+            for (int gIdx = 0; gIdx < route.query().groups().size(); gIdx++) {
+                List<PredicateModel> group = route.query().groups().get(gIdx);
+                for (int pIdx = 0; pIdx < group.size(); pIdx++) {
+                    PredicateModel predicate = group.get(pIdx);
+                    if (predicate.parameter().isEmpty()) {
+                        out.append("    private static final com.reactor.cachedb.core.query.QueryFilter ")
+                                .append(routeFilterConstant(route, gIdx, pIdx)).append(" = ")
+                                .append(renderPredicate(predicate)).append(";\n");
+                    }
+                }
+            }
+            if (route.query().redisCompositeIndex().isEmpty() && isAllConstantQuery(route.query())) {
+                out.append("    private static final com.reactor.cachedb.core.query.QuerySpec ")
+                        .append(baseQueryConstant(route)).append(" = ")
+                        .append(renderDirectBaseQuery(route, "java.util.List.of()", "100")).append(";\n");
+            }
             if (route.kind() == RouteKind.HOT) {
                 out.append("    private static final com.reactor.cachedb.core.route.RouteCacheContract ")
                         .append(contractConstant(route)).append(" = ")
@@ -2182,9 +2247,89 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
                         .append(route.query().fixedLimit()).append(");\n");
             }
         }
-        if (!model.routes().isEmpty()) {
+        for (int fIdx = 0; fIdx < model.facetMethods().size(); fIdx++) {
+            FacetMethod facet = model.facetMethods().get(fIdx);
+            for (int cIdx = 0; cIdx < facet.constants().size(); cIdx++) {
+                out.append("    private static final com.reactor.cachedb.core.query.QueryFilter ")
+                        .append(facetFilterConstant(fIdx, cIdx)).append(" = ")
+                        .append(facet.constants().get(cIdx)).append(";\n");
+            }
+        }
+        if (!model.routes().isEmpty() || !model.facetMethods().isEmpty()) {
             out.append('\n');
         }
+    }
+
+    private String cursorFpConstant(RouteMethod route) {
+        return "ROUTE_CURSOR_FP_" + route.name().replaceAll("[^A-Za-z0-9]", "_")
+                .toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private String baseQueryConstant(RouteMethod route) {
+        return "ROUTE_BASE_" + route.name().replaceAll("[^A-Za-z0-9]", "_")
+                .toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private String routeFilterConstant(RouteMethod route, int groupIdx, int predIdx) {
+        return "ROUTE_FILTER_" + route.name().replaceAll("[^A-Za-z0-9]", "_")
+                .toUpperCase(java.util.Locale.ROOT) + "_" + groupIdx + "_" + predIdx;
+    }
+
+    private String facetFilterConstant(int facetIdx, int constIdx) {
+        return "FACET_FILTER_" + facetIdx + "_" + constIdx;
+    }
+
+    private boolean isAllConstantQuery(QueryModel query) {
+        for (List<PredicateModel> group : query.groups()) {
+            for (PredicateModel predicate : group) {
+                if (!predicate.parameter().isEmpty()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private String renderDirectBaseQuery(RouteMethod route, String sortsExpr, String limitExpr) {
+        QueryModel query = route.query();
+        int timeout = route.queryTimeoutSeconds();
+        if (query.groups().isEmpty()) {
+            if ("java.util.List.of()".equals(sortsExpr) && "100".equals(limitExpr) && timeout == 0) {
+                return "com.reactor.cachedb.core.query.QuerySpec.empty()";
+            }
+            return "com.reactor.cachedb.core.query.QuerySpec.ofAndNodes(java.util.List.of(), "
+                    + sortsExpr + ", " + limitExpr + ", " + timeout + ")";
+        }
+        if (query.groups().size() == 1) {
+            List<PredicateModel> predicates = query.groups().get(0);
+            StringBuilder list = new StringBuilder("java.util.List.of(");
+            for (int pIdx = 0; pIdx < predicates.size(); pIdx++) {
+                if (pIdx > 0) list.append(", ");
+                PredicateModel predicate = predicates.get(pIdx);
+                list.append(predicate.parameter().isEmpty()
+                        ? routeFilterConstant(route, 0, pIdx)
+                        : renderPredicate(predicate));
+            }
+            list.append(')');
+            return "com.reactor.cachedb.core.query.QuerySpec.ofAndNodes(" + list + ", "
+                    + sortsExpr + ", " + limitExpr + ", " + timeout + ")";
+        }
+        ArrayList<String> groups = new ArrayList<>();
+        for (int gIdx = 0; gIdx < query.groups().size(); gIdx++) {
+            List<PredicateModel> predicates = query.groups().get(gIdx);
+            StringBuilder andArgs = new StringBuilder();
+            for (int pIdx = 0; pIdx < predicates.size(); pIdx++) {
+                if (pIdx > 0) andArgs.append(", ");
+                PredicateModel predicate = predicates.get(pIdx);
+                andArgs.append(predicate.parameter().isEmpty()
+                        ? routeFilterConstant(route, gIdx, pIdx)
+                        : renderPredicate(predicate));
+            }
+            groups.add("com.reactor.cachedb.core.query.QueryGroup.and(" + andArgs + ")");
+        }
+        String root = "com.reactor.cachedb.core.query.QueryGroup.or(" + String.join(", ", groups) + ")";
+        return "com.reactor.cachedb.core.query.QuerySpec.ofRootNode(" + root + ", "
+                + sortsExpr + ", " + limitExpr + ", " + timeout + ")";
     }
 
     private String stalenessConstant(RouteMethod route) {

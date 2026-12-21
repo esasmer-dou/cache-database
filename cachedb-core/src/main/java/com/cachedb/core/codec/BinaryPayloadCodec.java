@@ -447,10 +447,17 @@ public final class BinaryPayloadCodec {
             markPresent(ordinal);
             int scale = value.scale();
             writeZigZagInt(scale);
-            if (scale == 0 && value.precision() <= 18) {
+            if (value.signum() == 0) {
                 ensureCapacity(1);
                 buf[pos++] = 0;
-                writeZigZagLong(value.longValue());
+                writeZigZagLong(0L);
+                return;
+            }
+            if (value.precision() <= 18) {
+                long unscaledLong = scale == 0 ? value.longValue() : value.movePointRight(scale).longValue();
+                ensureCapacity(1);
+                buf[pos++] = 0;
+                writeZigZagLong(unscaledLong);
                 return;
             }
             BigInteger unscaled = value.unscaledValue();
@@ -1174,10 +1181,17 @@ public final class BinaryPayloadCodec {
             markPresent(ordinal);
             int scale = value.scale();
             writeZigZagInt(scale);
-            if (scale == 0 && value.precision() <= 18) {
+            if (value.signum() == 0) {
                 ensureCapacity(1);
                 buf[pos++] = '0';
-                writeZigZagLong(value.longValue());
+                writeZigZagLong(0L);
+                return;
+            }
+            if (value.precision() <= 18) {
+                long unscaledLong = scale == 0 ? value.longValue() : value.movePointRight(scale).longValue();
+                ensureCapacity(1);
+                buf[pos++] = '0';
+                writeZigZagLong(unscaledLong);
                 return;
             }
             BigInteger unscaled = value.unscaledValue();
@@ -1191,6 +1205,61 @@ public final class BinaryPayloadCodec {
                 buf[pos++] = '1';
                 writeBytes6(raw);
             }
+        }
+
+        /** Writes an unboxed {@code int} as a decimal string ordinal without intermediate {@code String} allocation. */
+        public void writeIntAsString(int ordinal, int value) {
+            writeLongAsString(ordinal, value);
+        }
+
+        /** Writes an unboxed {@code long} as a decimal string ordinal without intermediate {@code String} allocation. */
+        public void writeLongAsString(int ordinal, long value) {
+            markPresent(ordinal);
+            if (value == Long.MIN_VALUE) {
+                writeUnsignedVarInt(20);
+                ensureCapacity(20);
+                "-9223372036854775808".getChars(0, 20, buf, pos);
+                pos += 20;
+                return;
+            }
+            boolean neg = value < 0L;
+            long v = neg ? -value : value;
+            int digits = decimalLength(v) + (neg ? 1 : 0);
+            writeUnsignedVarInt(digits);
+            ensureCapacity(digits);
+            int end = pos + digits;
+            int p = end;
+            do {
+                buf[--p] = (char) ('0' + (v % 10L));
+                v /= 10L;
+            } while (v != 0L);
+            if (neg) {
+                buf[--p] = '-';
+            }
+            pos = end;
+        }
+
+        /** Writes an unboxed {@code boolean} as {@code "true"}/{@code "false"} without allocation. */
+        public void writeBooleanAsString(int ordinal, boolean value) {
+            markPresent(ordinal);
+            if (value) {
+                writeUnsignedVarInt(4);
+                ensureCapacity(4);
+                buf[pos++] = 't'; buf[pos++] = 'r'; buf[pos++] = 'u'; buf[pos++] = 'e';
+            } else {
+                writeUnsignedVarInt(5);
+                ensureCapacity(5);
+                buf[pos++] = 'f'; buf[pos++] = 'a'; buf[pos++] = 'l'; buf[pos++] = 's'; buf[pos++] = 'e';
+            }
+        }
+
+        private static int decimalLength(long positiveOrZero) {
+            long p = 10L;
+            for (int i = 1; i < 19; i++) {
+                if (positiveOrZero < p) return i;
+                p *= 10L;
+            }
+            return 19;
         }
 
         public void writeEnum(int ordinal, Enum<?> value) {

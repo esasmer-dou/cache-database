@@ -17,6 +17,8 @@ public final class RedisWriteOperationMapper {
     }
     private final com.reactor.cachedb.core.registry.EntityRegistry registry;
     private volatile boolean compactBinaryStream;
+    private final java.util.concurrent.ConcurrentHashMap<String, String> deletedColumnByNamespace =
+            new java.util.concurrent.ConcurrentHashMap<>(8);
 
     public RedisWriteOperationMapper withCompactBinaryStream(boolean enabled) {
         this.compactBinaryStream = enabled;
@@ -25,6 +27,29 @@ public final class RedisWriteOperationMapper {
 
     public boolean compactBinaryStream() {
         return compactBinaryStream;
+    }
+
+    /**
+     * Returns the {@code deletedColumn} name for a registered Redis namespace, {@code ""} if the
+     * entity has no deleted column, or {@code null} if the namespace is not registered.
+     */
+    String deletedColumnForNamespace(String namespace) {
+        if (registry == null || namespace == null) {
+            return null;
+        }
+        String cached = deletedColumnByNamespace.get(namespace);
+        if (cached != null) {
+            return cached;
+        }
+        for (com.reactor.cachedb.core.registry.EntityBinding<?, ?> binding : registry.all()) {
+            if (namespace.equals(binding.metadata().redisNamespace())) {
+                String delCol = binding.metadata().deletedColumn();
+                String resolved = (delCol == null || delCol.isEmpty()) ? "" : delCol;
+                deletedColumnByNamespace.putIfAbsent(namespace, resolved);
+                return resolved;
+            }
+        }
+        return null;
     }
 
     public RedisWriteOperationMapper() { this(com.reactor.cachedb.core.trace.TraceContexts.threadLocal()); }

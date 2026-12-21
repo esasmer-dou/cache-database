@@ -10,9 +10,18 @@ final class SnapshotPublication {
     static final String STAGE =
             """
             if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+            local checkKeys={}
+            local checkSeen={}
             for i=5,#ARGV,6 do
               local content=tonumber(ARGV[i+4])
-              if content > 0 and ARGV[i+1] == '' and redis.call('EXISTS',KEYS[content]) == 0 then return -1 end
+              if content > 0 and ARGV[i+1] == '' and not checkSeen[content] then
+                checkSeen[content]=true
+                checkKeys[#checkKeys+1]=KEYS[content]
+              end
+            end
+            for s=1,#checkKeys,500 do
+              local e=math.min(#checkKeys,s+499)
+              if redis.call('EXISTS',unpack(checkKeys,s,e)) ~= (e-s+1) then return -1 end
             end
             local ttl=ARGV[2]
             local dataHset={}

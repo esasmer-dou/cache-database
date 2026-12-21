@@ -38,12 +38,78 @@ final class RedisCompactStreamCodec {
     static final String FIELD_NAME = "_b";
     private static final String PREFIX_NAMED = "~SC1:";
     private static final String PREFIX_ORDINAL = "~SC2:";
+    private static final String PREFIX_TYPED_ORDINAL = "~SC3:";
     private static final byte[] PREFIX_NAMED_BYTES = {'~', 'S', 'C', '1', ':'};
     private static final byte[] PREFIX_ORDINAL_BYTES = {'~', 'S', 'C', '2', ':'};
+    private static final byte[] PREFIX_TYPED_ORDINAL_BYTES = {'~', 'S', 'C', '3', ':'};
 
     private static final int HEADER_FIELDS = 13;
+    private static final int SC3_HEADER_FIELDS = 8;
     private static final int MAX_CACHED_LAYOUTS = 1024;
     private static final ConcurrentHashMap<List<String>, SchemaLayout> LAYOUT_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, TypedSchemaLayout> TYPED_LAYOUT_CACHE = new ConcurrentHashMap<>();
+
+    private enum ColKind {
+        STRING, LONG, INT, DOUBLE, BOOLEAN, INSTANT, UUID
+    }
+
+    private static final class TypedSchemaLayout {
+        final EntityMetadata<?, ?> metaRef;
+        final SchemaLayout base;
+        final ColKind[] kinds;
+        final Map<String, String> columnTypes;
+
+        TypedSchemaLayout(EntityMetadata<?, ?> meta, SchemaLayout base, Map<String, String> columnTypes) {
+            this.metaRef = meta;
+            this.base = base;
+            this.columnTypes = columnTypes == null ? Map.of() : Map.copyOf(columnTypes);
+            int n = base.names.length;
+            this.kinds = new ColKind[n];
+            for (int i = 0; i < n; i++) {
+                this.kinds[i] = resolveKind(this.columnTypes.get(base.names[i]));
+            }
+        }
+
+        boolean matches(EntityMetadata<?, ?> meta) {
+            if (this.metaRef == meta) {
+                return true;
+            }
+            if (!base.columnNamesList.equals(meta.columns())) {
+                return false;
+            }
+            Map<String, String> mt = meta.columnTypes();
+            if (mt == null || mt.isEmpty()) {
+                return columnTypes.isEmpty();
+            }
+            return columnTypes.equals(mt);
+        }
+
+        private static ColKind resolveKind(String typeName) {
+            if (typeName == null) return ColKind.STRING;
+            return switch (typeName) {
+                case "long", "java.lang.Long" -> ColKind.LONG;
+                case "int", "java.lang.Integer" -> ColKind.INT;
+                case "double", "java.lang.Double" -> ColKind.DOUBLE;
+                case "boolean", "java.lang.Boolean" -> ColKind.BOOLEAN;
+                case "java.time.Instant" -> ColKind.INSTANT;
+                case "java.util.UUID" -> ColKind.UUID;
+                default -> ColKind.STRING;
+            };
+        }
+    }
+
+    private static TypedSchemaLayout typedLayoutFor(EntityMetadata<?, ?> meta) {
+        String key = meta.entityName();
+        TypedSchemaLayout existing = TYPED_LAYOUT_CACHE.get(key);
+        if (existing != null && existing.matches(meta)) {
+            return existing;
+        }
+        TypedSchemaLayout created = new TypedSchemaLayout(meta, layoutFor(meta.columns()), meta.columnTypes());
+        if (TYPED_LAYOUT_CACHE.size() < MAX_CACHED_LAYOUTS) {
+            TYPED_LAYOUT_CACHE.put(key, created);
+        }
+        return created;
+    }
 
     private static final class SchemaLayout {
         final String[] names;
@@ -236,15 +302,20 @@ final class RedisCompactStreamCodec {
     }
 
     /**
-     * Zero-copy UTF-8 encoding for binary {@code FCALL}: writes {@code ~SC1:/~SC2: + ~B2:}
+     * Zero-copy UTF-8 encoding for binary {@code FCALL}: writes {@code ~SC3:/~SC2:/~SC1: + ~B2:}
      * directly into one {@code byte[]} with zero intermediate {@code String} or prefix copy.
      */
     static <T, ID> byte[] encodeBytesForFcall(
             WriteOperation<T, ID> operation, String encodedTrace, boolean ordinalMode) {
         EntityMetadata<T, ID> meta = operation.metadata();
-        Map<String, Object> cols = operation.columns();
         boolean isPatch = operation.type() == OperationType.PATCH;
         boolean useOrdinal = ordinalMode && !isPatch && meta.columns() != null && !meta.columns().isEmpty();
+        if (useOrdinal) {
+            BinaryPayloadCodec.StringWriter sc3 = tryBuildTypedOrdinalWriter(operation, encodedTrace, true);
+            if (sc3 != null) {
+                return sc3.toUtf8BytesWithPrefix(PREFIX_TYPED_ORDINAL_BYTES);
+            }
+        }
         BinaryPayloadCodec.StringWriter w = buildWriter(operation, encodedTrace, useOrdinal, true);
         return w.toUtf8BytesWithPrefix(useOrdinal ? PREFIX_ORDINAL_BYTES : PREFIX_NAMED_BYTES);
     }
@@ -257,8 +328,103 @@ final class RedisCompactStreamCodec {
         EntityMetadata<T, ID> meta = operation.metadata();
         boolean isPatch = operation.type() == OperationType.PATCH;
         boolean useOrdinal = ordinalMode && !isPatch && meta.columns() != null && !meta.columns().isEmpty();
+        if (useOrdinal) {
+            BinaryPayloadCodec.StringWriter sc3 =
+                    tryBuildTypedOrdinalWriter(operation, encodedTrace, skipLuaInjectedColumns);
+            if (sc3 != null) {
+                return PREFIX_TYPED_ORDINAL + sc3.toString();
+            }
+        }
         BinaryPayloadCodec.StringWriter w = buildWriter(operation, encodedTrace, useOrdinal, skipLuaInjectedColumns);
         return (useOrdinal ? PREFIX_ORDINAL : PREFIX_NAMED) + w.toString();
+    }
+
+    /**
+     * Compact typed ordinal encoder ({@code ~SC3:}): omits the 5 invariant metadata header strings
+     * ({@code table}, {@code namespace}, {@code idColumn}, {@code versionColumn}, {@code deletedColumn})
+     * and encodes typed primitive/temporal/UUID/BigDecimal columns directly via
+     * {@link BinaryPayloadCodec.StringWriter} without {@code String.valueOf} boxing.
+     * Returns {@code null} (falling back cleanly to {@code ~SC2:}) if any value does not match its
+     * declared schema type.
+     */
+    private static <T, ID> BinaryPayloadCodec.StringWriter tryBuildTypedOrdinalWriter(
+            WriteOperation<T, ID> operation,
+            String encodedTrace,
+            boolean skipLuaInjectedColumns) {
+        EntityMetadata<T, ID> meta = operation.metadata();
+        TypedSchemaLayout layout = typedLayoutFor(meta);
+        String[] names = layout.base.names;
+        ColKind[] kinds = layout.kinds;
+        int n = names.length;
+        Map<String, Object> cols = operation.columns();
+        String versionCol = skipLuaInjectedColumns ? meta.versionColumn() : null;
+        String deletedCol = skipLuaInjectedColumns ? meta.deletedColumn() : null;
+
+        // Zero-allocation pre-validation before borrowing pooled StringWriter.
+        for (int i = 0; i < n; i++) {
+            ColKind kind = kinds[i];
+            if (kind == ColKind.STRING) continue;
+            String colName = names[i];
+            if (skipLuaInjectedColumns
+                    && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
+                continue;
+            }
+            Object v = cols.get(colName);
+            if (v == null) continue;
+            boolean ok = switch (kind) {
+                case STRING -> true;
+                case LONG -> v instanceof Long;
+                case INT -> v instanceof Integer;
+                case DOUBLE -> v instanceof Double;
+                case BOOLEAN -> v instanceof Boolean;
+                case INSTANT -> v instanceof Instant;
+                case UUID -> v instanceof java.util.UUID;
+            };
+            if (!ok) {
+                return null;
+            }
+        }
+
+        int totalFields = SC3_HEADER_FIELDS + n;
+        BinaryPayloadCodec.StringWriter w = BinaryPayloadCodec.stringWriter(totalFields, 144);
+        w.writeInt(0, operation.type().ordinal());
+        w.writeString(1, meta.entityName());
+        String obsTag = PerformanceObservationContext.currentTag();
+        if (obsTag != null && !obsTag.isEmpty()) w.writeString(2, obsTag);
+        Object rawId = operation.id();
+        w.writeString(3, rawId instanceof String s ? s : String.valueOf(rawId));
+        w.writeLong(4, operation.version());
+        w.writeInstant(5, operation.createdAt());
+        if (encodedTrace != null && !encodedTrace.isEmpty()) w.writeString(6, encodedTrace);
+        if (operation.dependency() != null) {
+            String depNs = operation.dependency().redisNamespace();
+            String depId = operation.dependency().id();
+            long depVer = operation.dependency().version();
+            String packed = (depNs == null ? "" : depNs) + '\0'
+                    + (depId == null ? "" : depId) + '\0'
+                    + (depVer > 0 ? Long.toString(depVer) : "") + '\0';
+            w.writeString(7, packed);
+        }
+        for (int i = 0; i < n; i++) {
+            String colName = names[i];
+            if (skipLuaInjectedColumns
+                    && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
+                continue;
+            }
+            Object v = cols.get(colName);
+            if (v == null) continue;
+            int ord = SC3_HEADER_FIELDS + i;
+            switch (kinds[i]) {
+                case LONG -> w.writeLong(ord, ((Long) v).longValue());
+                case INT -> w.writeInt(ord, ((Integer) v).intValue());
+                case DOUBLE -> w.writeDouble(ord, ((Double) v).doubleValue());
+                case BOOLEAN -> w.writeBoolean(ord, ((Boolean) v).booleanValue());
+                case INSTANT -> w.writeInstant(ord, (Instant) v);
+                case UUID -> w.writeUuid(ord, (java.util.UUID) v);
+                case STRING -> w.writeString(ord, v instanceof String s ? s : String.valueOf(v));
+            }
+        }
+        return w;
     }
 
     private static <T, ID> BinaryPayloadCodec.StringWriter buildWriter(
@@ -458,6 +624,9 @@ final class RedisCompactStreamCodec {
         if (packed == null || packed.length() < 6) {
             throw new IllegalArgumentException("Invalid compact write-behind stream payload");
         }
+        if (packed.startsWith(PREFIX_TYPED_ORDINAL)) {
+            return decodeTypedOrdinal(packed, outerBody, registry, members);
+        }
         boolean ordinalMode;
         if (packed.startsWith(PREFIX_ORDINAL)) {
             ordinalMode = true;
@@ -557,6 +726,120 @@ final class RedisCompactStreamCodec {
             }
         }
 
+        Map<String, String> traceMap = encodedTrace == null || encodedTrace.isEmpty()
+                ? Map.of()
+                : com.reactor.cachedb.core.trace.TraceMetadataCodec.decode(encodedTrace);
+
+        return new QueuedWriteOperation(
+                opType,
+                entity,
+                table,
+                namespace,
+                observationTag == null ? "" : observationTag,
+                idColumn,
+                versionColumn,
+                deletedColumn == null || deletedColumn.isEmpty() ? null : deletedColumn,
+                id,
+                columns,
+                version,
+                createdAt == null ? Instant.EPOCH : createdAt,
+                depNs,
+                depId,
+                depVer,
+                txGroup,
+                members == null ? List.of() : members,
+                traceMap);
+    }
+
+    private static final OperationType[] OPERATION_TYPES = OperationType.values();
+
+    private static QueuedWriteOperation decodeTypedOrdinal(
+            String packed,
+            Map<String, String> outerBody,
+            EntityRegistry registry,
+            List<QueuedWriteOperation> members) {
+        BinaryPayloadCodec.StringReader r = BinaryPayloadCodec.stringReader(
+                packed, PREFIX_TYPED_ORDINAL.length(), BinaryPayloadCodec.MAX_FIELDS);
+        int typeOrd = r.readPrimitiveInt(0);
+        if (typeOrd < 0 || typeOrd >= OPERATION_TYPES.length) {
+            throw new IllegalArgumentException("Invalid operation type ordinal in ~SC3: stream payload");
+        }
+        OperationType opType = OPERATION_TYPES[typeOrd];
+        String entity = r.readString(1);
+        if (registry == null) {
+            throw new IllegalStateException(
+                    "Compact typed schema-ordinal (~SC3:) decoding requires an EntityRegistry for " + entity);
+        }
+        final String lookupEntity = entity;
+        EntityBinding<?, ?> binding = registry.find(lookupEntity).orElseThrow(() ->
+                new IllegalStateException("Unknown entity for compact stream payload: " + lookupEntity));
+        EntityMetadata<?, ?> meta = binding.metadata();
+        entity = meta.entityName();
+        String table = meta.tableName();
+        String namespace = meta.redisNamespace();
+        String idColumn = meta.idColumn();
+        String versionColumn = meta.versionColumn();
+        String deletedColumn = meta.deletedColumn();
+
+        String observationTag = r.readString(2);
+        String id = r.readString(3);
+        long version = r.readPrimitiveLong(4);
+        Instant createdAt = r.readInstant(5);
+        String encodedTrace = r.readString(6);
+        String depAndGroup = r.readString(7);
+
+        String depNs = null;
+        String depId = null;
+        long depVer = 0L;
+        String txGroup = null;
+        if (depAndGroup != null && !depAndGroup.isEmpty()) {
+            int s1 = depAndGroup.indexOf('\0');
+            int s2 = s1 >= 0 ? depAndGroup.indexOf('\0', s1 + 1) : -1;
+            int s3 = s2 >= 0 ? depAndGroup.indexOf('\0', s2 + 1) : -1;
+            if (s3 >= 0) {
+                depNs = s1 == 0 ? null : depAndGroup.substring(0, s1);
+                depId = s2 == s1 + 1 ? null : depAndGroup.substring(s1 + 1, s2);
+                depVer = s3 == s2 + 1 ? 0L : Long.parseLong(depAndGroup, s2 + 1, s3, 10);
+                txGroup = s3 + 1 == depAndGroup.length() ? null : depAndGroup.substring(s3 + 1);
+            }
+        }
+        if (outerBody != null && outerBody.containsKey("version")) {
+            version = Long.parseLong(outerBody.get("version"));
+        }
+
+        TypedSchemaLayout typedLayout = typedLayoutFor(meta);
+        SchemaLayout layout = typedLayout.base;
+        ColKind[] kinds = typedLayout.kinds;
+        int colCount = layout.names.length;
+        String[] values = new String[colCount];
+        for (int i = 0; i < colCount; i++) {
+            int ord = SC3_HEADER_FIELDS + i;
+            if (!r.isPresent(ord)) {
+                continue;
+            }
+            values[i] = switch (kinds[i]) {
+                case LONG -> Long.toString(r.readPrimitiveLong(ord));
+                case INT -> Integer.toString(r.readPrimitiveInt(ord));
+                case DOUBLE -> Double.toString(r.readPrimitiveDouble(ord));
+                case BOOLEAN -> r.readPrimitiveBoolean(ord) ? "true" : "false";
+                case INSTANT -> r.readInstant(ord).toString();
+                case UUID -> r.readUuid(ord).toString();
+                case STRING -> {
+                    String val = r.readString(ord);
+                    yield "__NULL__".equals(val) ? null : val;
+                }
+            };
+        }
+        Map<String, String> columns = new OrdinalColumnMap(layout, values);
+        boolean isPatch = opType == OperationType.PATCH;
+        if (outerBody != null) {
+            if (versionColumn != null && !versionColumn.isEmpty() && outerBody.containsKey("version")) {
+                columns.put(versionColumn, Long.toString(version));
+            }
+            if (!isPatch && deletedColumn != null && !deletedColumn.isEmpty() && outerBody.containsKey("col:" + deletedColumn)) {
+                columns.put(deletedColumn, outerBody.get("col:" + deletedColumn));
+            }
+        }
         Map<String, String> traceMap = encodedTrace == null || encodedTrace.isEmpty()
                 ? Map.of()
                 : com.reactor.cachedb.core.trace.TraceMetadataCodec.decode(encodedTrace);

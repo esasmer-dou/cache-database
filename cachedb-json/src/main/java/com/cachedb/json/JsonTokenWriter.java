@@ -2,6 +2,8 @@ package com.reactor.cachedb.json;
 
 import java.io.IOException;
 import java.io.Writer;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Objects;
 
 /**
@@ -18,6 +20,8 @@ public final class JsonTokenWriter implements AutoCloseable {
             NAME_COLON = 7;
     private static final String HEX = "0123456789abcdef";
     private final Writer target;
+    private final StringBuilder directSink;
+    private final int directMaxChars;
     private final JsonCodecLimits limits;
     private int[] scopes;
     private final char[] numBuf = new char[20];
@@ -26,12 +30,22 @@ public final class JsonTokenWriter implements AutoCloseable {
 
     JsonTokenWriter(Writer target, JsonCodecLimits limits) {
         this.target = Objects.requireNonNull(target, "target");
+        this.directSink = null;
+        this.directMaxChars = 0;
         this.limits = Objects.requireNonNull(limits, "limits");
         scopes = new int[Math.min(16, limits.maxDepth() + 1)];
     }
 
+    JsonTokenWriter(StringBuilder directSink, JsonCodecLimits limits) {
+        this.target = null;
+        this.directSink = Objects.requireNonNull(directSink, "directSink");
+        this.limits = Objects.requireNonNull(limits, "limits");
+        this.directMaxChars = limits.maxDocumentChars();
+        scopes = new int[Math.min(16, limits.maxDepth() + 1)];
+    }
+
     boolean usesLimits(JsonCodecLimits expected) {
-        return limits == expected;
+        return limits.equals(expected);
     }
 
     /** Resets writer state for reuse across roots sharing the same output stream. */
@@ -39,6 +53,50 @@ public final class JsonTokenWriter implements AutoCloseable {
         size = 1;
         scopes[0] = DOCUMENT;
         closed = false;
+    }
+
+    private void emitChar(char c) throws IOException {
+        if (directSink != null) {
+            if (1 > directMaxChars - directSink.length()) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            directSink.append(c);
+        } else {
+            target.write(c);
+        }
+    }
+
+    private void emitString(String s) throws IOException {
+        if (directSink != null) {
+            if (s.length() > directMaxChars - directSink.length()) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            directSink.append(s);
+        } else {
+            target.write(s);
+        }
+    }
+
+    private void emitSubstring(String s, int offset, int length) throws IOException {
+        if (directSink != null) {
+            if (length > directMaxChars - directSink.length()) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            directSink.append(s, offset, offset + length);
+        } else {
+            target.write(s, offset, length);
+        }
+    }
+
+    private void emitChars(char[] data, int offset, int length) throws IOException {
+        if (directSink != null) {
+            if (length > directMaxChars - directSink.length()) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            directSink.append(data, offset, length);
+        } else {
+            target.write(data, offset, length);
+        }
     }
 
     private int top() {
@@ -50,9 +108,9 @@ public final class JsonTokenWriter implements AutoCloseable {
         switch (top()) {
             case DOCUMENT -> scopes[size - 1] = DONE;
             case ARRAY_EMPTY -> scopes[size - 1] = ARRAY;
-            case ARRAY -> target.write(',');
+            case ARRAY -> emitChar(',');
             case NAME -> {
-                target.write(':');
+                emitChar(':');
                 scopes[size - 1] = OBJECT;
             }
             case NAME_COLON -> scopes[size - 1] = OBJECT;
@@ -67,7 +125,7 @@ public final class JsonTokenWriter implements AutoCloseable {
             scopes = java.util.Arrays.copyOf(scopes, Math.min(limits.maxDepth() + 1, scopes.length * 2));
         }
         scopes[size++] = scope;
-        target.write(token);
+        emitChar(token);
     }
 
     public void beginArray() throws IOException {
@@ -83,7 +141,7 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (scope != ARRAY_EMPTY && scope != ARRAY)
             throw new IOException("JSON array scope mismatch");
         size--;
-        target.write(']');
+        emitChar(']');
     }
 
     public void endObject() throws IOException {
@@ -91,7 +149,7 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (scope != OBJECT_EMPTY && scope != OBJECT)
             throw new IOException("JSON object scope mismatch");
         size--;
-        target.write('}');
+        emitChar('}');
     }
 
     public void name(String name) throws IOException {
@@ -102,7 +160,7 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (name.length() > limits.maxDocumentChars())
             throw new IOException("JSON string budget exceeded");
         int firstSpecial = scanAndValidateString(name);
-        if (scope == OBJECT) target.write(',');
+        if (scope == OBJECT) emitChar(',');
         writeScannedString(name, firstSpecial);
         scopes[size - 1] = NAME;
     }
@@ -114,14 +172,14 @@ public final class JsonTokenWriter implements AutoCloseable {
             throw new IOException("JSON field name is not allowed in this scope");
         if (rawName.length() > limits.maxDocumentChars())
             throw new IOException("JSON string budget exceeded");
-        if (scope == OBJECT) target.write(',');
-        target.write(prequoted);
+        if (scope == OBJECT) emitChar(',');
+        emitString(prequoted);
         scopes[size - 1] = NAME;
     }
 
     /**
      * Fused fast path for compile-time ASCII record fields emitting {@code "name":} or
-     * {@code ,"name":} in a single {@code Writer.write(String)} call.
+     * {@code ,"name":} in a single write call.
      */
     public void trustedAsciiField(int rawNameLen, String firstFieldWithColon, String nextFieldWithColon)
             throws IOException {
@@ -130,18 +188,52 @@ public final class JsonTokenWriter implements AutoCloseable {
             throw new IOException("JSON field name is not allowed in this scope");
         if (rawNameLen > limits.maxDocumentChars())
             throw new IOException("JSON string budget exceeded");
-        target.write(scope == OBJECT ? nextFieldWithColon : firstFieldWithColon);
+        emitString(scope == OBJECT ? nextFieldWithColon : firstFieldWithColon);
         scopes[size - 1] = NAME_COLON;
+    }
+
+    /** Fast path for pre-validated plain ASCII strings (UUID, ISO-8601 temporals, ASCII enum names). */
+    public void trustedAsciiString(String value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        if (value.length() > limits.maxDocumentChars())
+            throw new IOException("JSON string budget exceeded");
+        beforeValue();
+        emitChar('"');
+        emitString(value);
+        emitChar('"');
+    }
+
+    /** Fast path for compile-time pre-quoted plain ASCII literals (e.g. {@code "\"ACTIVE\""}). */
+    public void trustedPreQuotedString(String prequoted) throws IOException {
+        if (prequoted == null) {
+            nullValue();
+            return;
+        }
+        if (prequoted.length() - 2 > limits.maxDocumentChars())
+            throw new IOException("JSON string budget exceeded");
+        beforeValue();
+        emitString(prequoted);
+    }
+
+    /** Fast path for already-validated canonical JSON number tokens (Double/Float/BigDecimal/BigInteger). */
+    public void trustedNumber(String token) throws IOException {
+        if (token.length() > limits.maxNumberDigits())
+            throw new IOException("JSON number budget exceeded");
+        beforeValue();
+        emitString(token);
     }
 
     public void nullValue() throws IOException {
         beforeValue();
-        target.write("null");
+        emitString("null");
     }
 
     public void value(boolean value) throws IOException {
         beforeValue();
-        target.write(value ? "true" : "false");
+        emitString(value ? "true" : "false");
     }
 
     public void value(Boolean value) throws IOException {
@@ -174,6 +266,11 @@ public final class JsonTokenWriter implements AutoCloseable {
             value(value.longValue());
             return;
         }
+        if (value instanceof BigDecimal || value instanceof BigInteger
+                || value instanceof Double || value instanceof Float) {
+            trustedNumber(JsonValues.numberToken(value, numberLimits));
+            return;
+        }
         number(JsonValues.numberToken(value, numberLimits));
     }
 
@@ -181,7 +278,7 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (value == Long.MIN_VALUE) {
             if (20 > limits.maxNumberDigits()) throw new IOException("JSON number budget exceeded");
             beforeValue();
-            target.write("-9223372036854775808");
+            emitString("-9223372036854775808");
             return;
         }
         int p = 20;
@@ -195,15 +292,29 @@ public final class JsonTokenWriter implements AutoCloseable {
         int len = 20 - p;
         if (len > limits.maxNumberDigits()) throw new IOException("JSON number budget exceeded");
         beforeValue();
-        target.write(numBuf, p, len);
+        emitChars(numBuf, p, len);
     }
 
     public void value(double value) throws IOException {
-        number(Double.toString(value));
+        if (!Double.isFinite(value)) throw new IOException("Invalid JSON number");
+        String token = Double.toString(value);
+        if (limits.maxNumberDigits() < 325) {
+            number(token);
+        } else {
+            beforeValue();
+            emitString(token);
+        }
     }
 
     public void value(float value) throws IOException {
-        number(Float.toString(value));
+        if (!Float.isFinite(value)) throw new IOException("Invalid JSON number");
+        String token = Float.toString(value);
+        if (limits.maxNumberDigits() < 46) {
+            number(token);
+        } else {
+            beforeValue();
+            emitString(token);
+        }
     }
 
     private void number(String token) throws IOException {
@@ -236,7 +347,7 @@ public final class JsonTokenWriter implements AutoCloseable {
         }
         if (i != length) throw new IOException("Invalid JSON number");
         beforeValue();
-        target.write(token);
+        emitString(token);
     }
 
     private static boolean digit(char value) {
@@ -266,42 +377,44 @@ public final class JsonTokenWriter implements AutoCloseable {
 
     private void writeScannedString(String value, int firstSpecial) throws IOException {
         int len = value.length();
-        target.write('"');
+        emitChar('"');
         if (firstSpecial < 0) {
-            target.write(value);
-            target.write('"');
+            emitString(value);
+            emitChar('"');
             return;
         }
         int plain = 0;
         for (int i = firstSpecial; i < len; i++) {
             char c = value.charAt(i);
             if (c >= 32 && c != '"' && c != '\\' && c != '\u2028' && c != '\u2029') continue;
-            if (i > plain) target.write(value, plain, i - plain);
+            if (i > plain) emitSubstring(value, plain, i - plain);
             switch (c) {
-                case '"' -> target.write("\\\"");
-                case '\\' -> target.write("\\\\");
-                case '\b' -> target.write("\\b");
-                case '\f' -> target.write("\\f");
-                case '\n' -> target.write("\\n");
-                case '\r' -> target.write("\\r");
-                case '\t' -> target.write("\\t");
-                case '\u2028' -> target.write("\\u2028");
-                case '\u2029' -> target.write("\\u2029");
+                case '"' -> emitString("\\\"");
+                case '\\' -> emitString("\\\\");
+                case '\b' -> emitString("\\b");
+                case '\f' -> emitString("\\f");
+                case '\n' -> emitString("\\n");
+                case '\r' -> emitString("\\r");
+                case '\t' -> emitString("\\t");
+                case '\u2028' -> emitString("\\u2028");
+                case '\u2029' -> emitString("\\u2029");
                 default -> {
-                    target.write("\\u00");
-                    target.write(HEX.charAt(c >>> 4));
-                    target.write(HEX.charAt(c & 15));
+                    emitString("\\u00");
+                    emitChar(HEX.charAt(c >>> 4));
+                    emitChar(HEX.charAt(c & 15));
                 }
             }
             plain = i + 1;
         }
-        if (len > plain) target.write(value, plain, len - plain);
-        target.write('"');
+        if (len > plain) emitSubstring(value, plain, len - plain);
+        emitChar('"');
     }
 
     public void flush() throws IOException {
         top();
-        target.flush();
+        if (target != null) {
+            target.flush();
+        }
     }
 
     @Override
@@ -309,6 +422,8 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (closed) return;
         if (size != 1 || scopes[0] != DONE) throw new IOException("Incomplete JSON document");
         closed = true;
-        target.flush();
+        if (target != null) {
+            target.flush();
+        }
     }
 }

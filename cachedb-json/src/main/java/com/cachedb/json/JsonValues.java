@@ -507,6 +507,50 @@ public final class JsonValues {
         JsonStrings.write(writer, value, limits);
     }
 
+    /** Fast path for pre-validated ASCII string values (UUID, ISO-8601 temporals). */
+    public static void trustedAsciiString(JsonTokenWriter writer, String value, JsonCodecLimits limits)
+            throws IOException {
+        if (value != null && value.length() > limits.maxDocumentChars()) {
+            throw new IOException("JSON string budget exceeded");
+        }
+        writer.trustedAsciiString(value);
+    }
+
+    /** Pre-quotes plain ASCII enum names once at class initialization; returns {@code null} if any constant needs escaping. */
+    public static String[] preQuoteEnumConstants(Enum<?>[] constants) {
+        String[] quoted = new String[constants.length];
+        for (int i = 0; i < constants.length; i++) {
+            String name = constants[i].name();
+            for (int j = 0; j < name.length(); j++) {
+                char c = name.charAt(j);
+                if (c < 0x20 || c >= 0x7F || c == '"' || c == '\\') {
+                    return null;
+                }
+            }
+            quoted[i] = "\"" + name + "\"";
+        }
+        return quoted;
+    }
+
+    /** Emits an enum constant using a pre-quoted ASCII lookup table when available. */
+    public static void enumValue(
+            JsonTokenWriter writer, Enum<?> value, String[] prequoted, JsonCodecLimits limits)
+            throws IOException {
+        if (value == null) {
+            writer.nullValue();
+            return;
+        }
+        if (prequoted != null) {
+            String literal = prequoted[value.ordinal()];
+            if (literal.length() - 2 > limits.maxDocumentChars()) {
+                throw new IOException("JSON string budget exceeded");
+            }
+            writer.trustedPreQuotedString(literal);
+            return;
+        }
+        JsonStrings.write(writer, value.name(), limits);
+    }
+
     public static void bool(JsonTokenWriter writer, Boolean value, JsonCodecLimits limits)
             throws IOException {
         writer.value(value);
@@ -534,14 +578,26 @@ public final class JsonValues {
 
     public static void number(JsonTokenWriter writer, double value, JsonCodecLimits limits)
             throws IOException {
-        validDouble(value, limits);
-        writer.value(value);
+        if (!Double.isFinite(value)) throw new IOException("Invalid or oversized JSON number");
+        String token = Double.toString(value);
+        if (limits.maxNumberDigits() < 325) {
+            if (token.length() > limits.maxNumberDigits())
+                throw new IOException("JSON number budget exceeded");
+            boundedExponent(token, limits);
+        }
+        writer.trustedNumber(token);
     }
 
     public static void number(JsonTokenWriter writer, float value, JsonCodecLimits limits)
             throws IOException {
-        validFloat(value, limits);
-        writer.value(value);
+        if (!Float.isFinite(value)) throw new IOException("Invalid or oversized JSON number");
+        String token = Float.toString(value);
+        if (limits.maxNumberDigits() < 46) {
+            if (token.length() > limits.maxNumberDigits())
+                throw new IOException("JSON number budget exceeded");
+            boundedExponent(token, limits);
+        }
+        writer.trustedNumber(token);
     }
 
     public static <T> void list(

@@ -11,12 +11,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 
 /**
  * Per-runtime admission gate, not a global resource. Owns its default virtual-thread executor;
@@ -31,15 +31,51 @@ public final class CacheAsyncExecutor implements AutoCloseable {
     public static final int MAX_CONCURRENT = 65_536;
     public static final Duration DEFAULT_SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
     private static final CompletableFuture<Void> COMPLETED_VOID = CompletableFuture.completedFuture(null);
+    private static final class PaddedPermits {
+        @SuppressWarnings("unused")
+        long p0, p1, p2, p3, p4, p5, p6, p7;
+        volatile int available;
+        @SuppressWarnings("unused")
+        long q0, q1, q2, q3, q4, q5, q6, q7;
+        private static final VarHandle AVAILABLE_VH;
+        static {
+            try {
+                AVAILABLE_VH = MethodHandles.lookup().findVarHandle(PaddedPermits.class, "available", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
+        PaddedPermits(int initial) {
+            this.available = initial;
+        }
+
+        boolean tryAcquire() {
+            for (;;) {
+                int cur = available;
+                if (cur <= 0) return false;
+                if (AVAILABLE_VH.compareAndSet(this, cur, cur - 1)) return true;
+            }
+        }
+
+        void release() {
+            AVAILABLE_VH.getAndAdd(this, 1);
+        }
+
+        int availablePermits() {
+            return available;
+        }
+    }
+
     private final int maxConcurrent;
     private final Executor executor;
     private final ExecutorService owned;
     private final TraceContextPropagator trace;
     private final Duration shutdownTimeout;
-    private final Semaphore permits;
+    private final PaddedPermits permits;
     // Canceled borrowed-executor queue entries still consume a dispatch slot until drained.
     // This prevents cancellation storms from growing even an unbounded borrowed queue.
-    private final Semaphore dispatchSlots;
+    private final PaddedPermits dispatchSlots;
     private final ReentrantLock lifecycle = new ReentrantLock();
     private final Condition idle = lifecycle.newCondition();
     private final AtomicInteger activeTasks = new AtomicInteger();
@@ -71,8 +107,8 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         this.trace = Objects.requireNonNull(trace, "trace");
         this.shutdownTimeout = checkedTimeout(shutdownTimeout);
         this.maxConcurrent = maxConcurrent;
-        permits = new Semaphore(maxConcurrent, false);
-        dispatchSlots = new Semaphore(maxConcurrent, false);
+        permits = new PaddedPermits(maxConcurrent);
+        dispatchSlots = new PaddedPermits(maxConcurrent);
         owned = executor == null ? Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("cachedb-async-", 0).inheritInheritableThreadLocals(false).factory()) : null;
         this.executor = executor == null ? owned : executor;
@@ -112,11 +148,11 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             // Clean unpooled virtual-thread fast path: when all 5 contexts are empty and we own
             // a thread-per-task VT executor (inheritInheritableThreadLocals=false), skip wrapper
             // lambdas and ThreadLocalMap initialization completely.
-            task.contextual = (owned != null && CacheAsyncContext.isAllEmpty(trace))
+            task.capturedContext = (owned != null && CacheAsyncContext.isAllEmpty(trace))
                     ? null
-                    : CacheAsyncContext.wrap(trace, task::invoke);
-            if (closed) { task.contextual = null; task.reject(new CacheAsyncRejectedException(CacheAsyncRejectedException.Reason.CLOSED)); }
-            else if (task.isCancelled()) { task.contextual = null; task.releaseDispatch(); }
+                    : CacheAsyncContext.CapturedContext.capture(trace);
+            if (closed) { task.capturedContext = null; task.reject(new CacheAsyncRejectedException(CacheAsyncRejectedException.Reason.CLOSED)); }
+            else if (task.isCancelled()) { task.capturedContext = null; task.releaseDispatch(); }
             else executor.execute(task);
         } catch (RuntimeException failure) {
             task.reject(new CacheAsyncRejectedException(
@@ -190,7 +226,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             return CompletableFuture.failedFuture(failure);
         }
         try {
-            task.contextual = CacheAsyncContext.wrap(trace, task::map);
+            task.capturedContext = CacheAsyncContext.CapturedContext.capture(trace);
             if (closed || task.isCancelRequested()) {
                 task.notStarted(closed ? new CacheAsyncRejectedException(CacheAsyncRejectedException.Reason.CLOSED)
                         : new java.util.concurrent.CancellationException("Async read cancelled before enqueue"));
@@ -199,7 +235,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             ExternalOperation<R> operation = Objects.requireNonNull(start.get(), "external operation");
             task.source = operation.result();
             operation.physical().whenComplete((ignored, problem) -> task.physicalFinished(problem));
-            operation.result().whenComplete(task::received);
+            operation.result().whenComplete(task);
             if (task.isCancelRequested()) operation.result().cancel(false);
         } catch (Throwable failure) {
             task.notStarted(failure);
@@ -218,8 +254,8 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         task.source = operation.result();
         operation.physical().whenComplete((ignored, failure) -> task.physicalFinished(failure));
         try {
-            task.contextual = CacheAsyncContext.wrap(trace, task::map);
-            operation.result().whenComplete(task::received);
+            task.capturedContext = CacheAsyncContext.CapturedContext.capture(trace);
+            operation.result().whenComplete(task);
         } catch (Throwable failure) {
             task.notStarted(failure);
             operation.result().cancel(false);
@@ -328,7 +364,8 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         }
     }
 
-    private final class ExternalTask<R, V> extends CompletableFuture<V> {
+    private final class ExternalTask<R, V> extends CompletableFuture<V>
+            implements BiConsumer<R, Throwable>, Runnable {
         private static final int FLAG_CANCEL_REQUESTED = 1;
         private static final int FLAG_FINISHED = 2;
         private static final int FLAG_PUBLISHED = 4;
@@ -360,7 +397,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         private volatile Throwable physicalFailure;
         private volatile Throwable failure;
         private volatile CompletableFuture<R> source;
-        private volatile Runnable contextual;
+        private volatile CacheAsyncContext.CapturedContext capturedContext;
         private java.util.function.Function<R, V> mapper;
         private R raw;
         private V value;
@@ -400,17 +437,27 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             }
         }
 
+        @Override public void accept(R response, Throwable problem) {
+            received(response, problem);
+        }
+
+        @Override public void run() {
+            map();
+        }
+
         void received(R response, Throwable problem) {
             raw = response;
             failure = unwrapCompletion(problem);
-            try { contextual.run(); }
-            catch (Throwable contextFailure) {
+            try {
+                CacheAsyncContext.CapturedContext ctx = capturedContext;
+                if (ctx != null) ctx.run(this);
+            } catch (Throwable contextFailure) {
                 if (failure != null && failure != contextFailure) contextFailure.addSuppressed(failure);
                 failure = contextFailure;
             } finally {
                 raw = null;
                 mapper = null;
-                contextual = null;
+                capturedContext = null;
                 callbackDone = true;
                 publishIfFinished();
             }
@@ -433,7 +480,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             if (source == null) physicalDone = true;
             raw = null;
             mapper = null;
-            contextual = null;
+            capturedContext = null;
             callbackDone = true;
             publishIfFinished();
         }
@@ -528,7 +575,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
         private volatile int state = QUEUED;
         private volatile int flags;
         private volatile Callable<V> operation;
-        private volatile Runnable contextual;
+        private volatile CacheAsyncContext.CapturedContext capturedContext;
         private volatile Thread submittingThread = Thread.currentThread();
         private V value;
         private Throwable failure;
@@ -576,9 +623,9 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             PUBLISHERS_VH.getAndAdd(this, 1);
             try {
                 try {
-                    Runnable ctx = contextual;
+                    CacheAsyncContext.CapturedContext ctx = capturedContext;
                     if (ctx == null) invoke();
-                    else ctx.run();
+                    else ctx.run(this::invoke);
                 }
                 catch (Throwable contextFailure) {
                     if (failure != null && failure != contextFailure) contextFailure.addSuppressed(failure);
@@ -586,7 +633,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
                 }
             } finally {
                 operation = null;
-                contextual = null;
+                capturedContext = null;
                 state = DONE;
                 releasePermitOnce();
                 releaseDispatch();
@@ -621,7 +668,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             try {
                 if (STATE_VH.compareAndSet(this, QUEUED, DONE)) {
                     operation = null;
-                    contextual = null;
+                    capturedContext = null;
                     releasePermitOnce();
                     detached = true;
                 }
@@ -643,7 +690,7 @@ public final class CacheAsyncExecutor implements AutoCloseable {
             try {
                 if (STATE_VH.compareAndSet(this, QUEUED, DONE)) {
                     operation = null;
-                    contextual = null;
+                    capturedContext = null;
                     rejected.increment();
                     releasePermitOnce();
                     releaseDispatch();

@@ -45,6 +45,35 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     private static final String FIELD_JOB_ID = "jobId";
     private static final String FIELD_ROUTE = "route";
     private static final String FIELD_PAYLOAD = "payloadJson";
+    private static final String CLAIM_AND_START_SCRIPT = """
+            local cur = redis.call('HMGET', KEYS[1], 'status', 'attempt', 'submittedAtEpochMillis', 'checkpointJson', 'traceMetadata')
+            local st = cur[1]
+            if st == 'COMPLETED' or st == 'FAILED' then
+              return {'TERMINAL'}
+            end
+            local nextAttempt = (tonumber(cur[2]) or 0) + 1
+            local submittedAt = cur[3] or ARGV[4]
+            redis.call('HDEL', KEYS[1], 'resultJson', 'errorType', 'errorMessage')
+            if not st then
+              redis.call('HSET', KEYS[1],
+                'jobId', ARGV[1], 'route', ARGV[2], 'status', 'RUNNING',
+                'ownerInstanceId', ARGV[3], 'submittedAtEpochMillis', submittedAt,
+                'attempt', tostring(nextAttempt), 'startedAtEpochMillis', ARGV[4],
+                'payloadJson', ARGV[5])
+            else
+              redis.call('HSET', KEYS[1],
+                'jobId', ARGV[1], 'route', ARGV[2], 'status', 'RUNNING',
+                'ownerInstanceId', ARGV[3], 'submittedAtEpochMillis', submittedAt,
+                'attempt', tostring(nextAttempt), 'startedAtEpochMillis', ARGV[4])
+            end
+            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[6]))
+            return {'STARTED', tostring(nextAttempt), submittedAt, cur[4] or '', cur[5] or ''}
+            """;
+    private static final String[] FIND_FIELDS = {
+            FIELD_JOB_ID, FIELD_ROUTE, "status", "ownerInstanceId",
+            "submittedAtEpochMillis", "startedAtEpochMillis", "finishedAtEpochMillis",
+            "resultJson", "errorType", "errorMessage"
+    };
     private static final String SUBMIT_ATOMIC_SCRIPT = """
             if redis.call('XLEN', KEYS[1]) >= tonumber(ARGV[1]) then return false end
             redis.call('HSET', KEYS[2], unpack(ARGV, 7))
@@ -91,6 +120,7 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     private final long claimIntervalNanos;
     private final long heartbeatIntervalMillis;
     private final ConcurrentHashMap<StreamEntryID, ActiveJob> activeJobs = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong sharedNextClaimAtNanos = new java.util.concurrent.atomic.AtomicLong();
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     private static final class ActiveJob {
@@ -232,35 +262,39 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
             return;
         }
         String nowStr = Long.toString(Instant.now().toEpochMilli());
+        StreamEntryID[] dueIds = new StreamEntryID[due.size()];
+        for (int i = 0; i < due.size(); i++) {
+            dueIds[i] = due.get(i).entryId;
+        }
         try {
             var pipe = tryPipeline();
             if (pipe != null) {
                 try (pipe) {
+                    pipe.xclaimJustId(
+                            streamKey,
+                            consumerGroup,
+                            ownerInstanceId,
+                            0L,
+                            heartbeatClaimParams,
+                            dueIds);
                     for (int i = 0; i < due.size(); i++) {
                         ActiveJob job = due.get(i);
-                        pipe.xclaimJustId(
-                                streamKey,
-                                consumerGroup,
-                                ownerInstanceId,
-                                0L,
-                                heartbeatClaimParams,
-                                job.entryId);
                         pipe.hset(job.jobKey, "heartbeatAtEpochMillis", nowStr);
                         pipe.expire(job.jobKey, statusTtlSeconds);
                     }
                     pipe.sync();
                 }
             } else {
+                jedis.commands()
+                        .xclaimJustId(
+                                streamKey,
+                                consumerGroup,
+                                ownerInstanceId,
+                                0L,
+                                heartbeatClaimParams,
+                                dueIds);
                 for (int i = 0; i < due.size(); i++) {
                     ActiveJob job = due.get(i);
-                    jedis.commands()
-                            .xclaimJustId(
-                                    streamKey,
-                                    consumerGroup,
-                                    ownerInstanceId,
-                                    0L,
-                                    heartbeatClaimParams,
-                                    job.entryId);
                     jedis.commands().hset(job.jobKey, Map.of("heartbeatAtEpochMillis", nowStr));
                     jedis.commands().expire(job.jobKey, statusTtlSeconds);
                 }
@@ -382,7 +416,22 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         if (jobId == null || jobId.isBlank()) {
             return Optional.empty();
         }
-        Map<String, String> fields = jedis.commands().hgetAll(key(jobId.trim()));
+        String redisKey = key(jobId.trim());
+        List<String> values = jedis.commands().hmget(redisKey, FIND_FIELDS);
+        if (values != null && values.size() == FIND_FIELDS.length) {
+            if (values.get(2) == null) {
+                return Optional.empty();
+            }
+            LinkedHashMap<String, String> fields = LinkedHashMap.newLinkedHashMap(FIND_FIELDS.length);
+            for (int i = 0; i < FIND_FIELDS.length; i++) {
+                String v = values.get(i);
+                if (v != null) {
+                    fields.put(FIND_FIELDS[i], v);
+                }
+            }
+            return Optional.of(fromFields(fields));
+        }
+        Map<String, String> fields = jedis.commands().hgetAll(redisKey);
         return fields == null || fields.isEmpty()
                 ? Optional.empty()
                 : Optional.of(fromFields(fields));
@@ -405,19 +454,19 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     }
 
     private void workerLoop() {
-        long nextClaimAtNanos = 0L;
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
                 long now = System.nanoTime();
-                if (now >= nextClaimAtNanos) {
+                long scheduled = sharedNextClaimAtNanos.get();
+                if (now >= scheduled && sharedNextClaimAtNanos.compareAndSet(scheduled, now + claimIntervalNanos)) {
                     List<StreamEntry> claimed = claimAbandoned();
                     if (!claimed.isEmpty()) {
+                        if (claimed.size() >= 8) {
+                            sharedNextClaimAtNanos.set(0L);
+                        }
                         claimed.forEach(this::processEntry);
-                        // Re-check immediately only if a full claim page was returned.
-                        nextClaimAtNanos = claimed.size() >= 8 ? 0L : System.nanoTime() + claimIntervalNanos;
                         continue;
                     }
-                    nextClaimAtNanos = now + claimIntervalNanos;
                 }
                 var streams =
                         jedis.commands()
@@ -468,69 +517,123 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                     1);
             return;
         }
-        // 5-field HMGET skips downloading payloadJson/resultJson/error fields; falls back to HGETALL for sparse test mocks.
         String jobKey = key(jobId);
-        String existingStatus;
-        String attemptStr;
-        String submittedAtStr;
+        CacheDistributedJobHandler<?> handler = handlers.get(route);
+        int attempt;
+        long submittedAt;
+        long startedAt = Instant.now().toEpochMilli();
         String checkpointJson;
         String storedTrace;
-        List<String> meta = jedis.commands().hmget(
-                jobKey, "status", "attempt", "submittedAtEpochMillis", "checkpointJson", "traceMetadata");
-        if (meta != null && meta.size() == 5) {
-            existingStatus = meta.get(0);
-            attemptStr = meta.get(1);
-            submittedAtStr = meta.get(2);
-            checkpointJson = meta.get(3);
-            storedTrace = meta.get(4);
-        } else {
-            Map<String, String> storedFields = jedis.commands().hgetAll(jobKey);
-            if (storedFields == null) {
-                storedFields = Map.of();
+        boolean atomicClaimed = false;
+        if (handler != null) {
+            try {
+                Object evalResult = jedis.eval(
+                        CLAIM_AND_START_SCRIPT,
+                        List.of(jobKey),
+                        List.of(
+                                jobId,
+                                route,
+                                ownerInstanceId,
+                                Long.toString(startedAt),
+                                payloadJson,
+                                Integer.toString(statusTtlSeconds)));
+                if (evalResult instanceof List<?> list && !list.isEmpty()) {
+                    String tag = String.valueOf(list.get(0));
+                    if ("TERMINAL".equals(tag)) {
+                        acknowledge(entry);
+                        return;
+                    }
+                    if ("STARTED".equals(tag) && list.size() >= 5) {
+                        attempt = parseInt(String.valueOf(list.get(1)), 1);
+                        submittedAt = parseLong(String.valueOf(list.get(2)), startedAt);
+                        String cp = list.get(3) == null ? "" : String.valueOf(list.get(3));
+                        String tr = list.get(4) == null ? "" : String.valueOf(list.get(4));
+                        checkpointJson = cp.isEmpty() ? null : cp;
+                        storedTrace = tr.isEmpty() ? null : tr;
+                        atomicClaimed = true;
+                    } else {
+                        attempt = 0;
+                        submittedAt = startedAt;
+                        checkpointJson = null;
+                        storedTrace = null;
+                    }
+                } else {
+                    attempt = 0;
+                    submittedAt = startedAt;
+                    checkpointJson = null;
+                    storedTrace = null;
+                }
+            } catch (UnsupportedOperationException fallback) {
+                attempt = 0;
+                submittedAt = startedAt;
+                checkpointJson = null;
+                storedTrace = null;
             }
-            existingStatus = storedFields.get("status");
-            attemptStr = storedFields.get("attempt");
-            submittedAtStr = storedFields.get("submittedAtEpochMillis");
-            checkpointJson = storedFields.get("checkpointJson");
-            storedTrace = storedFields.get("traceMetadata");
+        } else {
+            attempt = 0;
+            submittedAt = startedAt;
+            checkpointJson = null;
+            storedTrace = null;
         }
-        if (existingStatus != null && isTerminalStatusName(existingStatus)) {
-            acknowledge(entry);
-            return;
-        }
-        CacheDistributedJobHandler<?> handler = handlers.get(route);
-        if (handler == null) {
-            Map<String, String> fallback = new LinkedHashMap<>(4);
-            if (submittedAtStr != null) fallback.put("submittedAtEpochMillis", submittedAtStr);
-            if (checkpointJson != null) fallback.put("checkpointJson", checkpointJson);
-            fallback.put(FIELD_PAYLOAD, payloadJson);
-            terminalFailure(
-                    entry,
-                    jobId,
-                    route,
-                    "MissingHandler",
-                    "No handler is registered for route=" + route,
-                    1,
-                    fallback);
-            return;
-        }
-        int attempt = parseInt(attemptStr, 0) + 1;
-        long submittedAt =
-                parseLong(submittedAtStr, Instant.now().toEpochMilli());
-        long startedAt = Instant.now().toEpochMilli();
-        CacheDistributedJobSnapshot runningSnapshot =
-                new CacheDistributedJobSnapshot(
+        if (!atomicClaimed) {
+            // 5-field HMGET skips downloading payloadJson/resultJson/error fields; falls back to HGETALL for sparse test mocks.
+            String existingStatus;
+            String attemptStr;
+            String submittedAtStr;
+            List<String> meta = jedis.commands().hmget(
+                    jobKey, "status", "attempt", "submittedAtEpochMillis", "checkpointJson", "traceMetadata");
+            if (meta != null && meta.size() == 5) {
+                existingStatus = meta.get(0);
+                attemptStr = meta.get(1);
+                submittedAtStr = meta.get(2);
+                checkpointJson = meta.get(3);
+                storedTrace = meta.get(4);
+            } else {
+                Map<String, String> storedFields = jedis.commands().hgetAll(jobKey);
+                if (storedFields == null) {
+                    storedFields = Map.of();
+                }
+                existingStatus = storedFields.get("status");
+                attemptStr = storedFields.get("attempt");
+                submittedAtStr = storedFields.get("submittedAtEpochMillis");
+                checkpointJson = storedFields.get("checkpointJson");
+                storedTrace = storedFields.get("traceMetadata");
+            }
+            if (existingStatus != null && isTerminalStatusName(existingStatus)) {
+                acknowledge(entry);
+                return;
+            }
+            if (handler == null) {
+                Map<String, String> fallback = new LinkedHashMap<>(4);
+                if (submittedAtStr != null) fallback.put("submittedAtEpochMillis", submittedAtStr);
+                if (checkpointJson != null) fallback.put("checkpointJson", checkpointJson);
+                if (existingStatus == null) fallback.put(FIELD_PAYLOAD, payloadJson);
+                terminalFailure(
+                        entry,
                         jobId,
                         route,
-                        CacheDistributedJobState.RUNNING,
-                        ownerInstanceId,
-                        submittedAt,
-                        startedAt,
-                        null,
-                        null,
-                        null);
-        // payloadJson is immutable once written at submit(); only rewrite if the hash expired/was absent.
-        store(runningSnapshot, null, existingStatus == null ? payloadJson : null, attempt, null);
+                        "MissingHandler",
+                        "No handler is registered for route=" + route,
+                        1,
+                        fallback);
+                return;
+            }
+            attempt = parseInt(attemptStr, 0) + 1;
+            submittedAt = parseLong(submittedAtStr, startedAt);
+            CacheDistributedJobSnapshot runningSnapshot =
+                    new CacheDistributedJobSnapshot(
+                            jobId,
+                            route,
+                            CacheDistributedJobState.RUNNING,
+                            ownerInstanceId,
+                            submittedAt,
+                            startedAt,
+                            null,
+                            null,
+                            null);
+            // payloadJson is immutable once written at submit(); only rewrite if the hash expired/was absent.
+            store(runningSnapshot, null, existingStatus == null ? payloadJson : null, attempt, null);
+        }
         heartbeatExecutor();
         ActiveJob active = new ActiveJob(
                 entry.getID(), jobKey, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(heartbeatIntervalMillis));
@@ -586,16 +689,28 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                         null);
                 sleep(retryBackoffMillis);
             } else {
-                terminalFailure(
+                // Already have submittedAt/startedAt/checkpointJson and payloadJson is already persisted in Redis.
+                storeAndAcknowledge(
                         entry,
-                        jobId,
-                        route,
-                        exception.getClass().getSimpleName(),
-                        "Job failed after "
-                                + attempt
-                                + " attempt(s); inspect logs using jobId="
-                                + jobId,
-                        attempt);
+                        new CacheDistributedJobSnapshot(
+                                jobId,
+                                route,
+                                CacheDistributedJobState.FAILED,
+                                ownerInstanceId,
+                                submittedAt,
+                                startedAt,
+                                Instant.now().toEpochMilli(),
+                                null,
+                                new CacheDistributedJobSnapshot.JobError(
+                                        exception.getClass().getSimpleName(),
+                                        "Job failed after "
+                                                + attempt
+                                                + " attempt(s); inspect logs using jobId="
+                                                + jobId)),
+                        null,
+                        null,
+                        attempt,
+                        checkpointJson);
             }
         } finally {
             activeJobs.remove(entry.getID(), active);

@@ -129,15 +129,36 @@ public interface RedisClientOperations extends AutoCloseable {
             if (total > maxBytes) throw new IllegalStateException("Payload read byte budget exceeded");
         }
         var replies = new ArrayList<redis.clients.jedis.Response<Object>>(keys.size());
+        boolean useSha = RedisScriptCache.supportsEvalsha(commands());
         try (var pipeline = pipeline()) {
-            for (int i = 0; i < keys.size(); i++) replies.add(pipeline.eval("""
-                    if redis.call('STRLEN',KEYS[1])>tonumber(ARGV[1]) then return redis.error_reply('Payload grew during bounded read') end
-                    return redis.call('GET',KEYS[1])
-                    """, List.of(keys.get(i)),List.of(Long.toString(lengths.get(i).get()))));
+            for (int i = 0; i < keys.size(); i++) {
+                List<String> k = List.of(keys.get(i));
+                List<String> a = List.of(Long.toString(lengths.get(i).get()));
+                replies.add(useSha
+                        ? pipeline.evalsha(RedisFacetIndexScripts.BOUNDED_SINGLE_GET_SHA, k, a)
+                        : pipeline.eval(RedisFacetIndexScripts.BOUNDED_SINGLE_GET, k, a));
+            }
             pipeline.sync();
         }
         var values = new ArrayList<String>(keys.size());
-        for (var reply : replies) { Object value = reply.get(); values.add(value == null ? null : value.toString()); }
+        for (int i = 0; i < replies.size(); i++) {
+            Object value;
+            try {
+                value = replies.get(i).get();
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                value = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_GET,
+                        List.of(keys.get(i)), List.of(Long.toString(lengths.get(i).get())));
+            } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
+                String msg = denied.getMessage();
+                if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
+                    value = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_GET,
+                            List.of(keys.get(i)), List.of(Long.toString(lengths.get(i).get())));
+                } else {
+                    throw denied;
+                }
+            }
+            values.add(value == null ? null : value.toString());
+        }
         return values;
     }
 
@@ -550,19 +571,33 @@ public interface RedisClientOperations extends AutoCloseable {
         }
         byte[] one = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("1");
         byte[] zero = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("0");
+        List<byte[]> bKeys = List.of(
+                RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(indexKey),
+                RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstonePrefix),
+                RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(entityPrefix));
+        List<byte[]> bArgs = List.of(
+                RedisBinaryKeyPrefixes.encodeLongAscii(offset),
+                RedisBinaryKeyPrefixes.encodeLongAscii(limit),
+                reverse ? one : zero,
+                includeTtl ? one : zero);
         Object raw;
         try {
-            raw = commands().eval(
-                    RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW_BYTES,
-                    List.of(
-                            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(indexKey),
-                            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstonePrefix),
-                            RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(entityPrefix)),
-                    List.of(
-                            RedisBinaryKeyPrefixes.encodeLongAscii(offset),
-                            RedisBinaryKeyPrefixes.encodeLongAscii(limit),
-                            reverse ? one : zero,
-                            includeTtl ? one : zero));
+            if (RedisScriptCache.supportsEvalsha(commands())) {
+                try {
+                    raw = commands().evalsha(RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW_SHA_BYTES, bKeys, bArgs);
+                } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                    raw = commands().eval(RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW_BYTES, bKeys, bArgs);
+                } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
+                    String msg = denied.getMessage();
+                    if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
+                        raw = commands().eval(RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW_BYTES, bKeys, bArgs);
+                    } else {
+                        throw denied;
+                    }
+                }
+            } else {
+                raw = commands().eval(RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW_BYTES, bKeys, bArgs);
+            }
         } catch (UnsupportedOperationException unsupported) {
             return Optional.empty();
         }
@@ -614,15 +649,34 @@ public interface RedisClientOperations extends AutoCloseable {
             if (total > maxMembers) throw new IllegalStateException("CacheDB materialized membership budget exceeded");
         }
         var responses = new LinkedHashMap<String, redis.clients.jedis.Response<Object>>();
-        String script = "local n=redis.call('SCARD',KEYS[1]); if n>tonumber(ARGV[1]) then "
-                + "return redis.error_reply('CacheDB candidate budget exceeded') end; return redis.call('SMEMBERS',KEYS[1])";
+        boolean useSha = RedisScriptCache.supportsEvalsha(commands());
         try (var pipeline = pipeline()) {
-            for (String key : distinct)
-                responses.put(key, pipeline.eval(script, List.of(key), List.of(String.valueOf(cardinalities.get(key).get()))));
+            for (String key : distinct) {
+                List<String> k = List.of(key);
+                List<String> a = List.of(String.valueOf(cardinalities.get(key).get()));
+                responses.put(key, useSha
+                        ? pipeline.evalsha(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS_SHA, k, a)
+                        : pipeline.eval(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS, k, a));
+            }
             pipeline.sync();
             for (var entry : responses.entrySet()) {
+                Object raw;
+                try {
+                    raw = entry.getValue().get();
+                } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                    raw = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS,
+                            List.of(entry.getKey()), List.of(String.valueOf(cardinalities.get(entry.getKey()).get())));
+                } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
+                    String msg = denied.getMessage();
+                    if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
+                        raw = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS,
+                                List.of(entry.getKey()), List.of(String.valueOf(cardinalities.get(entry.getKey()).get())));
+                    } else {
+                        throw denied;
+                    }
+                }
                 var members = new LinkedHashSet<String>();
-                for (Object value : (List<?>) entry.getValue().get()) members.add(String.valueOf(value));
+                for (Object value : (List<?>) raw) members.add(String.valueOf(value));
                 result.put(entry.getKey(), members);
             }
         }
@@ -898,6 +952,17 @@ final class RedisFacetIndexScripts {
             """;
     static final byte[] ORDERED_PAYLOAD_WINDOW_BYTES =
             ORDERED_PAYLOAD_WINDOW.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    static final byte[] ORDERED_PAYLOAD_WINDOW_SHA_BYTES =
+            RedisScriptCache.sha1Hex(ORDERED_PAYLOAD_WINDOW).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    static final String BOUNDED_SINGLE_GET = """
+            if redis.call('STRLEN',KEYS[1])>tonumber(ARGV[1]) then return redis.error_reply('Payload grew during bounded read') end
+            return redis.call('GET',KEYS[1])
+            """;
+    static final String BOUNDED_SINGLE_GET_SHA = RedisScriptCache.sha1Hex(BOUNDED_SINGLE_GET);
+    static final String BOUNDED_SINGLE_SMEMBERS =
+            "local n=redis.call('SCARD',KEYS[1]); if n>tonumber(ARGV[1]) then "
+                    + "return redis.error_reply('CacheDB candidate budget exceeded') end; return redis.call('SMEMBERS',KEYS[1])";
+    static final String BOUNDED_SINGLE_SMEMBERS_SHA = RedisScriptCache.sha1Hex(BOUNDED_SINGLE_SMEMBERS);
 
     static String script(boolean compact) { return compact ? COMPACT : ROWS; }
 

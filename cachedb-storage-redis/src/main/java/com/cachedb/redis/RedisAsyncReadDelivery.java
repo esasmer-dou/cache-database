@@ -1,22 +1,51 @@
 package com.reactor.cachedb.redis;
 
 import com.reactor.cachedb.core.async.CacheAsyncExecutor;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.locks.ReentrantLock;
 
-/** One bounded decoded-result owner. No worker waits for another future. */
+/**
+ * Lock-free bounded decoded-result owner using a single {@link VarHandle} state bitfield
+ * (eliminating {@code ReentrantLock} + {@code NonfairSync} allocation and 6-8 lock ops per read).
+ */
 final class RedisAsyncReadDelivery<V> {
+    private static final int FLAG_BOUND = 1 << 0;
+    private static final int FLAG_SETUP_DONE = 1 << 1;
+    private static final int FLAG_PRODUCER_DONE = 1 << 2;
+    private static final int FLAG_SOURCE_DONE = 1 << 3;
+    private static final int FLAG_DELIVERY_DONE = 1 << 4;
+    private static final int FLAG_TERMINAL = 1 << 5;
+    private static final int FLAG_CANCEL_WANTED = 1 << 6;
+    private static final int FLAG_RELEASED = 1 << 7;
+    private static final int CALLBACK_UNIT = 1 << 8;
+    private static final int CALLBACK_MASK = ~0xFF;
+    private static final int IDLE_REQUIRED =
+            FLAG_BOUND | FLAG_SETUP_DONE | FLAG_PRODUCER_DONE | FLAG_SOURCE_DONE | FLAG_DELIVERY_DONE;
+
+    private static final VarHandle STATE_VH;
+    private static final VarHandle DECODED_BYTES_VH;
+    private static final VarHandle DUPLICATE_BYTES_VH;
+    static {
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            STATE_VH = lookup.findVarHandle(RedisAsyncReadDelivery.class, "state", int.class);
+            DECODED_BYTES_VH = lookup.findVarHandle(RedisAsyncReadDelivery.class, "decodedBytes", long.class);
+            DUPLICATE_BYTES_VH = lookup.findVarHandle(RedisAsyncReadDelivery.class, "duplicateBytes", long.class);
+        } catch (ReflectiveOperationException impossible) {
+            throw new ExceptionInInitializerError(impossible);
+        }
+    }
+
     private final RedisAsyncReadBudget.Lease lease;
-    private final ReentrantLock lock = new ReentrantLock();
     private final Result result = new Result();
-    private CompletableFuture<V> source;
-    private boolean bound, setupDone, producerDone, sourceDone, deliveryDone, terminal, released;
-    private boolean cancelWanted;
-    private int callbacks;
-    private long decodedBytes, duplicateBytes;
+    private volatile CompletableFuture<V> source;
+    private volatile int state;
+    private volatile long decodedBytes;
+    private volatile long duplicateBytes;
 
     RedisAsyncReadDelivery(RedisAsyncReadBudget.Lease lease) {
         this.lease = Objects.requireNonNull(lease);
@@ -27,29 +56,33 @@ final class RedisAsyncReadDelivery<V> {
 
     /** Charge BEFORE decoding, including rejected/cancelled rows which would otherwise allocate first. */
     void charge(long bytes) {
-        lock.lock();
-        try {
-            if (terminal) throw new CancellationException("Async read delivery stopped");
-            if (bytes < 0 || bytes > RedisAsyncReadBudget.CONTENT_BYTES - decodedBytes)
+        for (;;) {
+            if ((state & FLAG_TERMINAL) != 0) throw new CancellationException("Async read delivery stopped");
+            long cur = decodedBytes;
+            if (bytes < 0 || bytes > RedisAsyncReadBudget.CONTENT_BYTES - cur)
                 throw new IllegalArgumentException("Async decoded input exceeds 16 MiB");
-            decodedBytes += bytes;
-        } finally { lock.unlock(); }
+            if (DECODED_BYTES_VH.compareAndSet(this, cur, cur + bytes)) {
+                if ((state & FLAG_TERMINAL) != 0) throw new CancellationException("Async read delivery stopped");
+                return;
+            }
+        }
     }
 
     void chargeDuplicate(long bytes) {
-        lock.lock();
-        try {
-            if (terminal) throw new CancellationException("Async read delivery stopped");
-            if (bytes < 0 || bytes > RedisAsyncReadBudget.CONTENT_BYTES - duplicateBytes)
+        for (;;) {
+            if ((state & FLAG_TERMINAL) != 0) throw new CancellationException("Async read delivery stopped");
+            long cur = duplicateBytes;
+            if (bytes < 0 || bytes > RedisAsyncReadBudget.CONTENT_BYTES - cur)
                 throw new IllegalArgumentException("Async duplicate decode input exceeds 16 MiB");
-            duplicateBytes += bytes;
-        } finally { lock.unlock(); }
+            if (DUPLICATE_BYTES_VH.compareAndSet(this, cur, cur + bytes)) {
+                if ((state & FLAG_TERMINAL) != 0) throw new CancellationException("Async read delivery stopped");
+                return;
+            }
+        }
     }
 
     void checkActive() {
-        lock.lock();
-        try { if (terminal) throw new CancellationException("Async read delivery stopped"); }
-        finally { lock.unlock(); }
+        if ((state & FLAG_TERMINAL) != 0) throw new CancellationException("Async read delivery stopped");
     }
 
     <R> R decode(long bytes, java.util.function.Supplier<R> decoder) {
@@ -59,18 +92,15 @@ final class RedisAsyncReadDelivery<V> {
 
     void bind(CompletableFuture<V> data, CompletableFuture<Void> producer) {
         Objects.requireNonNull(data); Objects.requireNonNull(producer);
-        boolean cancel;
-        lock.lock();
-        try {
-            if (bound) throw new IllegalStateException("Async result is already bound");
-            bound = true;
-            source = data;
-            cancel = cancelWanted;
-        } finally { lock.unlock(); }
+        for (;;) {
+            int s = state;
+            if ((s & FLAG_BOUND) != 0) throw new IllegalStateException("Async result is already bound");
+            if (STATE_VH.compareAndSet(this, s, s | FLAG_BOUND)) break;
+        }
+        source = data;
+        boolean cancel = (state & FLAG_CANCEL_WANTED) != 0;
         producer.whenComplete((ignored, failure) -> {
-            lock.lock();
-            try { producerDone = true; }
-            finally { lock.unlock(); }
+            STATE_VH.getAndBitwiseOr(this, FLAG_PRODUCER_DONE);
             releaseIfIdle();
         });
         data.whenComplete(this::received);
@@ -82,31 +112,31 @@ final class RedisAsyncReadDelivery<V> {
     }
 
     void finishSetup() {
-        lock.lock();
-        try { setupDone = true; }
-        finally { lock.unlock(); }
+        STATE_VH.getAndBitwiseOr(this, FLAG_SETUP_DONE);
         releaseIfIdle();
     }
 
     void failSetup(Throwable failure) {
-        boolean needsBinding;
-        lock.lock();
-        try { needsBinding = !bound; }
-        finally { lock.unlock(); }
-        if (needsBinding) bind(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null));
-        else abort(failure);
+        if ((state & FLAG_BOUND) == 0) {
+            try {
+                bind(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null));
+                return;
+            } catch (IllegalStateException alreadyBound) {
+                // Concurrent bind won; abort below.
+            }
+        }
+        abort(failure);
     }
 
     private void received(V value, Throwable failure) {
+        source = null;
         boolean publish;
-        lock.lock();
-        try {
-            source = null;
-            sourceDone = true;
-            callbacks++;
-            publish = !terminal;
-            if (publish) terminal = true;
-        } finally { lock.unlock(); }
+        for (;;) {
+            int s = state;
+            publish = (s & FLAG_TERMINAL) == 0;
+            int next = (s | FLAG_SOURCE_DONE | (publish ? FLAG_TERMINAL : 0)) + CALLBACK_UNIT;
+            if (STATE_VH.compareAndSet(this, s, next)) break;
+        }
         try {
             if (publish) {
                 lease.stopDeliveryDeadline();
@@ -114,23 +144,23 @@ final class RedisAsyncReadDelivery<V> {
                 else result.completeExceptionally(unwrap(failure));
             }
         } finally {
-            lock.lock();
-            try { if (publish) deliveryDone = true; callbacks--; }
-            finally { lock.unlock(); }
+            for (;;) {
+                int s = state;
+                int next = (s - CALLBACK_UNIT) | (publish ? FLAG_DELIVERY_DONE : 0);
+                if (STATE_VH.compareAndSet(this, s, next)) break;
+            }
             releaseIfIdle();
         }
     }
 
     private boolean abort(Throwable failure) {
-        CompletableFuture<V> active;
-        lock.lock();
-        try {
-            if (terminal) return false;
-            terminal = true;
-            cancelWanted = true;
-            callbacks++;
-            active = source;
-        } finally { lock.unlock(); }
+        for (;;) {
+            int s = state;
+            if ((s & FLAG_TERMINAL) != 0) return false;
+            int next = (s | FLAG_TERMINAL | FLAG_CANCEL_WANTED) + CALLBACK_UNIT;
+            if (STATE_VH.compareAndSet(this, s, next)) break;
+        }
+        CompletableFuture<V> active = source;
         try {
             lease.stopDeliveryDeadline();
             // Publish the deadline before a third-party cancel hook can block or throw.
@@ -139,9 +169,11 @@ final class RedisAsyncReadDelivery<V> {
             if (active != null) cancelSource(active);
             return true;
         } finally {
-            lock.lock();
-            try { deliveryDone = true; callbacks--; }
-            finally { lock.unlock(); }
+            for (;;) {
+                int s = state;
+                int next = (s - CALLBACK_UNIT) | FLAG_DELIVERY_DONE;
+                if (STATE_VH.compareAndSet(this, s, next)) break;
+            }
             releaseIfIdle();
         }
     }
@@ -154,16 +186,19 @@ final class RedisAsyncReadDelivery<V> {
     }
 
     private void releaseIfIdle() {
-        boolean release = false;
-        lock.lock();
-        try {
-            if (!released && setupDone && bound && producerDone && sourceDone && deliveryDone && callbacks == 0) {
-                released = true;
-                source = null;
-                release = true;
+        for (;;) {
+            int s = state;
+            if ((s & FLAG_RELEASED) != 0
+                    || (s & IDLE_REQUIRED) != IDLE_REQUIRED
+                    || (s & CALLBACK_MASK) != 0) {
+                return;
             }
-        } finally { lock.unlock(); }
-        if (release) lease.close();
+            if (STATE_VH.compareAndSet(this, s, s | FLAG_RELEASED)) {
+                source = null;
+                lease.close();
+                return;
+            }
+        }
     }
 
     private final class Result extends CompletableFuture<V> {

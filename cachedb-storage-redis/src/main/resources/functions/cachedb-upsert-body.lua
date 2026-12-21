@@ -139,7 +139,11 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
     else
         redis.call('DEL', entityKey)
     end
-    redis.call('DEL', tombstoneKey)
+    if batchCtx and batchCtx.tombstones then
+        batchCtx.tombstones[#batchCtx.tombstones + 1] = tombstoneKey
+    else
+        redis.call('DEL', tombstoneKey)
+    end
 
     local fields
     if compactMode then
@@ -213,11 +217,23 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
     end
 
     if durableCompaction then
-        local payloadExists = redis.call('EXISTS', compactionPayloadKey)
-        if payloadExists == 1 then
-            if compactMode then
-                redis.call('DEL', compactionPayloadKey)
+        local payloadCreated
+        if compactMode then
+            local expectedFields = #fields / 2
+            local added = redis.call('HSET', compactionPayloadKey, unpack(fields))
+            if added == expectedFields then
+                payloadCreated = true
             else
+                payloadCreated = false
+                if added > 0 or redis.call('HLEN', compactionPayloadKey) ~= expectedFields then
+                    redis.call('DEL', compactionPayloadKey)
+                    redis.call('HSET', compactionPayloadKey, unpack(fields))
+                end
+            end
+        else
+            local payloadExists = redis.call('EXISTS', compactionPayloadKey)
+            payloadCreated = (payloadExists == 0)
+            if payloadExists == 1 then
                 if traceMetadata == '' then
                     redis.call('HDEL', compactionPayloadKey, 'traceMetadata', '_b')
                 else
@@ -227,14 +243,22 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
                     redis.call('HDEL', compactionPayloadKey, 'tenantGeneration', 'tenantToken', 'generationScope')
                 end
             end
+            redis.call('HSET', compactionPayloadKey, unpack(fields))
         end
-        redis.call('HSET', compactionPayloadKey, unpack(fields))
-        if payloadExists == 0 then
-            redis.call('HINCRBY', compactionStatsKey, 'payloadCount', 1)
+        if payloadCreated then
+            if batchCtx and batchCtx.payloadDelta then
+                batchCtx.payloadDelta[compactionStatsKey] = (batchCtx.payloadDelta[compactionStatsKey] or 0) + 1
+            else
+                redis.call('HINCRBY', compactionStatsKey, 'payloadCount', 1)
+            end
         end
         local prevPending = redis.call('SET', compactionPendingKey, versionText, 'GET')
         if prevPending == false then
-            redis.call('HINCRBY', compactionStatsKey, 'pendingCount', 1)
+            if batchCtx and batchCtx.pendingDelta then
+                batchCtx.pendingDelta[compactionStatsKey] = (batchCtx.pendingDelta[compactionStatsKey] or 0) + 1
+            else
+                redis.call('HINCRBY', compactionStatsKey, 'pendingCount', 1)
+            end
             local notification = {'namespace', namespace, 'id', id, 'version', versionText,
                 'entity', entityName, 'observationTag', observationTag}
             if generation then

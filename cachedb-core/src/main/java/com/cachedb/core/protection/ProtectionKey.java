@@ -5,46 +5,94 @@ import java.nio.charset.StandardCharsets;
 import java.security.DigestException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /** Pseudonymous scope and tenant keys. Raw identity is never retained here. */
 public record ProtectionKey(String scopeToken, String tenantToken) implements Comparable<ProtectionKey> {
     private static final byte[] LOWER_HEX = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
-    private static final int MAX_POOLED_SLOTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
-    private static final AtomicReference<DigestSlot> SLOT_POOL = new AtomicReference<>();
-    private static final AtomicInteger SLOT_COUNT = new AtomicInteger();
+    private static final boolean[] LOWER_HEX_LUT = buildLowerHexLut();
+    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
+    private static final int VT_POOL_STRIDE_SHIFT = 4;
+    private static final ThreadLocal<DigestHolder> PLATFORM_DIGEST = ThreadLocal.withInitial(DigestHolder::new);
+    private static final AtomicReferenceArray<DigestSlot> VT_SLOT_POOL =
+            new AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
+
+    private static boolean[] buildLowerHexLut() {
+        boolean[] lut = new boolean[128];
+        for (int c = '0'; c <= '9'; c++) lut[c] = true;
+        for (int c = 'a'; c <= 'f'; c++) lut[c] = true;
+        return lut;
+    }
+
+    private static final class DigestHolder {
+        DigestSlot slot;
+        boolean inUse;
+    }
 
     private static final class DigestSlot {
         final MessageDigest digest = newSha256();
         final byte[] inScratch = new byte[512];
+        final byte[] scopeScratch = new byte[129];
         final byte[] out32 = new byte[32];
         final byte[] hex64 = new byte[64];
-        DigestSlot next;
+        DigestHolder owner;
+        int vtSlot = -1;
+    }
+
+    private static int vtStripe() {
+        long tid = Thread.currentThread().threadId();
+        return ((int) ((tid ^ (tid >>> 6)) & VT_POOL_MASK)) << VT_POOL_STRIDE_SHIFT;
+    }
+
+    private static int vtNextStripe(int slot) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
     }
 
     private static DigestSlot borrowSlot() {
-        while (true) {
-            DigestSlot head = SLOT_POOL.get();
-            if (head == null) return new DigestSlot();
-            if (SLOT_POOL.compareAndSet(head, head.next)) {
-                SLOT_COUNT.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            DigestHolder holder = PLATFORM_DIGEST.get();
+            if (!holder.inUse) {
+                holder.inUse = true;
+                DigestSlot slot = holder.slot;
+                if (slot == null) {
+                    slot = new DigestSlot();
+                    slot.owner = holder;
+                    holder.slot = slot;
+                }
+                return slot;
             }
         }
+        int stripe = vtStripe();
+        DigestSlot slot = VT_SLOT_POOL.getOpaque(stripe) != null ? VT_SLOT_POOL.getAndSet(stripe, null) : null;
+        if (slot != null) {
+            slot.vtSlot = stripe;
+            return slot;
+        }
+        int alt = vtNextStripe(stripe);
+        slot = VT_SLOT_POOL.getOpaque(alt) != null ? VT_SLOT_POOL.getAndSet(alt, null) : null;
+        if (slot != null) {
+            slot.vtSlot = alt;
+            return slot;
+        }
+        slot = new DigestSlot();
+        slot.vtSlot = stripe;
+        return slot;
     }
 
     private static void releaseSlot(DigestSlot slot) {
         slot.digest.reset();
-        if (SLOT_COUNT.incrementAndGet() <= MAX_POOLED_SLOTS) {
-            while (true) {
-                DigestSlot head = SLOT_POOL.get();
-                slot.next = head;
-                if (SLOT_POOL.compareAndSet(head, slot)) return;
+        DigestHolder owner = slot.owner;
+        if (owner != null) {
+            owner.inUse = false;
+            return;
+        }
+        int stripe = slot.vtSlot;
+        slot.vtSlot = -1;
+        if (stripe >= 0) {
+            if (!VT_SLOT_POOL.compareAndSet(stripe, null, slot)) {
+                VT_SLOT_POOL.compareAndSet(vtNextStripe(stripe), null, slot);
             }
-        } else {
-            SLOT_COUNT.decrementAndGet();
         }
     }
 
@@ -56,11 +104,17 @@ public record ProtectionKey(String scopeToken, String tenantToken) implements Co
         checkTenant(tenant);
         DigestSlot slot = borrowSlot();
         try {
-            updateStrictUtf8(slot, scope);
+            // Scope is validated ASCII (1..128 bytes); encode once and reuse for both digests.
+            int scopeLen = scope.length();
+            byte[] scopeBuf = slot.scopeScratch;
+            for (int i = 0; i < scopeLen; i++) {
+                scopeBuf[i] = (byte) scope.charAt(i);
+            }
+            slot.digest.update(scopeBuf, 0, scopeLen);
             String scopeTok = finishHex(slot);
             slot.digest.reset();
-            updateStrictUtf8(slot, scope);
-            slot.digest.update((byte) 0);
+            scopeBuf[scopeLen] = 0;
+            slot.digest.update(scopeBuf, 0, scopeLen + 1);
             updateStrictUtf8(slot, tenant);
             String tenantTok = finishHex(slot);
             return new ProtectionKey(scopeTok, tenantTok);
@@ -128,9 +182,10 @@ public record ProtectionKey(String scopeToken, String tenantToken) implements Co
     }
     private static boolean isValidHexToken(String value) {
         if (value == null || value.length() != 64) return false;
+        boolean[] lut = LOWER_HEX_LUT;
         for (int i = 0; i < 64; i++) {
             char c = value.charAt(i);
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            if (c >= 128 || !lut[c]) return false;
         }
         return true;
     }

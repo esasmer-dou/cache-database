@@ -15,6 +15,14 @@ public interface JdbcQueryDialect {
         return " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY";
     }
 
+    /**
+     * Single-parameter first-page clause used when {@code offset == 0}, avoiding unnecessary
+     * offset-0 scan plans on PostgreSQL ({@code LIMIT ?}) and Oracle ({@code FETCH FIRST ? ROWS ONLY}).
+     */
+    default String fetchFirstClause() {
+        return " OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY";
+    }
+
     default String limitTail(int limit) {
         return "OFFSET 0 ROWS FETCH NEXT " + Math.max(1, limit) + " ROWS ONLY";
     }

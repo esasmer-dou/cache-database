@@ -117,9 +117,11 @@ return 1
             for (Job job : jobs.values()) for (SnapshotDirtyBinding binding : job.plan.autoDirtyBindings()) {
                 if (job.plan.rootScope() == null)
                     throw new IllegalArgumentException("Auto-dirty requires an explicit scopedBy/rootScope for " + job.plan.name());
-                if (database.entityRegistry().find(binding.entityName()).isEmpty())
+                var reg = database.entityRegistry().find(binding.entityName());
+                if (reg.isEmpty())
                     throw new IllegalArgumentException("Unknown auto-dirty entity: " + binding.entityName());
-                targets.computeIfAbsent(binding.entityName(), ignored -> new ArrayList<>()).add(new DirtyTarget(job, binding));
+                targets.computeIfAbsent(binding.entityName(), ignored -> new ArrayList<>())
+                        .add(new DirtyTarget(job, binding, reg.get()));
             }
             if (!targets.isEmpty()) changeRegistration = database.onDurableEntityChange(operation -> {
                 if (closed) return;
@@ -133,7 +135,7 @@ return 1
                             // A partial/delete event cannot reconstruct a complete child or its previous parent.
                             // Keep reconciliation authoritative rather than guessing a root ID or issuing N point loads.
                             job.forceFull.set(true);
-                            var entity = database.entityRegistry().find(operation.entityName()).orElseThrow();
+                            var entity = target.registration();
                             if (operation.type() != com.reactor.cachedb.core.model.OperationType.UPSERT
                                     || !operation.columns().keySet().containsAll(entity.metadata().columns())) continue;
                             Object changed = entity.codec().fromColumns(new LinkedHashMap<>(operation.columns()));
@@ -152,7 +154,10 @@ return 1
         }
     }
 
-    private record DirtyTarget(Job job, SnapshotDirtyBinding binding) {}
+    private record DirtyTarget(
+            Job job,
+            SnapshotDirtyBinding binding,
+            com.reactor.cachedb.core.registry.EntityBinding<?, ?> registration) {}
 
     private void queueDirtyRoot(Job job, String id) {
         if (id == null || id.isBlank() || id.length() > 512 || id.indexOf('\n') >= 0) {
@@ -194,7 +199,7 @@ return 1
             boolean interval = !job.settings.dirtyFlushInterval().isZero()
                     && now - job.lastDirtyFlushMillis >= job.settings.dirtyFlushInterval().toMillis();
             boolean threshold = job.settings.dirtyFlushThreshold() > 0
-                    && new SnapshotDirtyRoots(redis, job.prefix, job.settings).pendingCount() >= job.settings.dirtyFlushThreshold();
+                    && job.dirtyRoots(redis).pendingCount() >= job.settings.dirtyFlushThreshold();
             if (interval || threshold) { flushDirty(job.plan.name()); job.lastDirtyFlushMillis = now; }
         } catch (RuntimeException failure) {
             job.forceFull.set(true);
@@ -398,6 +403,7 @@ return 1
         String generation = UUID.randomUUID().toString();
         String lock = job.prefix + ":lock";
         boolean acquired = false;
+        boolean[] commitState = new boolean[2]; // [0]=staged, [1]=committed
         long started = System.nanoTime();
         try {
             if (!manual && !due(job)) return SnapshotRefreshResult.skipped("NOT_DUE");
@@ -416,14 +422,17 @@ return 1
                                                                             .toMillis())));
             if (!acquired) return SnapshotRefreshResult.skipped("BUSY");
             if (!manual && !due(job)) return SnapshotRefreshResult.skipped("NOT_DUE");
-            return execute(job, lock, owner, generation, started, rootIds);
+            return execute(job, lock, owner, generation, started, rootIds, commitState);
         } catch (RuntimeException failure) {
             LOG.error("Snapshot refresh failed: job={}", name, failure);
             throw failure;
         } finally {
             if (acquired) {
-                // An uncertain commit reply must not cause deletion of the now-active generation.
-                clean(job, generation);
+                // Only clean the working generation when it was staged and not confirmed committed.
+                // Uncertain commit timeouts still leave committed=false so clean() runs safely.
+                if (commitState[0] && !commitState[1]) {
+                    clean(job, generation);
+                }
                 try {
                     redis.eval(RELEASE, List.of(lock), List.of(owner));
                 } catch (RuntimeException failure) {
@@ -446,7 +455,8 @@ return 1
             String owner,
             String generation,
             long started,
-            List<String> rootIds) {
+            List<String> rootIds,
+            boolean[] commitState) {
         AtomicBoolean lost = new AtomicBoolean();
         Thread worker = Thread.currentThread();
         var guard = new java.util.concurrent.locks.ReentrantLock();
@@ -544,6 +554,7 @@ return 1
                         spool.entries().size(),
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
             }
+            commitState[0] = true;
             int submitted = publish(job, spool, lock, owner, generation, check);
             check.run();
             var reply =
@@ -565,6 +576,7 @@ return 1
                                             job.plan.indexSpec() == null ? "0" : "1"));
             if (!Long.valueOf(1).equals(reply.get(0)))
                 throw new IllegalStateException("Snapshot publication ownership lost");
+            commitState[1] = true;
             String previous = (String) reply.get(1);
             if (!previous.isEmpty()) clean(job, previous.substring(0, previous.indexOf(':')));
             long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
@@ -636,7 +648,17 @@ return 1
                     job.plan.name(),
                     spool.bytes(),
                     warningCount);
-        boolean coldSnapshot = job.plan.contentReuse() && redis.commands().get(job.prefix + ":active") == null;
+        String activeHeader = job.plan.contentReuse() ? redis.commands().get(job.prefix + ":active") : null;
+        Set<String> precheckedAvailable = null;
+        if (job.plan.contentReuse()) {
+            if (activeHeader == null || spool.entries().isEmpty()) {
+                precheckedAvailable = Set.of();
+            } else {
+                int sep = activeHeader.indexOf(':');
+                String activeGen = sep > 0 ? activeHeader.substring(0, sep) : activeHeader;
+                precheckedAvailable = availableContentFromActiveDigests(job, activeGen, spool.entries());
+            }
+        }
         // Empty generations also need owner-checked format metadata before publication.
         do {
             check.run();
@@ -651,14 +673,57 @@ return 1
                 if (bytes >= job.settings.batchTargetSize().toBytes()) break;
             }
             check.run();
-            Object accepted = coldSnapshot
-                    ? stage(job, spool, lock, owner, generation, submitted, count, check, Set.of())
+            Object accepted = precheckedAvailable != null
+                    ? stage(job, spool, lock, owner, generation, submitted, count, check, precheckedAvailable)
                     : stage(job, spool, lock, owner, generation, submitted, count, check);
             if (!Long.valueOf(count).equals(accepted))
                 throw new IllegalStateException("Snapshot stage ownership lost");
             submitted += count;
         } while (submitted < spool.entries().size());
         return submitted;
+    }
+
+    private Set<String> availableContentFromActiveDigests(
+            Job job, String activeGen, List<SnapshotSpool.Entry> entries) {
+        ArrayList<String> unique = new ArrayList<>(Math.min(entries.size(), 1024));
+        HashSet<String> seen = HashSet.newHashSet(entries.size());
+        for (var entry : entries) {
+            String digest = entry.contentDigest();
+            if (digest != null && seen.add(digest)) {
+                unique.add(digest);
+            }
+        }
+        if (unique.isEmpty()) return Set.of();
+        String activeDigestsKey = job.prefix + ":digests:" + activeGen;
+        try {
+            ArrayList<String[]> chunks = new ArrayList<>((unique.size() + 999) / 1000);
+            ArrayList<redis.clients.jedis.Response<List<Boolean>>> responses = new ArrayList<>(chunks.size());
+            try (var pipeline = redis.pipeline()) {
+                for (int s = 0; s < unique.size(); s += 1000) {
+                    int e = Math.min(unique.size(), s + 1000);
+                    String[] chunk = unique.subList(s, e).toArray(String[]::new);
+                    chunks.add(chunk);
+                    responses.add(pipeline.smismember(activeDigestsKey, chunk));
+                }
+                pipeline.sync();
+            }
+            HashSet<String> available = HashSet.newHashSet(unique.size());
+            for (int c = 0; c < chunks.size(); c++) {
+                String[] chunk = chunks.get(c);
+                List<Boolean> flags = responses.get(c).get();
+                if (flags == null || flags.size() != chunk.length) {
+                    return null;
+                }
+                for (int i = 0; i < chunk.length; i++) {
+                    if (Boolean.TRUE.equals(flags.get(i))) {
+                        available.add(chunk[i]);
+                    }
+                }
+            }
+            return available;
+        } catch (UnsupportedOperationException fallback) {
+            return null;
+        }
     }
 
     private boolean due(Job job) {
@@ -727,6 +792,10 @@ return 1
 
     private void clean(Job job, String generation) {
         try {
+            String active = redis.commands().get(job.prefix + ":active");
+            if (active != null && active.startsWith(generation + ":")) {
+                return;
+            }
             String indexCursor = "0";
             do {
                 var indexes =
@@ -734,13 +803,16 @@ return 1
                                 .sscan(
                                         job.prefix + ":keys:" + generation,
                                         indexCursor,
-                                        new redis.clients.jedis.params.ScanParams().count(200));
+                                        new redis.clients.jedis.params.ScanParams().count(1000));
                 indexCursor = indexes.getCursor();
                 if (!indexes.getResult().isEmpty()) {
-                    var keys = new ArrayList<String>();
+                    var keys = new ArrayList<String>(indexes.getResult().size() + 1);
                     keys.add(job.prefix + ":active");
                     keys.addAll(indexes.getResult());
-                    redis.eval(CLEAN_INDEXES, keys, List.of(generation));
+                    Object res = redis.eval(CLEAN_INDEXES, keys, List.of(generation));
+                    if (Long.valueOf(0L).equals(res)) {
+                        return;
+                    }
                 }
             } while (!indexCursor.equals("0"));
             if ("content".equals(redis.commands().get(job.prefix + ":format:" + generation))) {
@@ -751,14 +823,21 @@ return 1
                                     .sscan(
                                             job.prefix + ":digests:" + generation,
                                             cursor,
-                                            new redis.clients.jedis.params.ScanParams().count(200));
+                                            new redis.clients.jedis.params.ScanParams().count(1000));
                     cursor = result.getCursor();
-                    List<String> args = new ArrayList<>(List.of(job.prefix, generation));
-                    args.addAll(result.getResult());
-                    redis.eval(
-                            CLEAN_CONTENT,
-                            List.of(job.prefix + ":active", job.prefix + ":staging"),
-                            args);
+                    if (!result.getResult().isEmpty()) {
+                        List<String> args = new ArrayList<>(result.getResult().size() + 2);
+                        args.add(job.prefix);
+                        args.add(generation);
+                        args.addAll(result.getResult());
+                        Object res = redis.eval(
+                                CLEAN_CONTENT,
+                                List.of(job.prefix + ":active", job.prefix + ":staging"),
+                                args);
+                        if (Long.valueOf(0L).equals(res)) {
+                            return;
+                        }
+                    }
                 } while (!cursor.equals("0"));
             }
             redis.eval(
@@ -788,13 +867,13 @@ return 1
     public int markDirty(String name, Collection<?> rootIds) {
         Job job = job(name);
         if (job.plan.rootScope() == null) throw new IllegalStateException("Dirty roots require an explicit root scope");
-        return new SnapshotDirtyRoots(redis, job.prefix, job.settings).mark(rootIds);
+        return job.dirtyRoots(redis).mark(rootIds);
     }
 
     public Optional<SnapshotManifest> flushDirty(String name) {
         Job job = job(name);
         if (job.plan.rootScope() == null) throw new IllegalStateException("Dirty roots require an explicit root scope");
-        return new SnapshotDirtyRoots(redis, job.prefix, job.settings).flush(name, ids -> refreshRoots(name, ids));
+        return job.dirtyRoots(redis).flush(name, ids -> refreshRoots(name, ids));
     }
 
     @Override
@@ -890,6 +969,21 @@ return 1
         final AtomicBoolean busy = new AtomicBoolean();
         Thread worker;
         private volatile JsonArrayCodec<?> codec;
+        private volatile SnapshotDirtyRoots dirtyRoots;
+
+        SnapshotDirtyRoots dirtyRoots(RedisClientOperations redis) {
+            var value = dirtyRoots;
+            if (value == null) {
+                lock.lock();
+                try {
+                    value = dirtyRoots;
+                    if (value == null) dirtyRoots = value = new SnapshotDirtyRoots(redis, prefix, settings);
+                } finally {
+                    lock.unlock();
+                }
+            }
+            return value;
+        }
 
         JsonArrayCodec<?> codec(ObjectMapper mapper) {
             var value = codec;

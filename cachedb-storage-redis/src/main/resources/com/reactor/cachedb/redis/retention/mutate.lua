@@ -11,7 +11,14 @@ local function typ(i,want)
   if not t then t=redis.call('TYPE',KEYS[i]).ok; typeCache[i]=t end
   return t=='none' or t==want
 end
+local function payloadMatches(cur, expected)
+  if string.sub(expected, 1, 5) == 'sha1:' then
+    return cur ~= '' and redis.sha1hex(cur) == string.sub(expected, 6)
+  end
+  return cur == expected
+end
 local rows={}; local allocatorRunId=nil; local genChecked={}
+local rowIds={}; local rowStrKeys={}; local rs=0
 for r=1,n do
   local x={}; x.id=ARGV[p]; x.score=ARGV[p+1]; x.version=ARGV[p+2]; x.owner=ARGV[p+3]; x.hot=ARGV[p+4]; x.payload=ARGV[p+5]; p=p+6
   x.gkey=tonumber(ARGV[p]); x.akey=tonumber(ARGV[p+1]); x.counter=tonumber(ARGV[p+2]); x.gen=ARGV[p+3]; x.token=ARGV[p+4]; x.scope=ARGV[p+5]; p=p+6
@@ -34,10 +41,37 @@ for r=1,n do
      or not typ(x.byteskey,'string') or not typ(x.akey,'hash') or not typ(x.counter,'string') then return redis.error_reply('RETENTION_LAYOUT') end
   for _,k in ipairs(x.sets) do if not typ(k,'set') then return redis.error_reply('RETENTION_LAYOUT') end end
   for _,k in ipairs(x.sorted) do if not typ(k,'zset') then return redis.error_reply('RETENTION_LAYOUT') end end
-  local current=redis.call('ZSCORE',KEYS[2],x.id)
+  if mode=='DELETE' then
+    if (na~=21 and na~=29) or x.args[14]~=x.id or x.args[21]~=x.version
+        or x.args[17]~=x.channel or x.args[18]~=x.message
+        or (x.owner~='' and (x.args[19]~='cachedb:tenant:v1' or x.args[20]~=x.owner))
+        or (x.gkey~=0 and (na~=29 or x.args[22]~='cachedb:generation:v1'
+            or x.args[23]~='9' or x.args[24]~=x.gen or x.args[25]~=x.token or x.args[26]~=x.scope
+            or x.args[27]~='cachedb:version-range:v1' or x.args[28]~='10' or x.args[29]~='11' or x.akey==0 or x.counter==0))
+        or (x.gkey==0 and na~=21) then return redis.error_reply('RETENTION_LAYOUT') end
+  elseif na~=0 then return redis.error_reply('RETENTION_LAYOUT') end
+  rowIds[r]=x.id
+  rs=rs+1; rowStrKeys[rs]=KEYS[x.k[1]]
+  rs=rs+1; rowStrKeys[rs]=KEYS[x.k[2]]
+  rs=rs+1; rowStrKeys[rs]=KEYS[x.k[9]]
+  rs=rs+1; rowStrKeys[rs]=KEYS[x.hotkey]
+  rows[r]=x
+end
+if p~=#ARGV+1 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+local rowScores=redis.call('ZMSCORE',KEYS[2],unpack(rowIds))
+local rowStrVals=redis.call('MGET',unpack(rowStrKeys))
+for r=1,n do
+  local x=rows[r]
+  local current=rowScores[r]
+  local off=(r-1)*4
+  local curPayload=rowStrVals[off+1] or ''
+  local curVersion=rowStrVals[off+2] or ''
+  local curOwner=rowStrVals[off+3] or ''
+  local curHot=rowStrVals[off+4] or ''
+  x.existed=(rowStrVals[off+1] ~= false) and 1 or 0
   x.ok=current and tonumber(current)==tonumber(x.score) and tonumber(current)<=cutoff
-    and redis.call('STRLEN',KEYS[x.k[1]])<=262144 and str(x.k[1])==x.payload
-    and str(x.k[2])==x.version and str(x.k[9])==x.owner and str(x.hotkey)==x.hot
+    and #curPayload<=262144 and payloadMatches(curPayload,x.payload)
+    and curVersion==x.version and curOwner==x.owner and curHot==x.hot
     and (x.admission==0 or redis.call('EXISTS',KEYS[x.admission])==0)
     and redis.call('HLEN',KEYS[x.meta])==#x.fields
   if x.ok and #x.fields>0 then
@@ -54,24 +88,13 @@ for r=1,n do
     local gkeyId=x.gkey..':'..x.gen
     local gok=genChecked[gkeyId]
     if gok==nil then
-      gok=not (redis.call('HGET',KEYS[x.gkey],'state')~='OPEN'
-        or redis.call('HGET',KEYS[x.gkey],'generation')~=x.gen)
+      local gv=redis.call('HMGET',KEYS[x.gkey],'state','generation')
+      gok=(gv[1]=='OPEN' and gv[2]==x.gen)
       genChecked[gkeyId]=gok
     end
     if not gok then x.ok=false end
   end
-  if mode=='DELETE' then
-    if (na~=21 and na~=29) or x.args[14]~=x.id or x.args[21]~=x.version
-        or x.args[17]~=x.channel or x.args[18]~=x.message
-        or (x.owner~='' and (x.args[19]~='cachedb:tenant:v1' or x.args[20]~=x.owner))
-        or (x.gkey~=0 and (na~=29 or x.args[22]~='cachedb:generation:v1'
-            or x.args[23]~='9' or x.args[24]~=x.gen or x.args[25]~=x.token or x.args[26]~=x.scope
-            or x.args[27]~='cachedb:version-range:v1' or x.args[28]~='10' or x.args[29]~='11' or x.akey==0 or x.counter==0))
-        or (x.gkey==0 and na~=21) then return redis.error_reply('RETENTION_LAYOUT') end
-  elseif na~=0 then return redis.error_reply('RETENTION_LAYOUT') end
-  rows[r]=x
 end
-if p~=#ARGV+1 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
 -- Check the entire batch before the first mutation. Redis script errors are not a rollback.
 local allocations={}; local verifiedAlloc={}
 for _,x in ipairs(rows) do
@@ -116,28 +139,51 @@ for _,x in ipairs(rows) do
   end
 end
 local result={}
+local batchCtx={gen={},pubAcl={},alloc={},runId=allocatorRunId}
+local sremByKey={}; local zremByKey={}; local delKeys={}; local bytesDecrByKey={}
 for _,x in ipairs(rows) do
   if not x.ok then result[#result+1]={0,0}
   else
-    local existed=redis.call('EXISTS',KEYS[x.k[1]])
+    local existed=x.existed
     if mode=='DELETE' then
       local dk={}; for j=1,8 do dk[j]=KEYS[x.k[j]] end
       if x.gkey~=0 then dk[#dk+1]=KEYS[x.gkey];dk[#dk+1]=KEYS[x.akey];dk[#dk+1]=KEYS[x.counter] end
       dk[#dk+1]=KEYS[x.k[9]]
-      local version=cachedb_delete(dk,x.args,allocatorRunId)
+      local version=cachedb_delete(dk,x.args,allocatorRunId,batchCtx)
       if type(version)~='number' or version<=0 then return redis.error_reply('RETENTION_CONFLICT') end
     else
-      redis.call('DEL',KEYS[x.k[1]])
+      delKeys[#delKeys+1]=KEYS[x.k[1]]
       if x.channel~='' then redis.call('PUBLISH',x.channel,x.message) end
     end
-    for _,k in ipairs(x.sets) do redis.call('SREM',KEYS[k],x.id) end
-    for _,k in ipairs(x.sorted) do redis.call('ZREM',KEYS[k],x.id) end
-    redis.call('DEL',KEYS[x.meta],KEYS[x.hotkey])
-    if x.byteskey~=0 and redis.call('EXISTS',KEYS[x.byteskey])==1 then
-      local remain=redis.call('DECRBY',KEYS[x.byteskey],x.bytes)
-      if remain<=0 then redis.call('DEL',KEYS[x.byteskey]) end
+    for _,k in ipairs(x.sets) do
+      local arr=sremByKey[k]; if not arr then arr={}; sremByKey[k]=arr end
+      arr[#arr+1]=x.id
+    end
+    for _,k in ipairs(x.sorted) do
+      local arr=zremByKey[k]; if not arr then arr={}; zremByKey[k]=arr end
+      arr[#arr+1]=x.id
+    end
+    delKeys[#delKeys+1]=KEYS[x.meta]
+    delKeys[#delKeys+1]=KEYS[x.hotkey]
+    if x.byteskey~=0 then
+      bytesDecrByKey[x.byteskey]=(bytesDecrByKey[x.byteskey] or 0)+x.bytes
     end
     result[#result+1]={1,existed}
+  end
+end
+for k,arr in pairs(sremByKey) do
+  for s=1,#arr,500 do redis.call('SREM',KEYS[k],unpack(arr,s,math.min(#arr,s+499))) end
+end
+for k,arr in pairs(zremByKey) do
+  for s=1,#arr,500 do redis.call('ZREM',KEYS[k],unpack(arr,s,math.min(#arr,s+499))) end
+end
+for s=1,#delKeys,500 do
+  redis.call('DEL',unpack(delKeys,s,math.min(#delKeys,s+499)))
+end
+for bk,total in pairs(bytesDecrByKey) do
+  if redis.call('EXISTS',KEYS[bk])==1 then
+    local remain=redis.call('DECRBY',KEYS[bk],total)
+    if remain<=0 then redis.call('DEL',KEYS[bk]) end
   end
 end
 return result

@@ -82,6 +82,15 @@ public final class OracleDatabaseDialect implements JdbcDatabaseDialect {
 
     /** 1-RTT set-based PL/SQL JSON_TABLE MERGE (up to 32 KB direct VARCHAR2 bind without temp CLOB). */
     String upsertJsonTablePlsql(QueuedWriteOperation operation, List<String> colNames, String[] jsonTypes) {
+        return upsertJsonTablePlsql(operation, colNames, jsonTypes, null);
+    }
+
+    /** 1-RTT set-based PL/SQL JSON_TABLE MERGE supporting NLS-independent temporal conversions. */
+    String upsertJsonTablePlsql(
+            QueuedWriteOperation operation,
+            List<String> colNames,
+            String[] jsonTypes,
+            com.reactor.cachedb.jdbc.JdbcWriteBehindSupport.ColumnKind[] colKinds) {
         String idCol = operation.idColumn();
         String verCol = operation.versionColumn();
         if (verCol == null) {
@@ -97,12 +106,13 @@ public final class OracleDatabaseDialect implements JdbcDatabaseDialect {
             String col = colNames.get(i);
             String alias = "c" + i;
             jsonCols.add(alias + " " + jsonTypes[i] + " PATH '$." + alias + "'");
+            String sourceExpr = oracleJsonSourceExpr("s." + alias, colKinds == null ? null : colKinds[i]);
             insertCols.add(col);
-            insertVals.add("s." + alias);
+            insertVals.add(sourceExpr);
             if (col.equals(idCol)) {
                 idAlias = alias;
             } else {
-                updateSet.add("t." + col + " = s." + alias);
+                updateSet.add("t." + col + " = " + sourceExpr);
             }
             if (col.equals(verCol)) {
                 verAlias = alias;
@@ -119,6 +129,20 @@ public final class OracleDatabaseDialect implements JdbcDatabaseDialect {
                 + "WHEN NOT MATCHED THEN INSERT (" + insertCols + ") VALUES (" + insertVals + "); END;";
     }
 
+    static String oracleJsonSourceExpr(
+            String rawExpr, com.reactor.cachedb.jdbc.JdbcWriteBehindSupport.ColumnKind kind) {
+        if (kind == null) {
+            return rawExpr;
+        }
+        return switch (kind) {
+            case LOCAL_DATE -> "TO_DATE(" + rawExpr + ", 'YYYY-MM-DD')";
+            case LOCAL_DATE_TIME -> "TO_TIMESTAMP(" + rawExpr + ", 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9')";
+            case INSTANT, OFFSET_DATE_TIME ->
+                    "TO_TIMESTAMP_TZ(" + rawExpr + ", 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9TZH:TZM')";
+            default -> rawExpr;
+        };
+    }
+
     /** 1-RTT set-based PL/SQL JSON_TABLE DELETE returning affected row count via OUT parameter. */
     String deleteJsonTablePlsql(QueuedWriteOperation operation, String idJsonType) {
         String verCol = operation.versionColumn();
@@ -130,6 +154,36 @@ public final class OracleDatabaseDialect implements JdbcDatabaseDialect {
                 + "id " + idJsonType + " PATH '$.id', v NUMBER(19) PATH '$.v')) s "
                 + "WHERE t." + operation.idColumn() + " = s.id "
                 + "AND (t." + verCol + " IS NULL OR t." + verCol + " <= s.v)); "
+                + "? := SQL%ROWCOUNT; END;";
+    }
+
+    /** 1-RTT set-based PL/SQL JSON_TABLE PATCH (MERGE WHEN MATCHED) with NLS-independent temporal expressions. */
+    String patchJsonTablePlsql(
+            String tableName,
+            String idCol,
+            String verCol,
+            List<String> changeCols,
+            String[] changeJsonTypes,
+            com.reactor.cachedb.jdbc.JdbcWriteBehindSupport.ColumnKind[] changeKinds,
+            String idJsonType) {
+        if (changeCols.isEmpty() || verCol == null || idJsonType == null) {
+            return null;
+        }
+        StringJoiner jsonCols = new StringJoiner(", ");
+        jsonCols.add("id " + idJsonType + " PATH '$.id'");
+        jsonCols.add("v NUMBER(19) PATH '$.v'");
+        StringJoiner updateSet = new StringJoiner(", ");
+        for (int i = 0; i < changeCols.size(); i++) {
+            String alias = "c" + i;
+            jsonCols.add(alias + " " + changeJsonTypes[i] + " PATH '$." + alias + "'");
+            updateSet.add("t." + changeCols.get(i) + " = " + oracleJsonSourceExpr("s." + alias, changeKinds[i]));
+        }
+        updateSet.add("t." + verCol + " = s.v");
+        return "BEGIN MERGE INTO " + tableName + " t "
+                + "USING (SELECT * FROM JSON_TABLE(?, '$[*]' COLUMNS (" + jsonCols + "))) s "
+                + "ON (t." + idCol + " = s.id) "
+                + "WHEN MATCHED THEN UPDATE SET " + updateSet
+                + " WHERE t." + verCol + " IS NULL OR t." + verCol + " <= s.v; "
                 + "? := SQL%ROWCOUNT; END;";
     }
 

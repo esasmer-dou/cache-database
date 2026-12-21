@@ -15,9 +15,15 @@ import java.util.function.Function;
 
 /** Stable lexicographic keyset pagination shared by generated hot and source routes. */
 public final class KeysetPagination {
-    private static final QuerySpec DEFAULT_BASE = QuerySpec.builder().build();
+    private static final QuerySpec DEFAULT_BASE = QuerySpec.empty();
 
     private KeysetPagination() {
+    }
+
+    /** Precomputes the cursor contract fingerprint for a route with static scope (hoistable into a static constant). */
+    public static String cursorContractFingerprint(String routeName, String scope, List<QuerySort> stableSorts) {
+        requireStableSorts(stableSorts);
+        return WindowCursor.contractFingerprint(cursorContract(routeName, scope, stableSorts));
     }
 
     public static QuerySpec apply(QuerySpec base, WindowRequest request, List<QuerySort> stableSorts) {
@@ -35,11 +41,28 @@ public final class KeysetPagination {
         WindowRequest window = request == null ? WindowRequest.first(Math.min(100, normalized.limit())) : request;
         requireStableSorts(stableSorts);
         if (window.after() == null) {
-            return normalized.orderBy(stableSorts).limitTo(window.queryLimit());
+            return normalized.withKeysetContinuation(stableSorts, window.queryLimit(), null, null);
         }
         Map<String, Object> cursor = routeName == null
                 ? WindowCursor.decode(window.after())
                 : WindowCursor.decode(window.after(), cursorContract(routeName, scope, stableSorts));
+        return applyDecoded(normalized, window.limit(), stableSorts, cursor);
+    }
+
+    /** Applies keyset pagination using a precomputed contract fingerprint without rebuilding the contract string. */
+    public static QuerySpec applyWithFingerprint(
+            QuerySpec base,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            String contractFingerprint
+    ) {
+        QuerySpec normalized = base == null ? DEFAULT_BASE : base;
+        WindowRequest window = request == null ? WindowRequest.first(Math.min(100, normalized.limit())) : request;
+        requireStableSorts(stableSorts);
+        if (window.after() == null) {
+            return normalized.withKeysetContinuation(stableSorts, window.queryLimit(), null, null);
+        }
+        Map<String, Object> cursor = WindowCursor.decodeWithFingerprint(window.after(), contractFingerprint);
         return applyDecoded(normalized, window.limit(), stableSorts, cursor);
     }
 
@@ -136,6 +159,18 @@ public final class KeysetPagination {
         return hotWindow(rawItems, request, stableSorts, columnAccessor, coverage, routeName, scope);
     }
 
+    public static <T> HotWindow<T> hotWindowWithFingerprint(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            RouteCoverage coverage,
+            String contractFingerprint
+    ) {
+        Slice<T> slice = sliceDirectFingerprint(rawItems, request, stableSorts, columnAccessor, contractFingerprint);
+        return new HotWindow<>(slice.items(), slice.nextCursor(), coverage);
+    }
+
     public static <T> SourceWindow<T> sourceWindow(
             List<T> rawItems,
             WindowRequest request,
@@ -181,6 +216,17 @@ public final class KeysetPagination {
             String scope
     ) {
         return sourceWindow(rawItems, request, stableSorts, columnAccessor, routeName, scope);
+    }
+
+    public static <T> SourceWindow<T> sourceWindowWithFingerprint(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            String contractFingerprint
+    ) {
+        Slice<T> slice = sliceDirectFingerprint(rawItems, request, stableSorts, columnAccessor, contractFingerprint);
+        return new SourceWindow<>(slice.items(), slice.nextCursor());
     }
 
     private static <T> String nextCursorOf(Slice<T> slice) {
@@ -246,6 +292,33 @@ public final class KeysetPagination {
                 ? WindowCursor.encode(cursorValues)
                 : WindowCursor.encode(cursorValues, cursorContract(routeName, scope, stableSorts));
         return new Slice<>(items, nextCursor);
+    }
+
+    private static <T> Slice<T> sliceDirectFingerprint(
+            List<T> rawItems,
+            WindowRequest request,
+            List<QuerySort> stableSorts,
+            BiFunction<T, String, Object> columnAccessor,
+            String contractFingerprint
+    ) {
+        WindowRequest window = request == null ? WindowRequest.first(100) : request;
+        requireStableSorts(stableSorts);
+        List<T> safe = rawItems == null ? List.of() : rawItems;
+        boolean hasMore = safe.size() > window.limit();
+        List<T> items = List.copyOf(safe.subList(0, Math.min(window.limit(), safe.size())));
+        if (!hasMore || items.isEmpty()) {
+            return new Slice<>(items, null);
+        }
+        T tail = items.get(items.size() - 1);
+        LinkedHashMap<String, Object> cursorValues = LinkedHashMap.newLinkedHashMap(stableSorts.size());
+        for (QuerySort sort : stableSorts) {
+            Object extracted = columnAccessor.apply(tail, sort.column());
+            if (extracted == null) {
+                throw new IllegalStateException("Cursor extractor did not provide sort column " + sort.column());
+            }
+            cursorValues.put(sort.column(), extracted);
+        }
+        return new Slice<>(items, WindowCursor.encodeWithFingerprint(cursorValues, contractFingerprint));
     }
 
     private static Object requiredCursorValue(Map<String, Object> values, String column) {

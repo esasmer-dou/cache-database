@@ -16,16 +16,42 @@ final class RedisVersionedHydrator {
             local n = tonumber(ARGV[1])
             local withDur = ARGV[2] == '1'
             local stride = withDur and 4 or 3
-            local out = {}
+            local readKeys = {}
+            local rLen = 0
             for i = 1, n do
                 local kBase = (i - 1) * stride
+                rLen = rLen + 1; readKeys[rLen] = KEYS[kBase + 2]
+                rLen = rLen + 1; readKeys[rLen] = KEYS[kBase + 3]
+                if withDur then
+                    rLen = rLen + 1; readKeys[rLen] = KEYS[kBase + 4]
+                end
+            end
+            local snap = redis.call('MGET', unpack(readKeys))
+            local readStride = withDur and 3 or 2
+            local out = {}
+            local msetArgs = {}
+            local mLen = 0
+            local delTombstones = {}
+            local dLen = 0
+            local seenVer = {}
+            local seenTombCleared = {}
+            local seenDur = {}
+            for i = 1, n do
+                local kBase = (i - 1) * stride
+                local rBase = (i - 1) * readStride
                 local aBase = 2 + (i - 1) * 3
                 local incoming = tonumber(ARGV[aBase + 1])
                 if not incoming or incoming <= 0 then
                     return redis.error_reply('incoming version must be greater than zero')
                 end
-                local currentVersion = tonumber(redis.call('GET', KEYS[kBase + 2]) or '0')
-                local tombstoneVersion = tonumber(redis.call('GET', KEYS[kBase + 3]) or '0')
+                local verKey = KEYS[kBase + 2]
+                local tombKey = KEYS[kBase + 3]
+                local currentVersion = seenVer[verKey]
+                if currentVersion == nil then
+                    currentVersion = tonumber(snap[rBase + 1] or '0') or 0
+                end
+                local tombRaw = snap[rBase + 2]
+                local tombstoneVersion = seenTombCleared[tombKey] and 0 or (tonumber(tombRaw or '0') or 0)
                 if tombstoneVersion >= incoming or currentVersion > incoming then
                     out[i] = '0'
                 else
@@ -33,22 +59,41 @@ final class RedisVersionedHydrator {
                     if ttl > 0 then
                         redis.call('SET', KEYS[kBase + 1], ARGV[aBase + 2], 'EX', ARGV[aBase + 3])
                     else
-                        redis.call('SET', KEYS[kBase + 1], ARGV[aBase + 2])
+                        mLen = mLen + 1; msetArgs[mLen] = KEYS[kBase + 1]
+                        mLen = mLen + 1; msetArgs[mLen] = ARGV[aBase + 2]
                     end
-                    redis.call('SET', KEYS[kBase + 2], ARGV[aBase + 1])
-                    redis.call('DEL', KEYS[kBase + 3])
+                    mLen = mLen + 1; msetArgs[mLen] = verKey
+                    mLen = mLen + 1; msetArgs[mLen] = ARGV[aBase + 1]
+                    seenVer[verKey] = incoming
+                    if tombRaw and not seenTombCleared[tombKey] then
+                        dLen = dLen + 1; delTombstones[dLen] = tombKey
+                    end
+                    seenTombCleared[tombKey] = true
                     if withDur then
                         local durKey = KEYS[kBase + 4]
-                        local curDur = tonumber(redis.call('GET', durKey) or '0')
+                        local curDur = seenDur[durKey]
+                        if curDur == nil then
+                            curDur = tonumber(snap[rBase + 3] or '0') or 0
+                        end
                         if incoming > curDur then
-                            redis.call('SET', durKey, ARGV[aBase + 1])
+                            mLen = mLen + 1; msetArgs[mLen] = durKey
+                            mLen = mLen + 1; msetArgs[mLen] = ARGV[aBase + 1]
+                            seenDur[durKey] = incoming
                         end
                     end
                     out[i] = '1'
                 end
             end
+            if mLen > 0 then
+                redis.call('MSET', unpack(msetArgs))
+            end
+            if dLen > 0 then
+                redis.call('DEL', unpack(delTombstones))
+            end
             return table.concat(out)
             """;
+
+    private static final String UPSERT_BATCH_SHA1 = RedisScriptCache.sha1Hex(UPSERT_BATCH_SCRIPT);
 
     private static final String UPSERT_SCRIPT =
             """
@@ -123,6 +168,37 @@ final class RedisVersionedHydrator {
         return accepted(result);
     }
 
+    /**
+     * Single-entity hydration fusing version-guarded upsert and monotonic durability advancement
+     * into 1 RTT when keys share a Redis slot (falling back cleanly to 2 RTTs on cross-slot).
+     */
+    boolean upsertSingleWithDurability(
+            String entityKey,
+            String versionKey,
+            String tombstoneKey,
+            String durabilityKey,
+            String payload,
+            long version,
+            long ttlSeconds) {
+        boolean sameSlot = durabilityKey != null;
+        if (sameSlot && jedis.clustered()) {
+            int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(entityKey);
+            sameSlot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(versionKey) == slot
+                    && redis.clients.jedis.util.JedisClusterCRC16.getSlot(tombstoneKey) == slot
+                    && redis.clients.jedis.util.JedisClusterCRC16.getSlot(durabilityKey) == slot;
+        }
+        Upsert op = new Upsert(entityKey, versionKey, tombstoneKey, durabilityKey, payload, version, ttlSeconds);
+        boolean ok = upsertSingle(op, sameSlot);
+        if (ok && durabilityKey != null) {
+            if (!sameSlot) {
+                new RedisDurabilityTracker(jedis, new RedisKeyStrategy()).advanceBatchKeys(
+                        List.of(durabilityKey), List.of(version));
+            }
+            LocalDurabilitySignals.advance(jedis.commands(), durabilityKey, version);
+        }
+        return ok;
+    }
+
     List<Boolean> upsertBatch(List<Upsert> operations) {
         return upsertBatchInternal(operations, false);
     }
@@ -135,6 +211,12 @@ final class RedisVersionedHydrator {
     List<Boolean> upsertBatchWithDurability(List<Upsert> operations) {
         return upsertBatchInternal(operations, true);
     }
+
+    private record ChunkCall(
+            List<Upsert> chunk,
+            int[] originalIndices,
+            ArrayList<String> keys,
+            ArrayList<String> args) {}
 
     private List<Boolean> upsertBatchInternal(List<Upsert> operations, boolean advanceDurability) {
         if (operations.isEmpty()) {
@@ -161,7 +243,7 @@ final class RedisVersionedHydrator {
         if (!jedis.clustered()) {
             return executeSameSlotChunks(operations, hasDurKeys);
         }
-        // Cluster mode: group rows whose keys all land on the same slot into batched EVALSHAs.
+        // Cluster mode: group rows whose keys all land on the same slot into pipelined batched EVALSHAs.
         java.util.LinkedHashMap<Integer, ArrayList<Integer>> bySlot = new java.util.LinkedHashMap<>(4);
         ArrayList<Integer> crossSlotIndices = null;
         for (int i = 0; i < total; i++) {
@@ -181,14 +263,23 @@ final class RedisVersionedHydrator {
             return executeSameSlotChunks(operations, hasDurKeys);
         }
         Boolean[] out = new Boolean[total];
+        ArrayList<ChunkCall> calls = new ArrayList<>(bySlot.size());
         for (ArrayList<Integer> indices : bySlot.values()) {
-            ArrayList<Upsert> slotOps = new ArrayList<>(indices.size());
-            for (int idx : indices) slotOps.add(operations.get(idx));
-            List<Boolean> slotRes = executeSameSlotChunks(slotOps, hasDurKeys);
-            for (int j = 0; j < indices.size(); j++) {
-                out[indices.get(j)] = slotRes.get(j);
+            int slotSize = indices.size();
+            for (int start = 0; start < slotSize; start += BATCH_CHUNK_SIZE) {
+                int end = Math.min(slotSize, start + BATCH_CHUNK_SIZE);
+                int n = end - start;
+                ArrayList<Upsert> chunk = new ArrayList<>(n);
+                int[] origIdx = new int[n];
+                for (int j = 0; j < n; j++) {
+                    int oi = indices.get(start + j);
+                    origIdx[j] = oi;
+                    chunk.add(operations.get(oi));
+                }
+                calls.add(buildChunkCall(chunk, origIdx, hasDurKeys));
             }
         }
+        executeChunkCalls(calls, hasDurKeys, out);
         if (crossSlotIndices != null) {
             ArrayList<Upsert> crossOps = new ArrayList<>(crossSlotIndices.size());
             for (int idx : crossSlotIndices) crossOps.add(operations.get(idx));
@@ -200,49 +291,142 @@ final class RedisVersionedHydrator {
         return java.util.Arrays.asList(out);
     }
 
+    private ChunkCall buildChunkCall(List<Upsert> chunk, int[] originalIndices, boolean hasDurKeys) {
+        int n = chunk.size();
+        int stride = hasDurKeys ? 4 : 3;
+        ArrayList<String> keys = new ArrayList<>(n * stride);
+        ArrayList<String> args = new ArrayList<>(2 + n * 3);
+        args.add(Integer.toString(n));
+        args.add(hasDurKeys ? "1" : "0");
+        for (int i = 0; i < n; i++) {
+            Upsert op = chunk.get(i);
+            keys.add(op.entityKey());
+            keys.add(op.versionKey());
+            keys.add(op.tombstoneKey());
+            if (hasDurKeys) keys.add(op.durabilityKey());
+            args.add(Long.toString(op.version()));
+            args.add(op.payload());
+            args.add(Long.toString(Math.max(0L, op.ttlSeconds())));
+        }
+        return new ChunkCall(chunk, originalIndices, keys, args);
+    }
+
     private List<Boolean> executeSameSlotChunks(List<Upsert> operations, boolean hasDurKeys) {
         int total = operations.size();
-        ArrayList<Boolean> results = new ArrayList<>(total);
-        int stride = hasDurKeys ? 4 : 3;
+        Boolean[] out = new Boolean[total];
+        int chunkCount = (total + BATCH_CHUNK_SIZE - 1) / BATCH_CHUNK_SIZE;
+        ArrayList<ChunkCall> calls = new ArrayList<>(chunkCount);
         for (int start = 0; start < total; start += BATCH_CHUNK_SIZE) {
             int end = Math.min(total, start + BATCH_CHUNK_SIZE);
             List<Upsert> chunk = operations.subList(start, end);
-            int n = chunk.size();
-            ArrayList<String> keys = new ArrayList<>(n * stride);
-            ArrayList<String> args = new ArrayList<>(2 + n * 3);
-            args.add(Integer.toString(n));
-            args.add(hasDurKeys ? "1" : "0");
-            for (int i = 0; i < n; i++) {
-                Upsert op = chunk.get(i);
-                keys.add(op.entityKey());
-                keys.add(op.versionKey());
-                keys.add(op.tombstoneKey());
-                if (hasDurKeys) keys.add(op.durabilityKey());
-                args.add(Long.toString(op.version()));
-                args.add(op.payload());
-                args.add(Long.toString(Math.max(0L, op.ttlSeconds())));
+            int[] origIdx = new int[end - start];
+            for (int i = 0; i < origIdx.length; i++) origIdx[i] = start + i;
+            calls.add(buildChunkCall(chunk, origIdx, hasDurKeys));
+        }
+        executeChunkCalls(calls, hasDurKeys, out);
+        return java.util.Arrays.asList(out);
+    }
+
+    private void executeChunkCalls(List<ChunkCall> calls, boolean hasDurKeys, Boolean[] out) {
+        if (calls.isEmpty()) {
+            return;
+        }
+        if (calls.size() == 1) {
+            ChunkCall c = calls.get(0);
+            Object raw = null;
+            try {
+                raw = jedis.eval(UPSERT_BATCH_SCRIPT, c.keys(), c.args());
+            } catch (RuntimeException fallback) {
+                raw = null;
             }
+            applyChunkResult(c, raw, hasDurKeys, out);
+            return;
+        }
+        boolean useEvalsha = RedisScriptCache.supportsEvalsha(jedis.commands());
+        AbstractPipeline pipe = null;
+        try {
+            pipe = jedis.pipeline();
+        } catch (RuntimeException ignored) {
+            pipe = null;
+        }
+        if (pipe == null) {
+            for (int i = 0; i < calls.size(); i++) {
+                ChunkCall c = calls.get(i);
+                Object raw = null;
+                try {
+                    raw = jedis.eval(UPSERT_BATCH_SCRIPT, c.keys(), c.args());
+                } catch (RuntimeException fallback) {
+                    raw = null;
+                }
+                applyChunkResult(c, raw, hasDurKeys, out);
+            }
+            return;
+        }
+        ArrayList<Response<Object>> responses = new ArrayList<>(calls.size());
+        boolean synced = false;
+        try (AbstractPipeline activePipe = pipe) {
+            for (int i = 0; i < calls.size(); i++) {
+                ChunkCall c = calls.get(i);
+                responses.add(useEvalsha
+                        ? activePipe.evalsha(UPSERT_BATCH_SHA1, c.keys(), c.args())
+                        : activePipe.eval(UPSERT_BATCH_SCRIPT, c.keys(), c.args()));
+            }
+            activePipe.sync();
+            synced = true;
+        } catch (UnsupportedOperationException unsupported) {
+            synced = false;
+        }
+        if (!synced) {
+            for (int i = 0; i < calls.size(); i++) {
+                ChunkCall c = calls.get(i);
+                Object raw = null;
+                try {
+                    raw = jedis.eval(UPSERT_BATCH_SCRIPT, c.keys(), c.args());
+                } catch (RuntimeException fallback) {
+                    raw = null;
+                }
+                applyChunkResult(c, raw, hasDurKeys, out);
+            }
+            return;
+        }
+        for (int i = 0; i < calls.size(); i++) {
+            ChunkCall c = calls.get(i);
             Object raw;
             try {
-                raw = jedis.eval(UPSERT_BATCH_SCRIPT, keys, args);
-            } catch (RuntimeException fallback) {
-                results.addAll(upsertBatchFallbackPipeline(chunk, hasDurKeys));
-                continue;
-            }
-            if (raw instanceof String bits && bits.length() == n) {
-                for (int i = 0; i < n; i++) {
-                    boolean accepted = bits.charAt(i) == '1';
-                    results.add(accepted);
-                    if (accepted && hasDurKeys) {
-                        Upsert op = chunk.get(i);
-                        LocalDurabilitySignals.advance(jedis.commands(), op.durabilityKey(), op.version());
-                    }
+                raw = responses.get(i).get();
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException
+                    | redis.clients.jedis.exceptions.JedisAccessControlException missing) {
+                try {
+                    raw = jedis.eval(UPSERT_BATCH_SCRIPT, c.keys(), c.args());
+                } catch (RuntimeException fallback) {
+                    raw = null;
                 }
-            } else {
-                results.addAll(upsertBatchFallbackPipeline(chunk, hasDurKeys));
+            } catch (RuntimeException fallback) {
+                raw = null;
             }
+            applyChunkResult(c, raw, hasDurKeys, out);
         }
-        return List.copyOf(results);
+    }
+
+    private void applyChunkResult(ChunkCall call, Object raw, boolean hasDurKeys, Boolean[] out) {
+        List<Upsert> chunk = call.chunk();
+        int[] origIdx = call.originalIndices();
+        int n = chunk.size();
+        if (raw instanceof String bits && bits.length() == n) {
+            for (int i = 0; i < n; i++) {
+                boolean accepted = bits.charAt(i) == '1';
+                out[origIdx[i]] = accepted;
+                if (accepted && hasDurKeys) {
+                    Upsert op = chunk.get(i);
+                    LocalDurabilitySignals.advance(jedis.commands(), op.durabilityKey(), op.version());
+                }
+            }
+            return;
+        }
+        List<Boolean> fallbackRes = upsertBatchFallbackPipeline(chunk, hasDurKeys);
+        for (int i = 0; i < n; i++) {
+            out[origIdx[i]] = fallbackRes.get(i);
+        }
     }
 
     private boolean upsertSingle(Upsert op, boolean hasDurKeys) {

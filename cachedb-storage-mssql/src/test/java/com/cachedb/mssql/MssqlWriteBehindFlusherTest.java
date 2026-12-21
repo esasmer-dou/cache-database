@@ -112,7 +112,9 @@ class MssqlWriteBehindFlusherTest {
                         operation(OperationType.UPSERT, "4", 4),
                         operation(OperationType.UPSERT, "5", 5)));
 
-        assertEquals(3, dataSource.statementKinds().size());
+        // StatementCache is hoisted across chunks on the same connection: 1 prepareStatement reused across 3 chunk executions & commits.
+        assertEquals(1, dataSource.statementKinds().size());
+        assertEquals(3, dataSource.executedStatementCount);
         assertEquals(3, dataSource.commitCount);
     }
 
@@ -311,6 +313,7 @@ class MssqlWriteBehindFlusherTest {
         private boolean committed;
         private boolean rolledBack;
         private int commitCount;
+        private int executedStatementCount;
         private int requestedIsolation;
         private boolean serializableIsolationRequested;
         private int currentLockTimeout = MssqlWriteBehindOptions.LOCK_TIMEOUT_WAIT_FOREVER;
@@ -458,6 +461,9 @@ class MssqlWriteBehindFlusherTest {
                     public Object invoke(Object proxy, Method method, Object[] args) {
                         return switch (method.getName()) {
                             case "executeUpdate" -> {
+                                if (!fence) {
+                                    dataSource.executedStatementCount++;
+                                }
                                 if (fence && sql.startsWith("MERGE")) {
                                     for (int i = 1; i <= parameters.size(); i += 2)
                                         dataSource.fenceSeeds.put(
@@ -490,6 +496,9 @@ class MssqlWriteBehindFlusherTest {
                                 yield null;
                             }
                             case "executeBatch" -> {
+                                if (!fence) {
+                                    dataSource.executedStatementCount++;
+                                }
                                 if (fence
                                         && sql.startsWith("UPDATE")
                                         && dataSource.incompleteFenceBatch) yield new int[0];

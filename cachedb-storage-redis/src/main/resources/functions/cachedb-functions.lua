@@ -33,15 +33,30 @@ redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
     if k ~= totalKeys + 1 or p ~= totalArgs + 1 then
         return redis.error_reply('Trailing batched upsert data')
     end
-    local batchCtx = {gen = {}, alloc = {}, runtime = {}, runtimeCounts = {}, pubAcl = {}, runId = nil}
+    local batchCtx = {gen = {}, alloc = {}, runtime = {}, runtimeCounts = {}, pubAcl = {}, runId = nil,
+                      payloadDelta = {}, pendingDelta = {}, tombstones = {}}
+    local function flushBatchCtx()
+        local tombs = batchCtx.tombstones
+        for s = 1, #tombs, 500 do
+            redis.call('DEL', unpack(tombs, s, math.min(#tombs, s + 499)))
+        end
+        for statsKey, delta in pairs(batchCtx.payloadDelta) do
+            if delta > 0 then redis.call('HINCRBY', statsKey, 'payloadCount', delta) end
+        end
+        for statsKey, delta in pairs(batchCtx.pendingDelta) do
+            if delta > 0 then redis.call('HINCRBY', statsKey, 'pendingCount', delta) end
+        end
+    end
     local versions = {}
     for i = 1, n do
         local res = cachedb_upsert_slice(keys, kOffs[i], kcs[i], args, aOffs[i], acs[i], batchCtx)
         if type(res) == 'table' and res.err then
+            flushBatchCtx()
             return res
         end
         versions[i] = res
     end
+    flushBatchCtx()
     return versions
 end)
 
@@ -105,7 +120,7 @@ redis.register_function('__DELETE_FUNCTION___bulk', function(keys, args)
     end
     if k~=#keys+1 or p~=#args+1 then return redis.error_reply('Trailing bounded delete data') end
     local output, stopped, bulkRunId={},false,nil
-    local batchCtx={gen={},alloc={},runtime={},runtimeCounts={},pubAcl={},runId=nil}
+    local batchCtx={gen={},alloc={},runtime={},runtimeCounts={},pubAcl={},runId=nil,payloadDelta={},pendingDelta={}}
     for i,row in ipairs(rows) do
         if stopped then output[i]={'N','0','N'}
         else
@@ -134,6 +149,12 @@ redis.register_function('__DELETE_FUNCTION___bulk', function(keys, args)
                 if not clean then stopped=true end
             end
         end
+    end
+    for statsKey, delta in pairs(batchCtx.payloadDelta) do
+        if delta > 0 then redis.pcall('HINCRBY', statsKey, 'payloadCount', delta) end
+    end
+    for statsKey, delta in pairs(batchCtx.pendingDelta) do
+        if delta > 0 then redis.pcall('HINCRBY', statsKey, 'pendingCount', delta) end
     end
     return output
 end)

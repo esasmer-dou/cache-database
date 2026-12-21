@@ -101,9 +101,29 @@ local function cachedExists(key)
   if e == nil then e=redis.call('EXISTS',key); existsCache[key]=e end
   return e
 end
+local verKeys={}
+local tenantOwnerKeys={}
+local tenantOwnerIdx={}
+local tLen=0
+do
+  local scanPos=5
+  for i=1,count do
+    local base=3+(i-1)*7
+    verKeys[i]=KEYS[base+1]
+    local tenant=ARGV[scanPos+10]
+    if tenant~='' then
+      tLen=tLen+1
+      tenantOwnerKeys[tLen]=KEYS[base+6]
+      tenantOwnerIdx[i]=tLen
+    end
+    scanPos=scanPos+itemWidth
+  end
+end
+local verVals=redis.call('MGET',unpack(verKeys))
+local ownerVals=tLen > 0 and redis.call('MGET',unpack(tenantOwnerKeys)) or nil
 for i=1,count do
   local base=3+(i-1)*7
-  local current=tonumber(redis.call('GET',KEYS[base+1]) or '0')
+  local current=tonumber(verVals[i] or '0')
   local expected=tonumber(ARGV[pos+2])
   if current >= 9007199254740990 then return redis.error_reply('Entity version exhausted') end
   if expected >= 0 and expected ~= current then return redis.error_reply('Batch optimistic version conflict') end
@@ -128,7 +148,7 @@ for i=1,count do
   end
   local tenant=ARGV[pos+10]
   if tenant~='' then
-    local owner=redis.call('GET',KEYS[base+6])
+    local owner=ownerVals[tenantOwnerIdx[i]]
     if (owner and owner~=tenant) or (not owner and (ARGV[pos+3]=='DELETE' or (protectedBatch and ARGV[pos+11]=='1'))) then
       return redis.error_reply('ERR TENANT_MISMATCH')
     end
@@ -279,7 +299,14 @@ return result
     private boolean encryptionRejected;
     private int maxColumns = 256;
     private boolean queryIndexesEnabled = true;
+    private boolean compactBinaryStream;
     private com.reactor.cachedb.core.trace.TraceContextPropagator trace = com.reactor.cachedb.core.trace.TraceContexts.threadLocal();
+
+    public RedisAtomicWriteBatch withCompactBinaryStream(boolean enabled) {
+        if (!items.isEmpty()) throw new IllegalStateException("Configure stream encoding before adding operations");
+        this.compactBinaryStream = enabled;
+        return this;
+    }
 
     public RedisAtomicWriteBatch withTraceContextPropagator(com.reactor.cachedb.core.trace.TraceContextPropagator value) {
         trace = Objects.requireNonNull(value); return this;
@@ -463,8 +490,7 @@ return result
             if (protectedBinding(binding)) {
                 intentToken(binding.codec().encryptionIntentFingerprint(List.of("availability-v1")));
                 for (var update : updates.entrySet())
-                    if (update.getValue() instanceof PatchDeltaSpec
-                            && metadata.encryptedColumns().containsKey(update.getKey()))
+                    if (update.getValue() instanceof PatchDeltaSpec)
                         throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
             }
             var delta = binding.codec().normalizePatchColumns(updates);
@@ -472,17 +498,7 @@ return result
                     keys.versionKey(metadata.redisNamespace(), id), keys.tombstoneKey(metadata.redisNamespace(), id));
             if (values.get(0) == null || values.get(1) == null || values.get(2) != null)
                 throw new IllegalStateException("Atomic PATCH requires a complete hot, versioned, nondeleted entity");
-            Object previous = binding.codec().fromRedisValue(values.get(0));
-            com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, previous);
-            Object entity = binding.codec().applyPatch(previous, delta);
-            Map<String, Object> full = DirectEntityColumnMap.viewOrColumns(entity, metadata, binding.codec());
-            var columns = new LinkedHashMap<String, String>();
-            String intent = protectedBinding(binding)
-                    ? intentToken(binding.codec().encryptionIntentToken(entity, new HashSet<>(delta.keySet()))) : null;
-            (protectedBinding(binding) ? binding.codec().toQueuedColumns(entity, delta) : delta).forEach((column, value) ->
-                    columns.put(column, value == null ? null : value.toString()));
-            add(new Item(binding, id, binding.codec().toRedisValue(entity), columns, full,
-                    projectionPayloads(binding, entity, id), OperationType.PATCH, Long.parseLong(values.get(1)), requireTenant(metadata), intent));
+            addPatchedEntity(binding, metadata, id, delta, values.get(0), values.get(1));
             return this;
         } catch (RuntimeException failure) {
             if (protectedBinding(binding)) {
@@ -493,6 +509,125 @@ return result
             }
             throw failure;
         }
+    }
+
+    /**
+     * Batched atomic PATCH across multiple entities of {@code type} using a single {@code MGET} RTT
+     * for all {@code (entity, version, tombstone)} triples instead of N sequential {@code MGET} RTTs.
+     */
+    public <T, ID> CacheWriteBatch patchAll(Class<T> type, Map<ID, Map<String, Object>> updatesById) {
+        Objects.requireNonNull(updatesById, "updatesById");
+        if (updatesById.isEmpty()) {
+            return this;
+        }
+        if (updatesById.size() == 1) {
+            var only = updatesById.entrySet().iterator().next();
+            return patch(type, only.getKey(), only.getValue());
+        }
+        var binding = binding(type);
+        var metadata = binding.metadata();
+        boolean isProtected = protectedBinding(binding);
+        try {
+            if (isProtected) {
+                intentToken(binding.codec().encryptionIntentFingerprint(List.of("availability-v1")));
+            }
+            int count = updatesById.size();
+            ArrayList<ID> ids = new ArrayList<>(count);
+            ArrayList<Map<String, Object>> normalizedDeltas = new ArrayList<>(count);
+            String[] mgetKeys = new String[count * 3];
+            String ns = metadata.redisNamespace();
+            int idx = 0;
+            for (var entry : updatesById.entrySet()) {
+                ID id = Objects.requireNonNull(entry.getKey(), "id");
+                Map<String, Object> updates = entry.getValue();
+                if (updates == null || updates.isEmpty() || updates.size() > maxColumns)
+                    throw new IllegalArgumentException("Atomic PATCH requires a bounded nonempty column set");
+                for (String column : updates.keySet()) {
+                    if (!metadata.columns().contains(column)
+                            || column.equals(metadata.idColumn()) || column.equals(metadata.versionColumn())
+                            || column.equals(metadata.tenantFieldName())
+                            || column.equals(metadata.deletedColumn())) {
+                        throw new IllegalArgumentException("Invalid PATCH column");
+                    }
+                }
+                if (isProtected) {
+                    for (var update : updates.entrySet()) {
+                        if (update.getValue() instanceof PatchDeltaSpec) {
+                            throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
+                        }
+                    }
+                }
+                ids.add(id);
+                normalizedDeltas.add(binding.codec().normalizePatchColumns(updates));
+                int base = idx * 3;
+                mgetKeys[base] = keys.entityKey(ns, id);
+                mgetKeys[base + 1] = keys.versionKey(ns, id);
+                mgetKeys[base + 2] = keys.tombstoneKey(ns, id);
+                idx++;
+            }
+            List<String> values = redis.mget(mgetKeys);
+            for (int i = 0; i < count; i++) {
+                int base = i * 3;
+                String rawEntity = values.get(base);
+                String rawVersion = values.get(base + 1);
+                String rawTombstone = values.get(base + 2);
+                if (rawEntity == null || rawVersion == null || rawTombstone != null) {
+                    throw new IllegalStateException("Atomic PATCH requires a complete hot, versioned, nondeleted entity");
+                }
+                addPatchedEntity(binding, metadata, ids.get(i), normalizedDeltas.get(i), rawEntity, rawVersion);
+            }
+            return this;
+        } catch (RuntimeException failure) {
+            if (isProtected) {
+                encryptionRejected = true;
+                if (failure instanceof com.reactor.cachedb.core.crypto.CacheEncryptionException safe)
+                    throw new com.reactor.cachedb.core.crypto.CacheEncryptionException(safe.code());
+                throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
+            }
+            throw failure;
+        }
+    }
+
+    private void addPatchedEntity(
+            EntityBinding<Object, Object> binding,
+            EntityMetadata<Object, Object> metadata,
+            Object id,
+            Map<String, Object> delta,
+            String rawEntity,
+            String rawVersion) {
+        Object previous = binding.codec().fromRedisValue(rawEntity);
+        com.reactor.cachedb.core.tenant.TenantAccess.verify(metadata, previous);
+        Object entity = binding.codec().applyPatch(previous, delta);
+        Map<String, Object> full = DirectEntityColumnMap.viewOrColumns(entity, metadata, binding.codec());
+        var columns = new LinkedHashMap<String, String>(delta.size() + 3);
+        String intent;
+        String redisPayload;
+        if (protectedBinding(binding)) {
+            intent = intentToken(binding.codec().encryptionIntentToken(entity, new HashSet<>(delta.keySet())));
+            // Single-pass AES-GCM encryption shared between Redis wire payload and write-behind delta!
+            EntityCodec.EncodedWrite encoded = binding.codec().encodeWrite(entity);
+            Map<String, Object> allQueued = encoded.queuedColumns();
+            for (String col : delta.keySet()) {
+                Object val = allQueued.get(col);
+                columns.put(col, val == null ? null : val.toString());
+            }
+            Object qFmt = allQueued.get(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_FORMAT);
+            if (qFmt != null) {
+                columns.put(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_FORMAT, qFmt.toString());
+            }
+            Object qTenant = allQueued.get(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_TENANT);
+            if (qTenant != null) {
+                columns.put(com.reactor.cachedb.core.crypto.EncryptedCodecSupport.QUEUE_TENANT, qTenant.toString());
+            }
+            redisPayload = encoded.wireText();
+        } else {
+            intent = null;
+            delta.forEach((column, value) -> columns.put(column, value == null ? null : value.toString()));
+            redisPayload = binding.codec().toRedisValue(entity);
+        }
+        add(new Item(binding, id, redisPayload, columns, full,
+                projectionPayloads(binding, entity, id), OperationType.PATCH,
+                Long.parseLong(rawVersion), requireTenant(metadata), intent));
     }
 
     private void add(Item item) {
@@ -616,7 +751,8 @@ return result
                                                 ? guardrail.writeBehindBacklogHardLimit()
                                                 : 0),
                                 Long.toString(System.currentTimeMillis())));
-        var mapper = new RedisWriteOperationMapper(trace, registry);
+        var mapper = new RedisWriteOperationMapper(trace, registry)
+                .withCompactBinaryStream(compactBinaryStream);
         var traceMetadata = com.reactor.cachedb.core.trace.TraceContexts.boundedCopy(trace.capture());
         Map<String, String> fields = new LinkedHashMap<>();
         if (!traceMetadata.isEmpty()) fields.put("traceMetadata", com.reactor.cachedb.core.trace.TraceMetadataCodec.encode(traceMetadata));

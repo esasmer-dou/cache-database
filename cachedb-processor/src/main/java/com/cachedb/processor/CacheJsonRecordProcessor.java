@@ -139,8 +139,19 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                 .append(name)
                 .append(" INSTANCE = new ")
                 .append(name)
-                .append("();\n")
-                .append(" public ")
+                .append("();\n");
+        Map<String, String> enumQuotedConstants = new LinkedHashMap<>();
+        collectEnumTypes(fields, enumQuotedConstants);
+        for (Map.Entry<String, String> entry : enumQuotedConstants.entrySet()) {
+            code.append(" private static final String[] ")
+                    .append(entry.getValue())
+                    .append(" = ")
+                    .append(VALUES)
+                    .append(".preQuoteEnumConstants(")
+                    .append(entry.getKey())
+                    .append(".values());\n");
+        }
+        code.append(" public ")
                 .append(name)
                 .append("() { super(); }\n")
                 .append(" public ")
@@ -202,8 +213,8 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
         if (supportsTokenReader) {
             appendTokenReader(code, record, type, fields);
         }
-        appendWriter(code, type, fields, "com.google.gson.stream.JsonWriter");
-        appendWriter(code, type, fields, "com.reactor.cachedb.json.JsonTokenWriter");
+        appendWriter(code, type, fields, "com.google.gson.stream.JsonWriter", enumQuotedConstants);
+        appendWriter(code, type, fields, "com.reactor.cachedb.json.JsonTokenWriter", enumQuotedConstants);
         code.append("}\n");
         try (Writer writer =
                 processingEnv.getFiler().createSourceFile(qualifiedCodec, record).openWriter()) {
@@ -211,11 +222,39 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
         }
     }
 
+    private void collectEnumTypes(
+            List<? extends RecordComponentElement> fields, Map<String, String> enumQuotedConstants) {
+        for (RecordComponentElement field : fields) {
+            collectEnumType(field.asType(), enumQuotedConstants);
+        }
+    }
+
+    private void collectEnumType(TypeMirror type, Map<String, String> enumQuotedConstants) {
+        if (type.getKind().isPrimitive()) return;
+        Element element = processingEnv.getTypeUtils().asElement(type);
+        if (element != null && element.getKind() == ElementKind.ENUM) {
+            String enumTypeName = type.toString();
+            enumQuotedConstants.computeIfAbsent(enumTypeName, ignored -> "ENUM_QUOTED_" + enumQuotedConstants.size());
+            return;
+        }
+        if (type instanceof DeclaredType declared) {
+            String raw = ((TypeElement) declared.asElement()).getQualifiedName().toString();
+            List<? extends TypeMirror> args = declared.getTypeArguments();
+            if ((raw.equals("java.util.List") && args.size() == 1)
+                    || (raw.equals("java.util.Map")
+                            && args.size() == 2
+                            && args.get(0).toString().equals("java.lang.String"))) {
+                collectEnumType(args.get(args.size() - 1), enumQuotedConstants);
+            }
+        }
+    }
+
     private void appendWriter(
             StringBuilder code,
             String type,
             List<? extends RecordComponentElement> fields,
-            String writerType) {
+            String writerType,
+            Map<String, String> enumQuotedConstants) {
         boolean tokenWriter = "com.reactor.cachedb.json.JsonTokenWriter".equals(writerType);
         code.append(" public void writeValue(")
                 .append(writerType)
@@ -249,7 +288,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                         .append(fieldName)
                         .append("\");\n ");
             }
-            code.append(write(field.asType(), "writer", local, "limits", 0))
+            code.append(write(field.asType(), "writer", local, "limits", 0, tokenWriter, enumQuotedConstants))
                     .append(";\n");
         }
         code.append(" writer.endObject();\n }\n");
@@ -464,7 +503,14 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                         + "; nested records require @CacheJsonRecord");
     }
 
-    private String write(TypeMirror type, String writer, String value, String limits, int level) {
+    private String write(
+            TypeMirror type,
+            String writer,
+            String value,
+            String limits,
+            int level,
+            boolean tokenWriter,
+            Map<String, String> enumQuotedConstants) {
         String boxed = boxed(type);
         if (boxed.equals("java.lang.String"))
             return STRINGS + ".write(" + writer + ", " + value + ", " + limits + ")";
@@ -479,6 +525,24 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
             return VALUES + "." + method + "(" + writer + ", " + value + ", " + limits + ")";
         }
         Element element = processingEnv.getTypeUtils().asElement(type);
+        if (tokenWriter && element != null && element.getKind() == ElementKind.ENUM) {
+            String constName = enumQuotedConstants.get(type.toString());
+            if (constName != null) {
+                return VALUES + ".enumValue(" + writer + ", " + value + ", " + constName + ", " + limits + ")";
+            }
+        }
+        if (tokenWriter && PARSERS.containsKey(boxed)) {
+            return VALUES
+                    + ".trustedAsciiString("
+                    + writer
+                    + ", "
+                    + value
+                    + " == null ? null : "
+                    + value
+                    + ".toString(), "
+                    + limits
+                    + ")";
+        }
         if (PARSERS.containsKey(boxed) || element != null && element.getKind() == ElementKind.ENUM)
             return VALUES
                     + ".string("
@@ -515,7 +579,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                         + ", "
                         + l
                         + ") -> "
-                        + write(args.get(args.size() - 1), w, v, l, level + 1)
+                        + write(args.get(args.size() - 1), w, v, l, level + 1, tokenWriter, enumQuotedConstants)
                         + ")";
             }
             if (element != null && element.getKind() == ElementKind.RECORD) {

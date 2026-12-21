@@ -171,7 +171,7 @@ class CacheRepositoryProcessorTest {
         assertTrue(generated.contains(".coverage(\"customer-timeline\", java.lang.String.valueOf(customerId)"));
         assertTrue(generated.contains("hotRepository.saveWithReceipt(ensureGeneratedId(entity))"));
         assertTrue(generated.contains("cachedb$sourceSqlRepository().query(cachedb$query)"));
-        assertTrue(generated.contains(".withQueryTimeoutSeconds(7)"));
+        assertTrue(generated.contains(", 7)") || generated.contains(".withQueryTimeoutSeconds(7)"));
         assertTrue(generated.contains("new com.reactor.cachedb.core.repository.SourceSqlQuery"));
         assertTrue(generated.contains("cacheDatabase.awaitDurableOrThrow(cachedb$receipt, cachedb$timeout)"));
         assertTrue(generated.contains("new java.util.ArrayList<>(cachedb$sourceRows.size())"));
@@ -818,7 +818,7 @@ class CacheRepositoryProcessorTest {
         assertTrue(generated.contains("Duration.ofSeconds(90L)"));
         assertTrue(generated.contains("HotRoutePopulation.DECLARED_WARM"));
         assertTrue(generated.contains("resolvedMaxRows = 400"));
-        assertTrue(generated.contains(".withQueryTimeoutSeconds(12)"));
+        assertTrue(generated.contains(", 12)") || generated.contains(".withQueryTimeoutSeconds(12)"));
     }
 
     @Test

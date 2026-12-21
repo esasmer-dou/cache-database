@@ -47,6 +47,15 @@ public final class CacheTenantContext {
         scope.closed = true;
         if (scope.previous == null) CURRENT.remove(); else CURRENT.set(scope.previous);
     }
+
+    /** Restores a captured async scope unconditionally, scrubbing any leaked inner scopes. */
+    public static void restoreForce(Scope scope) {
+        if (scope != null) {
+            restore(scope);
+        } else if (CURRENT.get() != null) {
+            CURRENT.remove();
+        }
+    }
     public static void runWithTenant(String tenant, Runnable task) {
         Objects.requireNonNull(task); runCaptured(new Captured(checked(tenant), false), task);
     }

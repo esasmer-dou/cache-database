@@ -384,18 +384,65 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
         if (entries == null || entries.isEmpty()) {
             return;
         }
-        ArrayList<StreamEntryID> ackIds = new ArrayList<>(entries.size());
+        // Coalesce duplicate (entity, projection, id) events within the polled batch so bursts
+        // reconcile once while acknowledging all superseded stream entries together.
+        record CoalesceKey(String entity, String projection, String id) {}
+        record CoalescedEntry(StreamEntry latest, long maxRequiredVersion, List<StreamEntryID> allIds) {}
+        ArrayList<StreamEntry> uncoalesced = new ArrayList<>();
+        LinkedHashMap<CoalesceKey, CoalescedEntry> coalesced = LinkedHashMap.newLinkedHashMap(entries.size());
         for (StreamEntry entry : entries) {
+            Map<String, String> f = entry.getFields();
+            String entity = f.get("entity");
+            String proj = f.get("projection");
+            String rawId = f.get("id");
+            String op = f.get("operation");
+            if (entity == null || proj == null || rawId == null || op == null) {
+                uncoalesced.add(entry);
+                continue;
+            }
+            CoalesceKey key = new CoalesceKey(entity, proj, rawId);
+            long reqVer = "SOURCE_UPSERT".equals(op) ? parseLong(f.get("requiredVersion"), 0L) : 0L;
+            CoalescedEntry prev = coalesced.get(key);
+            if (prev == null) {
+                ArrayList<StreamEntryID> ids = new ArrayList<>(2);
+                ids.add(entry.getID());
+                coalesced.put(key, new CoalescedEntry(entry, reqVer, ids));
+            } else {
+                prev.allIds().add(entry.getID());
+                StreamEntry winner = (reqVer > 0 && reqVer < prev.maxRequiredVersion()) ? prev.latest() : entry;
+                long winnerVer = Math.max(prev.maxRequiredVersion(), reqVer);
+                coalesced.put(key, new CoalescedEntry(winner, winnerVer, prev.allIds()));
+            }
+        }
+        ArrayList<StreamEntryID> ackIds = new ArrayList<>(entries.size());
+        for (StreamEntry entry : uncoalesced) {
             if (processEntry(entry)) {
                 ackIds.add(entry.getID());
             }
         }
+        for (CoalescedEntry item : coalesced.values()) {
+            if (processEntry(item.latest())) {
+                ackIds.addAll(item.allIds());
+            }
+        }
         if (!ackIds.isEmpty()) {
-            jedis.commands()
-                    .xack(
-                            config.streamKey(),
-                            config.consumerGroup(),
-                            ackIds.toArray(StreamEntryID[]::new));
+            StreamEntryID[] idArray = ackIds.toArray(StreamEntryID[]::new);
+            redis.clients.jedis.AbstractPipeline pipe = null;
+            try {
+                pipe = jedis.pipeline();
+            } catch (RuntimeException ignored) {
+                pipe = null;
+            }
+            if (pipe != null) {
+                try (var activePipe = pipe) {
+                    activePipe.xack(config.streamKey(), config.consumerGroup(), idArray);
+                    activePipe.xdel(config.streamKey(), idArray);
+                    activePipe.sync();
+                }
+            } else {
+                jedis.commands().xack(config.streamKey(), config.consumerGroup(), idArray);
+                jedis.commands().xdel(config.streamKey(), idArray);
+            }
         }
     }
 
@@ -582,14 +629,14 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
         fields.put("errorRootType", defaultString(error.rootErrorType()));
         fields.put("errorRootMessage", defaultString(error.rootErrorMessage()));
         fields.put("errorOrigin", defaultString(error.origin()));
+        XAddParams dlqParams = XAddParams.xAddParams();
+        if (config.deadLetterMaxLength() > 0) {
+            dlqParams.maxLen(config.deadLetterMaxLength()).approximateTrimming();
+        }
         String deadLetterEntryId =
                 jedis.commands()
-                        .xadd(config.deadLetterStreamKey(), XAddParams.xAddParams(), fields)
+                        .xadd(config.deadLetterStreamKey(), dlqParams, fields)
                         .toString();
-        if (config.deadLetterMaxLength() > 0) {
-            jedis.commands()
-                    .xtrim(config.deadLetterStreamKey(), config.deadLetterMaxLength(), true);
-        }
         failedCount.incrementAndGet();
         lastPoisonEntryId.set(deadLetterEntryId);
         return true;

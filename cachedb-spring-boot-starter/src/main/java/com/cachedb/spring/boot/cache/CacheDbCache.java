@@ -48,6 +48,12 @@ public final class CacheDbCache implements Cache {
 
     @Override public ValueWrapper get(Object key) {
         var scope = scope();
+        // Zero-allocation raw-key L1 probe skips surrogate scan, UTF-8, and Base64 encoding on hot hits!
+        var rawHit = localRawEntry(scope, key);
+        if (rawHit != null) {
+            try { return wrapper(rawHit.payload(), rawHit); }
+            catch (RuntimeException failure) { failures.increment(); throw failure; }
+        }
         String encoded = CacheDbCacheKeys.encode(key);
         // Pure in-memory L1 hit bypasses Lookup, SimpleValueWrapper, Redis semaphore, and lambda allocation.
         var nearEntry = localEntry(scope, encoded);
@@ -56,7 +62,7 @@ public final class CacheDbCache implements Cache {
             catch (RuntimeException failure) { failures.increment(); throw failure; }
         }
         return operation(() -> {
-            Lookup lookup = read(scope, encoded);
+            Lookup lookup = read(scope, key, encoded);
             return wrapper(lookup.payload, lookup.nearEntry);
         });
     }
@@ -72,6 +78,11 @@ public final class CacheDbCache implements Cache {
     @Override public <T> T get(Object key, Callable<T> valueLoader) {
         Objects.requireNonNull(valueLoader, "valueLoader");
         var scope = scope();
+        var rawHit = localRawEntry(scope, key);
+        if (rawHit != null) {
+            try { return decoded(rawHit.payload(), rawHit); }
+            catch (RuntimeException failure) { failures.increment(); throw failure; }
+        }
         String encoded = CacheDbCacheKeys.encode(key);
         // Check L1 before wrapping valueLoader in tenant/causal lambdas or acquiring the Redis semaphore.
         var nearEntry = localEntry(scope, encoded);
@@ -81,7 +92,7 @@ public final class CacheDbCache implements Cache {
         }
         // Register before Redis so a delayed miss can consume an already-finished concurrent load.
         try (var call = manager.enterLoad(scope.stem() + ":" + encoded)) {
-            Lookup initial = operation(() -> read(scope, encoded));
+            Lookup initial = operation(() -> read(scope, key, encoded));
             if (initial.payload != null) {
                 try { return decoded(initial.payload, initial.nearEntry); }
                 catch (RuntimeException failure) { failures.increment(); throw failure; }
@@ -172,6 +183,12 @@ public final class CacheDbCache implements Cache {
     }
     @Override public boolean invalidate() { clear(); return false; }
 
+    private CacheDbCacheInvalidationCoordinator.Cached localRawEntry(CacheDbCacheStore.Scope scope, Object rawKey) {
+        var entry = near.lookupRaw(scope.hash(), rawKey);
+        if (entry == null) return null;
+        nearHits.increment(); hits.increment();
+        return entry;
+    }
     private CacheDbCacheInvalidationCoordinator.Cached localEntry(CacheDbCacheStore.Scope scope, String encoded) {
         var entry = near.lookup(scope.hash(), encoded);
         if (entry == null) return null;
@@ -182,7 +199,7 @@ public final class CacheDbCache implements Cache {
         var entry = localEntry(scope, encoded);
         return entry == null ? null : new Lookup(entry.state(), entry.payload(), entry);
     }
-    private Lookup read(CacheDbCacheStore.Scope scope, String encoded) {
+    private Lookup read(CacheDbCacheStore.Scope scope, Object rawKey, String encoded) {
         Lookup cached = local(scope, encoded);
         if (cached != null) return cached; // Genuine zero-RTT path: no metadata/client/Redis calls.
         CacheDbCacheStore.Generation carry = null;
@@ -207,7 +224,7 @@ public final class CacheDbCache implements Cache {
             }
             validateWire(result.payload());
             long elapsed = (System.nanoTime() - started + 999999) / 1000000;
-            var admitted = near.observeAndAdmit(ticket, result.state(), result.payload(), result.ttlMillis() - elapsed);
+            var admitted = near.observeAndAdmit(ticket, result.state(), result.payload(), result.ttlMillis() - elapsed, rawKey);
             hits.increment();
             return new Lookup(result.state(), result.payload(), admitted);
         }

@@ -40,10 +40,13 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private final int adaptiveBatchCeiling;
     private final java.util.concurrent.locks.ReentrantLock connectionCacheLock =
             new java.util.concurrent.locks.ReentrantLock();
-    private final java.util.WeakHashMap<Connection, Boolean> realPostgresCache = new java.util.WeakHashMap<>();
     private final java.util.WeakHashMap<Connection, java.util.Set<String>> createdTempTables = new java.util.WeakHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<PgShapeKey, PgShapePlan> pgShapeCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
+    private final java.util.concurrent.ConcurrentHashMap<PatchShapePlan, PgPatchPlan> pgPatchPlanCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+
+    private record PgPatchPlan(String sql, String idArrayType, String[] changeArrayTypes) {}
 
     private record PgShapeKey(
             OperationType type,
@@ -898,31 +901,117 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     }
 
     private Connection physicalConnection(Connection connection) {
-        try {
-            var md = connection.getMetaData();
-            return md == null ? connection : (md.getConnection() != null ? md.getConnection() : connection);
-        } catch (SQLException | RuntimeException ignored) {
-            return connection;
-        }
+        return JdbcWriteBehindSupport.physicalConnection(connection);
     }
 
     private boolean isRealPostgres(Connection connection) {
-        Connection physical = physicalConnection(connection);
-        connectionCacheLock.lock();
-        try {
-            Boolean cached = realPostgresCache.get(physical);
-            if (cached != null) return cached;
-        } finally {
-            connectionCacheLock.unlock();
+        return JdbcWriteBehindSupport.isRealPostgres(connection);
+    }
+
+    @Override
+    protected void executePatchRun(
+            Connection connection, PatchShapePlan plan, List<QueuedWriteOperation> operations) throws SQLException {
+        if (operations.size() > 1 && isRealPostgres(connection)) {
+            PgPatchPlan pgPlan = cachedPgPatchPlan(plan);
+            if (pgPlan != null) {
+                var runs = JdbcWriteBehindSupport.partitionDistinctIdentityBatches(operations, 512);
+                for (var run : runs) {
+                    if (run.size() > 1) {
+                        flushPatchUnnest(connection, plan, pgPlan, run);
+                    } else {
+                        executePatchJdbcBatch(connection, plan, run);
+                    }
+                }
+                return;
+            }
         }
-        boolean result = physical != null && physical.getClass().getName().startsWith("org.postgresql.");
-        connectionCacheLock.lock();
-        try {
-            realPostgresCache.put(physical, result);
-        } finally {
-            connectionCacheLock.unlock();
+        executePatchJdbcBatch(connection, plan, operations);
+    }
+
+    private static final PgPatchPlan PG_PATCH_UNSUPPORTED = new PgPatchPlan(null, null, null);
+
+    private PgPatchPlan cachedPgPatchPlan(PatchShapePlan plan) {
+        PgPatchPlan cached = pgPatchPlanCache.get(plan);
+        if (cached != null) {
+            return cached.sql() == null ? null : cached;
         }
-        return result;
+        String idArrayType = pgArrayTypeName(plan.idKind());
+        JdbcWriteBehindSupport.ColumnKind[] changeKinds = plan.changeKinds();
+        List<String> changeCols = plan.changeColumns();
+        String[] changeArrayTypes = new String[changeKinds.length];
+        boolean eligible = idArrayType != null && plan.versionColumn() != null && !changeCols.isEmpty();
+        if (eligible) {
+            for (int i = 0; i < changeKinds.length; i++) {
+                String t = pgArrayTypeName(changeKinds[i]);
+                if (t == null) {
+                    eligible = false;
+                    break;
+                }
+                changeArrayTypes[i] = t;
+            }
+        }
+        PgPatchPlan computed = PG_PATCH_UNSUPPORTED;
+        if (eligible) {
+            StringJoiner unnestParams = new StringJoiner(", ");
+            StringJoiner aliases = new StringJoiner(", ");
+            StringJoiner setClause = new StringJoiner(", ");
+            unnestParams.add("?::" + idArrayType + "[]");
+            aliases.add("_id");
+            unnestParams.add("?::int8[]");
+            aliases.add("_ver");
+            for (int i = 0; i < changeCols.size(); i++) {
+                String alias = "c" + i;
+                unnestParams.add("?::" + changeArrayTypes[i] + "[]");
+                aliases.add(alias);
+                setClause.add(changeCols.get(i) + " = v." + alias);
+            }
+            setClause.add(plan.versionColumn() + " = v._ver");
+            String sql = "UPDATE " + plan.tableName() + " AS t SET " + setClause
+                    + " FROM UNNEST(" + unnestParams + ") AS v(" + aliases + ")"
+                    + " WHERE t." + plan.idColumn() + " = v._id"
+                    + " AND (t." + plan.versionColumn() + " IS NULL OR t." + plan.versionColumn() + " <= v._ver)";
+            computed = new PgPatchPlan(sql, idArrayType, changeArrayTypes);
+        }
+        if (pgPatchPlanCache.size() < 256) {
+            pgPatchPlanCache.putIfAbsent(plan, computed);
+        }
+        return computed.sql() == null ? null : computed;
+    }
+
+    private void flushPatchUnnest(
+            Connection connection, PatchShapePlan plan, PgPatchPlan pgPlan, List<QueuedWriteOperation> run)
+            throws SQLException {
+        int n = run.size();
+        List<String> changeCols = plan.changeColumns();
+        JdbcWriteBehindSupport.ColumnKind[] changeKinds = plan.changeKinds();
+        int changeCount = changeCols.size();
+        org.postgresql.PGConnection pgConn = unwrapPgConnection(connection);
+        java.sql.Array[] arrays = new java.sql.Array[2 + changeCount];
+        try {
+            arrays[0] = createPgTypedArray(
+                    connection, pgConn, pgPlan.idArrayType(), plan.idKind(), n,
+                    r -> run.get(r).id());
+            long[] versions = new long[n];
+            for (int r = 0; r < n; r++) versions[r] = run.get(r).version();
+            arrays[1] = createPgPrimitiveLongArray(connection, pgConn, versions);
+            for (int c = 0; c < changeCount; c++) {
+                String col = changeCols.get(c);
+                arrays[2 + c] = createPgTypedArray(
+                        connection, pgConn, pgPlan.changeArrayTypes()[c], changeKinds[c], n,
+                        r -> run.get(r).columns().get(col));
+            }
+            try (PreparedStatement statement = prepareStatement(connection, pgPlan.sql())) {
+                for (int i = 0; i < arrays.length; i++) {
+                    statement.setArray(i + 1, arrays[i]);
+                }
+                VersionGuardedWriteSupport.verifyAggregateOutcome(
+                        connection, entityRegistry, run, statement.executeUpdate(), config.statementTimeoutSeconds());
+            }
+        } finally {
+            for (java.sql.Array arr : arrays) {
+                freeArrayQuietly(arr);
+            }
+        }
     }
 
     private boolean hasSessionTempTable(Connection physical, String tableName) {

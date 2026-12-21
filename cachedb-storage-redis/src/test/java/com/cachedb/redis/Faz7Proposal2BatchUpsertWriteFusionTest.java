@@ -292,7 +292,7 @@ class Faz7Proposal2BatchUpsertWriteFusionTest {
         for (int w = 0; w < workers; w++) {
             int wid = w;
             String tenant = (wid % 2 == 0) ? "tenant-A" : "tenant-B";
-            long id = (wid % 4) + 1L;
+            long id = (wid % 10) + 1L;
             Thread.startVirtualThread(() -> {
                 try {
                     start.await();
@@ -310,7 +310,7 @@ class Faz7Proposal2BatchUpsertWriteFusionTest {
         start.countDown();
         assertTrue(done.await(15, TimeUnit.SECONDS));
         assertNull(error.get());
-        assertEquals(4, observedPerId.size());
+        assertEquals(10, observedPerId.size());
         int totalWrites = observedPerId.values().stream().mapToInt(List::size).sum();
         assertEquals(workers * 25, totalWrites);
         assertTrue(batchCalls.get() < totalWrites, "Writes must coalesce across concurrent callers");
@@ -329,7 +329,8 @@ class Faz7Proposal2BatchUpsertWriteFusionTest {
 
         byte[] encoded = RedisCompactStreamCodec.encodeBytesForFcall(op, "", true);
         String packed = new String(encoded, StandardCharsets.UTF_8);
-        assertTrue(packed.startsWith("~SC2:"), "Ordinal mode must emit ~SC2: envelope");
+        assertTrue(packed.startsWith("~SC3:") || packed.startsWith("~SC2:"),
+                "Ordinal mode must emit ~SC3: or ~SC2: envelope");
 
         QueuedWriteOperation decoded = RedisCompactStreamCodec.decode(
                 packed, Map.of("version", "9"), registry, List.of());

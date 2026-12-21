@@ -110,6 +110,11 @@ public final class JdbcQueryDialects {
         }
 
         @Override
+        public String fetchFirstClause() {
+            return limitKeyword ? " LIMIT ?" : JdbcQueryDialect.super.fetchFirstClause();
+        }
+
+        @Override
         public String limitTail(int limit) {
             if (!limitKeyword) {
                 return JdbcQueryDialect.super.limitTail(limit);

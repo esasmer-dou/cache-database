@@ -76,11 +76,24 @@ public final class JdbcTenantPurgeGuard implements Store {
      */
     public void authorizeWrite(Connection connection, Generation generation) throws SQLException {
         if (connection.getAutoCommit()) throw new SQLException("Generation guard requires the business transaction", "CDBGP");
-        Row row = lock(connection, generation.key());
-        if (row.generation != generation.value())
-            throw new SQLException("Tenant generation rejected", "CDBGG");
-        if (!row.state.equals("OPEN"))
-            throw new SQLException("Tenant admission closed", "CDBGC");
+        String sql = useNativeSql(connection) ? dialect.authorizeWriteSql() : dialect.authorizeWriteFallbackSql();
+        try (var statement = prepare(connection, sql)) {
+            key(statement, 1, generation.key());
+            try (var result = statement.executeQuery()) {
+                if (!result.next()) throw new SQLException("Missing provisioned tenant generation guard", "CDBGM");
+                long currentGen = result.getLong(1);
+                String state = result.getString(2);
+                if (currentGen <= 0 || !isValidGateState(state)) {
+                    throw new SQLException("Invalid tenant guard", "CDBGP");
+                }
+                if (currentGen != generation.value()) {
+                    throw new SQLException("Tenant generation rejected", "CDBGG");
+                }
+                if (!"OPEN".equals(state)) {
+                    throw new SQLException("Tenant admission closed", "CDBGC");
+                }
+            }
+        }
     }
 
     /** At most one lock per tenant in deterministic order; the caller preserves atomic envelopes. */
@@ -99,47 +112,151 @@ public final class JdbcTenantPurgeGuard implements Store {
             return;
         }
         if (connection.getAutoCommit()) throw new SQLException("Generation guard requires the business transaction", "CDBGP");
-        StringBuilder sql = new StringBuilder(
-                "SELECT scope_token,tenant_token,generation,gate_state,lease_epoch FROM cachedb_tenant_guard");
+        int count = ordered.size();
+        HashMap<ProtectionKey, AuthRow> locked = HashMap.newHashMap(count);
+        if (useNativeSql(connection)) {
+            authorizeWritesNative(connection, ordered, locked);
+        } else {
+            authorizeWritesFallback(connection, ordered, locked);
+        }
+        for (var entry : ordered.entrySet()) {
+            AuthRow row = locked.get(entry.getKey());
+            if (row == null) throw new SQLException("Missing provisioned tenant generation guard", "CDBGM");
+            if (row.generation != entry.getValue()) throw new SQLException("Tenant generation rejected", "CDBGG");
+            if (!"OPEN".equals(row.state)) throw new SQLException("Tenant admission closed", "CDBGC");
+        }
+    }
+
+    private record AuthRow(long generation, String state) {}
+
+    private boolean useNativeSql(Connection connection) {
+        return switch (dialect) {
+            case POSTGRES -> JdbcWriteBehindSupport.isRealPostgres(connection);
+            case MSSQL -> JdbcWriteBehindSupport.isRealSqlServer(connection);
+            case ORACLE -> JdbcWriteBehindSupport.isRealOracle(connection);
+        };
+    }
+
+    private static boolean isValidGateState(String state) {
+        return "OPEN".equals(state) || "CLOSED".equals(state);
+    }
+
+    private void authorizeWritesNative(
+            Connection connection,
+            TreeMap<ProtectionKey, Long> ordered,
+            HashMap<ProtectionKey, AuthRow> locked) throws SQLException {
+        int count = ordered.size();
+        if (dialect == JdbcTenantPurgeDialect.POSTGRES) {
+            String[] scopes = new String[count];
+            String[] tenants = new String[count];
+            int i = 0;
+            for (ProtectionKey key : ordered.keySet()) {
+                scopes[i] = key.scopeToken();
+                tenants[i] = key.tenantToken();
+                i++;
+            }
+            java.sql.Array scopeArr = connection.createArrayOf("text", scopes);
+            java.sql.Array tenantArr = connection.createArrayOf("text", tenants);
+            try (var statement = prepare(connection, dialect.authorizeWritesFixedSql())) {
+                statement.setArray(1, scopeArr);
+                statement.setArray(2, tenantArr);
+                readAuthorizedRows(statement, locked);
+            } finally {
+                try { scopeArr.free(); } catch (SQLException | UnsupportedOperationException ignored) { }
+                try { tenantArr.free(); } catch (SQLException | UnsupportedOperationException ignored) { }
+            }
+            return;
+        }
+        String json = buildGuardKeysJson(ordered);
         if (dialect == JdbcTenantPurgeDialect.MSSQL) {
-            sql.append(" WITH (UPDLOCK,HOLDLOCK)");
+            try (var statement = prepare(connection, dialect.authorizeWritesFixedSql())) {
+                statement.setString(1, json);
+                readAuthorizedRows(statement, locked);
+            }
+            return;
+        }
+        // Oracle: direct SQL VARCHAR2 bind <= 4 KB; PL/SQL REF_CURSOR bind <= 32 KB (all 128 keys <= 19 KB).
+        if (json.length() <= 4_000) {
+            try (var statement = prepare(connection, dialect.authorizeWritesFixedSql())) {
+                statement.setString(1, json);
+                readAuthorizedRows(statement, locked);
+            }
+        } else {
+            try (var call = connection.prepareCall(JdbcTenantPurgeDialect.AUTHORIZE_WRITES_ORACLE_PLSQL)) {
+                call.setQueryTimeout(timeout);
+                call.registerOutParameter(1, Types.REF_CURSOR);
+                call.setString(2, json);
+                call.execute();
+                try (var result = (ResultSet) call.getObject(1)) {
+                    readAuthorizedResultSet(result, locked);
+                }
+            }
+        }
+    }
+
+    private static String buildGuardKeysJson(TreeMap<ProtectionKey, Long> ordered) {
+        StringBuilder sb = new StringBuilder(ordered.size() * 144 + 2);
+        sb.append('[');
+        boolean first = true;
+        for (ProtectionKey key : ordered.keySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            // scopeToken and tenantToken are validated 64-char hex strings (no escaping needed).
+            sb.append("{\"s\":\"").append(key.scopeToken()).append("\",\"t\":\"").append(key.tenantToken()).append("\"}");
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private void authorizeWritesFallback(
+            Connection connection,
+            TreeMap<ProtectionKey, Long> ordered,
+            HashMap<ProtectionKey, AuthRow> locked) throws SQLException {
+        int count = ordered.size();
+        StringBuilder sql = new StringBuilder(128 + count * 36);
+        sql.append("SELECT scope_token,tenant_token,generation,gate_state FROM cachedb_tenant_guard");
+        if (dialect == JdbcTenantPurgeDialect.MSSQL) {
+            sql.append(" WITH (HOLDLOCK,ROWLOCK)");
         }
         sql.append(" WHERE ");
-        int count = ordered.size();
         for (int i = 0; i < count; i++) {
             if (i > 0) sql.append(" OR ");
             sql.append("(scope_token=? AND tenant_token=?)");
         }
         sql.append(" ORDER BY scope_token, tenant_token");
-        if (dialect != JdbcTenantPurgeDialect.MSSQL) {
+        if (dialect == JdbcTenantPurgeDialect.ORACLE) {
+            sql.append(" FOR UPDATE WAIT 5");
+        } else if (dialect != JdbcTenantPurgeDialect.MSSQL) {
             sql.append(" FOR UPDATE");
         }
-        HashMap<ProtectionKey, Row> locked = HashMap.newHashMap(count);
         try (var statement = prepare(connection, sql.toString())) {
             int param = 1;
             for (ProtectionKey key : ordered.keySet()) {
                 key(statement, param, key);
                 param += 2;
             }
-            try (var result = statement.executeQuery()) {
-                while (result.next()) {
-                    String scope = result.getString(1);
-                    String tenant = result.getString(2);
-                    long generation = result.getLong(3);
-                    String state = result.getString(4);
-                    long epoch = result.getLong(5);
-                    if (generation <= 0 || epoch < 0 || !Set.of("OPEN", "CLOSED").contains(state)) {
-                        throw new SQLException("Invalid tenant guard", "CDBGP");
-                    }
-                    locked.put(new ProtectionKey(scope, tenant), new Row(generation, state, null, epoch, null, false));
-                }
-            }
+            readAuthorizedRows(statement, locked);
         }
-        for (var entry : ordered.entrySet()) {
-            Row row = locked.get(entry.getKey());
-            if (row == null) throw new SQLException("Missing provisioned tenant generation guard", "CDBGM");
-            if (row.generation != entry.getValue()) throw new SQLException("Tenant generation rejected", "CDBGG");
-            if (!row.state.equals("OPEN")) throw new SQLException("Tenant admission closed", "CDBGC");
+    }
+
+    private static void readAuthorizedRows(PreparedStatement statement, HashMap<ProtectionKey, AuthRow> locked)
+            throws SQLException {
+        try (var result = statement.executeQuery()) {
+            readAuthorizedResultSet(result, locked);
+        }
+    }
+
+    private static void readAuthorizedResultSet(ResultSet result, HashMap<ProtectionKey, AuthRow> locked)
+            throws SQLException {
+        while (result.next()) {
+            String scope = result.getString(1);
+            String tenant = result.getString(2);
+            long generation = result.getLong(3);
+            String state = result.getString(4);
+            if (generation <= 0 || !isValidGateState(state)) {
+                throw new SQLException("Invalid tenant guard", "CDBGP");
+            }
+            locked.put(new ProtectionKey(scope, tenant), new AuthRow(generation, state));
         }
     }
 
@@ -784,7 +901,7 @@ public final class JdbcTenantPurgeGuard implements Store {
                 if (!result.next()) throw new SQLException("Missing provisioned tenant generation guard", "CDBGM");
                 Row row = new Row(result.getLong(1), result.getString(2), result.getString(3),
                         result.getLong(4), result.getString(5), result.getInt(6) == 1);
-                if (row.generation <= 0 || row.epoch < 0 || !Set.of("OPEN", "CLOSED").contains(row.state))
+                if (row.generation <= 0 || row.epoch < 0 || !isValidGateState(row.state))
                     throw new SQLException("Invalid tenant guard", "CDBGP");
                 return row;
             }

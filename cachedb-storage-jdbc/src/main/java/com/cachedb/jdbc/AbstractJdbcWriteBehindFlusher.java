@@ -72,11 +72,16 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
             String deletedColumn,
             List<String> columnKeys) {}
 
-    private record PatchShapePlan(
+    protected record PatchShapePlan(
             String sql,
+            String tableName,
+            String idColumn,
+            String versionColumn,
             List<String> changeColumns,
             String[] changeTypes,
-            String idType) {}
+            JdbcWriteBehindSupport.ColumnKind[] changeKinds,
+            String idType,
+            JdbcWriteBehindSupport.ColumnKind idKind) {}
 
     private record ProtectedTargetsSnapshot(
             java.util.List<com.reactor.cachedb.core.registry.EntityBinding<?, ?>> bindings,
@@ -117,7 +122,9 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     /** Existing external subclasses retain the family-based column guard by default. */
     protected JdbcDatabaseDialect dialectForValidation() { return null; }
 
-    private void validateWriteShapes(Connection connection, List<QueuedWriteOperation> operations) throws SQLException {
+    private void validateWriteShapes(
+            Connection connection, List<QueuedWriteOperation> operations, boolean encryptedSchemaVerified)
+            throws SQLException {
         JdbcDatabaseDialect dialect = dialectForValidation();
         java.sql.DatabaseMetaData databaseMetadata = null;
         int maxColumns = cachedMaxColumns;
@@ -130,7 +137,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                 cachedMaxColumns = maxColumns;
             }
         }
-        boolean checkEncrypted = entityRegistry != null && entityRegistry.hasEncryptedEntities();
+        boolean checkEncrypted = !encryptedSchemaVerified && entityRegistry != null && entityRegistry.hasEncryptedEntities();
         for (QueuedWriteOperation operation : operations) {
             if (checkEncrypted) {
                 var binding = entityRegistry.find(operation.entityName());
@@ -183,19 +190,24 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     protected static final class PreparedWrites {
         private final List<QueuedWriteOperation> operations;
         private final boolean protectedWrites;
-        private PreparedWrites(List<QueuedWriteOperation> operations, boolean protectedWrites) {
-            this.operations = operations; this.protectedWrites = protectedWrites;
+        private volatile boolean encryptedSchemaVerified;
+        private PreparedWrites(List<QueuedWriteOperation> operations, boolean protectedWrites, boolean encryptedSchemaVerified) {
+            this.operations = operations;
+            this.protectedWrites = protectedWrites;
+            this.encryptedSchemaVerified = encryptedSchemaVerified;
         }
-        public PreparedWrites slice(int from, int to) { return new PreparedWrites(operations.subList(from, to), protectedWrites); }
+        public PreparedWrites slice(int from, int to) {
+            return new PreparedWrites(operations.subList(from, to), protectedWrites, encryptedSchemaVerified);
+        }
     }
 
     protected final PreparedWrites prepareWrites(List<QueuedWriteOperation> operations) {
         boolean encrypted = com.reactor.cachedb.core.crypto.EncryptedQueuedWrites.protectedBatch(entityRegistry, operations);
         if (!encrypted) {
-            return new PreparedWrites(operations, false);
+            return new PreparedWrites(operations, false, false);
         }
         try {
-            return new PreparedWrites(com.reactor.cachedb.core.crypto.EncryptedQueuedWrites.sourceColumns(entityRegistry, operations), true);
+            return new PreparedWrites(com.reactor.cachedb.core.crypto.EncryptedQueuedWrites.sourceColumns(entityRegistry, operations), true, false);
         } catch (com.reactor.cachedb.core.crypto.CacheEncryptionException safe) { throw safe; }
         catch (RuntimeException unsafe) {
             throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
@@ -222,6 +234,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                     }
                 }
             }
+            prepared.encryptedSchemaVerified = true;
         }
         writeFence.initialize();
     }
@@ -238,7 +251,7 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     private void inSourceTransaction(Connection connection, PreparedWrites prepared, Integer isolation,
             SessionSettings settings, BatchWriter writer) throws SQLException {
         try {
-            inTransactionUnobserved(connection, prepared.operations, isolation, settings, writer);
+            inTransactionUnobserved(connection, prepared.operations, prepared.encryptedSchemaVerified, isolation, settings, writer);
         } catch (SQLException unsafe) {
             if (prepared.protectedWrites) throw com.reactor.cachedb.core.crypto.CacheFieldRedactor.redactSqlFailure(unsafe);
             throw unsafe;
@@ -273,10 +286,10 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
     }
 
     private void inTransactionUnobserved(
-            Connection connection, List<QueuedWriteOperation> operations, Integer isolation,
-            SessionSettings settings, BatchWriter writer) throws SQLException {
+            Connection connection, List<QueuedWriteOperation> operations, boolean encryptedSchemaVerified,
+            Integer isolation, SessionSettings settings, BatchWriter writer) throws SQLException {
         // Reject an incompatible batch before changing the connection or its durable write fence.
-        validateWriteShapes(connection, operations);
+        validateWriteShapes(connection, operations, encryptedSchemaVerified);
         boolean autoCommit = connection.getAutoCommit();
         int previousIsolation = isolation == null ? 0 : connection.getTransactionIsolation();
         boolean isolationChanged = false;
@@ -350,6 +363,10 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         Map<String, com.reactor.cachedb.core.model.EntityMetadata<?, ?>> targets = resolveProtectedTargets(protectedBindings);
         var generations=new java.util.TreeMap<com.reactor.cachedb.core.protection.ProtectionKey,Long>();
         java.util.HashMap<String, String> scopeHashes = null;
+        String lastKeyNs = null;
+        String lastKeyTenant = null;
+        com.reactor.cachedb.core.protection.ProtectionKey lastProtectionKey = null;
+        java.util.HashMap<String, com.reactor.cachedb.core.protection.ProtectionKey> tenantKeyCache = null;
         for(var operation:operations){
             var binding=entityRegistry.find(operation.entityName());
             var original=com.reactor.cachedb.core.protection.TenantWriteStampContext.current(operation);
@@ -364,14 +381,41 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
                 throw new SQLException("Protected write binding mismatch","CDBGP");
             var generation=original;
             if (scopeHashes == null) scopeHashes = java.util.HashMap.newHashMap(4);
-            String scopeHash = scopeHashes.computeIfAbsent(operation.redisNamespace(),
+            String ns = operation.redisNamespace();
+            String scopeHash = scopeHashes.computeIfAbsent(ns,
                     com.reactor.cachedb.core.protection.ProtectionKey::hash);
             if(generation==null || !generation.key().scopeToken().equals(scopeHash))
                 throw new SQLException("Original tenant generation required","CDBGM");
             if(metadata.tenantFieldName()==null)throw new SQLException("Stamped writes require tenant metadata","CDBGP");
             String tenant=operation.columns().get(metadata.tenantFieldName());
-            if(tenant!=null && !com.reactor.cachedb.core.protection.ProtectionKey.of(operation.redisNamespace(),tenant).equals(generation.key()))
-                throw new SQLException("Protected write tenant mismatch","CDBGG");
+            if (tenant != null) {
+                com.reactor.cachedb.core.protection.ProtectionKey expectedKey;
+                if (ns.equals(lastKeyNs) && tenant.equals(lastKeyTenant)) {
+                    expectedKey = lastProtectionKey;
+                } else {
+                    if (tenantKeyCache == null) {
+                        if (lastKeyNs != null) {
+                            tenantKeyCache = java.util.HashMap.newHashMap(8);
+                            tenantKeyCache.put(lastKeyNs + '\0' + lastKeyTenant, lastProtectionKey);
+                        }
+                    }
+                    if (tenantKeyCache != null) {
+                        String ck = ns + '\0' + tenant;
+                        expectedKey = tenantKeyCache.get(ck);
+                        if (expectedKey == null) {
+                            expectedKey = com.reactor.cachedb.core.protection.ProtectionKey.of(ns, tenant);
+                            tenantKeyCache.put(ck, expectedKey);
+                        }
+                    } else {
+                        expectedKey = com.reactor.cachedb.core.protection.ProtectionKey.of(ns, tenant);
+                    }
+                    lastKeyNs = ns;
+                    lastKeyTenant = tenant;
+                    lastProtectionKey = expectedKey;
+                }
+                if (!expectedKey.equals(generation.key()))
+                    throw new SQLException("Protected write tenant mismatch","CDBGG");
+            }
             Long prior=generations.putIfAbsent(generation.key(),generation.value());
             if(prior!=null && prior.longValue()!=generation.value())throw new SQLException("Mixed tenant generations","CDBGG");
             if(generations.size()>128)throw new SQLException("Tenant guard batch exceeds 128","CDBGP");
@@ -598,11 +642,17 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         sql.append(version).append("=? WHERE ").append(id).append("=? AND (")
                 .append(version).append(" IS NULL OR ").append(version).append("<=?)");
         String[] changeTypes = new String[changeColumns.size()];
+        JdbcWriteBehindSupport.ColumnKind[] changeKinds = new JdbcWriteBehindSupport.ColumnKind[changeColumns.size()];
         for (int i = 0; i < changeColumns.size(); i++) {
-            changeTypes[i] = JdbcWriteBehindSupport.columnType(entityRegistry, operation, changeColumns.get(i));
+            String t = JdbcWriteBehindSupport.columnType(entityRegistry, operation, changeColumns.get(i));
+            changeTypes[i] = t;
+            changeKinds[i] = JdbcWriteBehindSupport.ColumnKind.fromTypeName(t == null ? "java.lang.String" : t);
         }
         String idType = JdbcWriteBehindSupport.columnType(entityRegistry, operation, operation.idColumn());
-        PatchShapePlan plan = new PatchShapePlan(sql.toString(), List.copyOf(changeColumns), changeTypes, idType);
+        JdbcWriteBehindSupport.ColumnKind idKind =
+                JdbcWriteBehindSupport.ColumnKind.fromTypeName(idType == null ? "java.lang.String" : idType);
+        PatchShapePlan plan = new PatchShapePlan(
+                sql.toString(), table, id, version, List.copyOf(changeColumns), changeTypes, changeKinds, idType, idKind);
         if (patchShapeCache.size() < 256) {
             patchShapeCache.putIfAbsent(key, plan);
         }
@@ -613,26 +663,68 @@ public abstract class AbstractJdbcWriteBehindFlusher implements FailureClassifyi
         if (operations.isEmpty()) return;
         QueuedWriteOperation operation = operations.get(0);
         PatchShapePlan plan = resolvePatchShapePlan(operation);
+        for (int i = 1, n = operations.size(); i < n; i++) {
+            if (!sameWriteShape(operation, operations.get(i))) throw new IllegalArgumentException("Mixed PATCH shapes");
+        }
+        executePatchRun(connection, plan, operations);
+    }
+
+    /**
+     * Executes a homogeneous-shape PATCH run. Provider flushers override this to execute 1-RTT
+     * set-based bulk PATCHes (Postgres UNNEST, MSSQL OPENJSON, Oracle JSON_TABLE MERGE) when
+     * {@code operations.size() > 1} and all identities are distinct, falling back to
+     * {@link #executePatchJdbcBatch}.
+     */
+    protected void executePatchRun(
+            Connection connection, PatchShapePlan plan, List<QueuedWriteOperation> operations) throws SQLException {
+        executePatchJdbcBatch(connection, plan, operations);
+    }
+
+    protected final void executePatchJdbcBatch(
+            Connection connection, PatchShapePlan plan, List<QueuedWriteOperation> operations) throws SQLException {
         List<String> changeColumns = plan.changeColumns();
         String[] changeTypes = plan.changeTypes();
+        JdbcWriteBehindSupport.ColumnKind[] changeKinds = plan.changeKinds();
         String idType = plan.idType();
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
+        int changeCount = changeColumns.size();
         try (var statement = connection.prepareStatement(plan.sql())) {
             statement.setQueryTimeout(statementTimeoutSeconds);
-            for (QueuedWriteOperation member : operations) {
-                if (!sameWriteShape(operation, member)) throw new IllegalArgumentException("Mixed PATCH shapes");
+            for (int r = 0, n = operations.size(); r < n; r++) {
+                QueuedWriteOperation member = operations.get(r);
                 int index = 1;
                 Map<String, String> cols = member.columns();
-                for (int i = 0; i < changeColumns.size(); i++) {
-                    bindPatchValue(statement, index++, cols.get(changeColumns.get(i)), changeTypes[i]);
+                if (cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                        && !idx.hasExtraColumns() && idx.columnNames().equals(changeColumns)) {
+                    for (int i = 0; i < changeCount; i++) {
+                        bindPatchValue(statement, index++, idx.valueAt(i), changeTypes[i], changeKinds[i]);
+                    }
+                } else {
+                    for (int i = 0; i < changeCount; i++) {
+                        bindPatchValue(statement, index++, cols.get(changeColumns.get(i)), changeTypes[i], changeKinds[i]);
+                    }
                 }
                 statement.setLong(index++, member.version());
-                bindPatchValue(statement, index++, member.id(), idType);
+                bindPatchValue(statement, index++, member.id(), idType, idKind);
                 statement.setLong(index, member.version());
                 statement.addBatch();
             }
             VersionGuardedWriteSupport.verifyBatchOutcome(connection, entityRegistry, operations,
                     statement.executeBatch(), statementTimeoutSeconds);
         }
+    }
+
+    protected final int statementTimeoutSeconds() {
+        return statementTimeoutSeconds;
+    }
+
+    protected void bindPatchValue(
+            java.sql.PreparedStatement statement,
+            int index,
+            String value,
+            String type,
+            JdbcWriteBehindSupport.ColumnKind kind) throws SQLException {
+        JdbcWriteBehindSupport.bindTypedValue(statement, index, value, kind);
     }
 
     protected void bindPatchValue(java.sql.PreparedStatement statement, int index, String value, String type) throws SQLException {

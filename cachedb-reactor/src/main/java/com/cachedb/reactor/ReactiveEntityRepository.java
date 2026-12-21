@@ -6,6 +6,8 @@ import com.reactor.cachedb.core.query.AggregateResult;
 import com.reactor.cachedb.core.query.AggregateSpec;
 import com.reactor.cachedb.core.query.QuerySpec;
 import com.reactor.cachedb.core.repository.HotLookup;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -13,8 +15,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.reactivestreams.Subscription;
@@ -98,6 +98,10 @@ public final class ReactiveEntityRepository<T, ID> {
                 Operators.error(actual, failure);
                 return;
             }
+            if (future.isDone()) {
+                deliverCompleted(actual, future);
+                return;
+            }
             FutureMonoSubscription<R> subscription = new FutureMonoSubscription<>(actual, future);
             actual.onSubscribe(subscription);
             if (subscription.isCancelled()) {
@@ -144,6 +148,47 @@ public final class ReactiveEntityRepository<T, ID> {
                 }
                 subscription.complete((R) value);
             });
+        }
+
+        @SuppressWarnings("unchecked")
+        private void deliverCompleted(CoreSubscriber<? super R> actual, CompletableFuture<V> future) {
+            V value;
+            try {
+                value = future.join();
+            } catch (Throwable failure) {
+                Throwable cause = (failure instanceof CompletionException && failure.getCause() != null)
+                        ? failure.getCause()
+                        : failure;
+                Operators.error(actual, cause);
+                return;
+            }
+            if (value == null) {
+                Operators.complete(actual);
+                return;
+            }
+            R emitted;
+            if (unwrapOptional) {
+                Optional<R> optional = (Optional<R>) value;
+                if (optional.isEmpty()) {
+                    Operators.complete(actual);
+                    return;
+                }
+                emitted = optional.get();
+            } else if (mapper != null) {
+                try {
+                    emitted = mapper.apply(value);
+                } catch (Throwable failure) {
+                    Operators.error(actual, failure);
+                    return;
+                }
+                if (emitted == null) {
+                    Operators.complete(actual);
+                    return;
+                }
+            } else {
+                emitted = (R) value;
+            }
+            actual.onSubscribe(Operators.scalarSubscription(actual, emitted));
         }
     }
 
@@ -198,12 +243,23 @@ public final class ReactiveEntityRepository<T, ID> {
     }
 
     private static final class ListFutureSubscription<T> implements Subscription {
+        private static final VarHandle REQUESTED_VH;
+        private static final VarHandle WIP_VH;
+        static {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                REQUESTED_VH = lookup.findVarHandle(ListFutureSubscription.class, "requested", long.class);
+                WIP_VH = lookup.findVarHandle(ListFutureSubscription.class, "wip", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
         private final CoreSubscriber<? super T> actual;
         private final CompletableFuture<List<T>> future;
         private final int maxRows;
         private final String limitExceededMessage;
-        private final AtomicLong requested = new AtomicLong();
-        private final AtomicInteger wip = new AtomicInteger();
+        private volatile long requested;
+        private volatile int wip;
         private volatile List<T> rows;
         private volatile Throwable error;
         private volatile boolean completed;
@@ -242,10 +298,10 @@ public final class ReactiveEntityRepository<T, ID> {
         public void request(long n) {
             if (Operators.validate(n)) {
                 for (;;) {
-                    long r = requested.get();
+                    long r = requested;
                     if (r == Long.MAX_VALUE) break;
                     long u = Operators.addCap(r, n);
-                    if (requested.compareAndSet(r, u)) break;
+                    if (REQUESTED_VH.compareAndSet(this, r, u)) break;
                 }
                 if (completed) {
                     drain();
@@ -262,7 +318,7 @@ public final class ReactiveEntityRepository<T, ID> {
         }
 
         private void drain() {
-            if (wip.getAndIncrement() != 0) {
+            if ((int) WIP_VH.getAndAdd(this, 1) != 0) {
                 return;
             }
             int missed = 1;
@@ -282,7 +338,7 @@ public final class ReactiveEntityRepository<T, ID> {
                         actual.onComplete();
                         return;
                     }
-                    long r = requested.get();
+                    long r = requested;
                     long emitted = 0L;
                     int idx = index;
                     while (emitted != r && idx < size) {
@@ -301,10 +357,10 @@ public final class ReactiveEntityRepository<T, ID> {
                         return;
                     }
                     if (emitted != 0L && r != Long.MAX_VALUE) {
-                        requested.addAndGet(-emitted);
+                        REQUESTED_VH.getAndAdd(this, -emitted);
                     }
                 }
-                missed = wip.addAndGet(-missed);
+                missed = (int) WIP_VH.getAndAdd(this, -missed) - missed;
                 if (missed == 0) {
                     return;
                 }

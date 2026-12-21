@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.10] - 2026-12-21
+
+Lower Redis round-trips across default writes, page caches, Cluster pipelines, hydration, and snapshots; 1-RTT set-based SQL writes/patches across Oracle, PostgreSQL, and SQL Server; compact `~SC3:` streams; and lock-free Async/Reactor, Spring Cache/Data, striped pools, and codegen ([EN Notes](docs/releases/v0.19.10.md) · [TR Notlar](tr/docs/releases/v0.19.10.md)).
+
+### Highlights
+- **Redis RTT, Cluster & Lua:** Default writes **3 → 2 RTT**, page-cache writes **4 → 2 RTT**, Cluster single-slot scan **5.3× faster** (**-100% heap**), vectorized hydration (**896 → 3** Lua calls, **-99.7%**), and Lua `batchCtx` + hash-tag matching (**3.9×**).
+- **1-RTT SQL writes, patches & JDBC guards:** Oracle temporal `JSON_TABLE` default (**-99.9% binds**), 1-RTT bulk `PATCH` across PostgreSQL/MSSQL/Oracle, MSSQL `SET NOCOUNT ON` + hoisted cache (**-90%** prepares), 1-row Postgres fence CTE (**1.57×**), and lock-free driver/schema guards (**3×–6.8×**, **-100% heap**).
+- **Streams, near cache & snapshots:** Compact `~SC3:` streams (**-73.2%** vs legacy, **1.51× faster**, **-45.2% heap**), zero-alloc UTF-8 tracking (**-100% heap**), and batched `SnapshotDelta` (**-99.8%** Lua calls).
+- **Async/Reactor, Spring, pools & codegen:** Reactor `isDone()` **3.47× faster**, `VarHandle` read budgets **1.92×**, 2-way `RecentTouchFilter` (**-57.7%** misses), Spring Cache raw-key L1 **13.4× faster** (**-100% heap**, **1.72M ops/s**), Spring Data FP **-61.6% heap**, AES-GCM `BatchSession` (**1.27×**, **-75%** lookups), direct `QuerySpec` (**1.7×–4.4×**, **-60.7% heap**), and direct-sink JSON (**-35.6% heap**).
+
+### Upgrade Notes
+- Direct upgrade from `0.19.0`–`0.19.9`; Redis Functions upgrade automatically to `0.19.10`.
+
+---
+
 ## [0.19.9] - 2026-12-17
 
 Lower Redis round-trips across queries, deletes, write-behind, and tenant quotas; CLOCK off-heap cache & zero-alloc tracking; 1-RTT Oracle/SQL Server writes; and lighter Reactor, Spring, JSON, encryption, and snapshots ([EN Notes](docs/releases/v0.19.9.md) · [TR Notlar](tr/docs/releases/v0.19.9.md)).

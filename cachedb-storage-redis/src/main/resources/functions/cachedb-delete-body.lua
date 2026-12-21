@@ -150,11 +150,19 @@ local function cachedb_delete(keys, args, allocatorRunId, batchCtx)
         end
         redis.call('HSET', compactionPayloadKey, unpack(fields))
         if payloadExists == 0 then
-            redis.call('HINCRBY', compactionStatsKey, 'payloadCount', 1)
+            if batchCtx and batchCtx.payloadDelta then
+                batchCtx.payloadDelta[compactionStatsKey] = (batchCtx.payloadDelta[compactionStatsKey] or 0) + 1
+            else
+                redis.call('HINCRBY', compactionStatsKey, 'payloadCount', 1)
+            end
         end
         local prevPending = redis.call('SET', compactionPendingKey, versionText, 'GET')
         if prevPending == false then
-            redis.call('HINCRBY', compactionStatsKey, 'pendingCount', 1)
+            if batchCtx and batchCtx.pendingDelta then
+                batchCtx.pendingDelta[compactionStatsKey] = (batchCtx.pendingDelta[compactionStatsKey] or 0) + 1
+            else
+                redis.call('HINCRBY', compactionStatsKey, 'pendingCount', 1)
+            end
             local notice = {'namespace', namespace, 'id', id, 'version', versionText,
                 'entity', entityName, 'observationTag', observationTag}
             if generation ~= nil then

@@ -19,10 +19,30 @@ final class SpringDataQueryFingerprint {
     private final byte[] scratch;
     private long bytes;
 
+    private static final byte[] B64_URL =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
     private static final class DigestSlot {
         final MessageDigest digest = initSha256();
         final byte[] scratch = new byte[256];
+        final byte[] digest32 = new byte[32];
+        final byte[] b64Out = new byte[44];
         DigestSlot next;
+    }
+
+    private static void encodeBase64Url32(byte[] in32, byte[] out44) {
+        int oi = 0;
+        for (int i = 0; i < 30; i += 3) {
+            int b = ((in32[i] & 0xFF) << 16) | ((in32[i + 1] & 0xFF) << 8) | (in32[i + 2] & 0xFF);
+            out44[oi++] = B64_URL[(b >>> 18) & 0x3F];
+            out44[oi++] = B64_URL[(b >>> 12) & 0x3F];
+            out44[oi++] = B64_URL[(b >>> 6) & 0x3F];
+            out44[oi++] = B64_URL[b & 0x3F];
+        }
+        int last = ((in32[30] & 0xFF) << 16) | ((in32[31] & 0xFF) << 8);
+        out44[oi++] = B64_URL[(last >>> 18) & 0x3F];
+        out44[oi++] = B64_URL[(last >>> 12) & 0x3F];
+        out44[oi++] = B64_URL[(last >>> 6) & 0x3F];
     }
 
     private static MessageDigest initSha256() {
@@ -69,32 +89,155 @@ final class SpringDataQueryFingerprint {
         DigestSlot slot = borrowSlot();
         try {
             var fingerprint = new SpringDataQueryFingerprint(slot);
-            var pending = new ArrayDeque<QueryNode>();
-            pending.add(query.rootGroup());
-            int nodes = 0;
-            while (!pending.isEmpty()) {
-                if (++nodes > 4096) throw new IllegalArgumentException("Fingerprint node budget exceeded");
-                QueryNode node = pending.removeLast();
-                if (node instanceof QueryGroup group) {
-                    fingerprint.field("group");
-                    fingerprint.field(group.operator().name());
-                    fingerprint.field(Integer.toString(group.nodes().size()));
-                    if (pending.size() + group.nodes().size() > 4096)
-                        throw new IllegalArgumentException("Fingerprint pending-node budget exceeded");
-                    for (int i = group.nodes().size() - 1; i >= 0; i--) pending.addLast(group.nodes().get(i));
-                } else if (node instanceof QueryFilter filter) {
-                    fingerprint.field("filter");
-                    fingerprint.field(filter.column());
-                    fingerprint.field(filter.operator().name());
-                    fingerprint.field(SpringDataQueries.scalar(filter.value()));
-                    fingerprint.field(Integer.toString(filter.values().size()));
-                    for (Object value : filter.values()) fingerprint.field(SpringDataQueries.scalar(value));
-                } else throw new IllegalArgumentException("Unsupported query node");
-            }
+            fingerprint.hashQuery(query);
             return URL_ENCODER.encodeToString(fingerprint.digest.digest());
         } finally {
             releaseSlot(slot);
         }
+    }
+
+    private void hashQuery(QuerySpec query) {
+        QueryGroup root = query.rootGroup();
+        var rootNodes = root.nodes();
+        int rootSize = rootNodes.size();
+        boolean flat = true;
+        for (int i = 0; i < rootSize; i++) {
+            if (!(rootNodes.get(i) instanceof QueryFilter)) {
+                flat = false;
+                break;
+            }
+        }
+        if (flat) {
+            if (rootSize + 1 > 4096) throw new IllegalArgumentException("Fingerprint node budget exceeded");
+            field("group");
+            field(root.operator().name());
+            field(Integer.toString(rootSize));
+            for (int i = 0; i < rootSize; i++) {
+                hashFilter((QueryFilter) rootNodes.get(i));
+            }
+            return;
+        }
+        var pending = new ArrayDeque<QueryNode>();
+        pending.add(root);
+        int nodes = 0;
+        while (!pending.isEmpty()) {
+            if (++nodes > 4096) throw new IllegalArgumentException("Fingerprint node budget exceeded");
+            QueryNode node = pending.removeLast();
+            if (node instanceof QueryGroup group) {
+                field("group");
+                field(group.operator().name());
+                field(Integer.toString(group.nodes().size()));
+                if (pending.size() + group.nodes().size() > 4096)
+                    throw new IllegalArgumentException("Fingerprint pending-node budget exceeded");
+                for (int i = group.nodes().size() - 1; i >= 0; i--) pending.addLast(group.nodes().get(i));
+            } else if (node instanceof QueryFilter filter) {
+                hashFilter(filter);
+            } else throw new IllegalArgumentException("Unsupported query node");
+        }
+    }
+
+    private void hashFilter(QueryFilter filter) {
+        field("filter");
+        field(filter.column());
+        field(filter.operator().name());
+        field(SpringDataQueries.scalar(filter.value()));
+        var vals = filter.values();
+        int vSize = vals.size();
+        field(Integer.toString(vSize));
+        for (int i = 0; i < vSize; i++) field(SpringDataQueries.scalar(vals.get(i)));
+    }
+
+    private void fieldAsciiBytes(byte[] ascii, int len) {
+        bytes = Math.addExact(bytes, 4L + 3L * len);
+        if (bytes > MAX_BYTES) throw new IllegalArgumentException("Query fingerprint exceeds 16 MiB");
+        int byteLen = 2 * len;
+        scratch[0] = (byte) (byteLen >>> 24);
+        scratch[1] = (byte) (byteLen >>> 16);
+        scratch[2] = (byte) (byteLen >>> 8);
+        scratch[3] = (byte) byteLen;
+        digest.update(scratch, 0, 4);
+        int pos = 0;
+        for (int i = 0; i < len; i++) {
+            if (pos > scratch.length - 2) {
+                digest.update(scratch, 0, pos);
+                pos = 0;
+            }
+            scratch[pos++] = 0;
+            scratch[pos++] = ascii[i];
+        }
+        if (pos > 0) digest.update(scratch, 0, pos);
+    }
+
+    /**
+     * Single-borrow, zero-intermediate-String fused window fingerprint: produces byte-identical output
+     * to {@code WindowCursor.contractFingerprintUncached(contractChecked(...))} with 1 slot borrow and
+     * zero intermediate Base64/UTF-8 allocations.
+     */
+    static String windowFingerprintChecked(
+            QuerySpec query,
+            String route,
+            String scope,
+            java.util.List<QuerySort> sorts,
+            com.reactor.cachedb.core.model.EntityMetadata<?, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<?> codec,
+            java.util.List<String> cachedProtectedHeader) {
+        java.util.Objects.requireNonNull(metadata, "metadata");
+        java.util.Objects.requireNonNull(codec, "codec");
+        if (com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata)) {
+            String expected = contractProtected(query, route, scope, sorts, metadata, codec, true, cachedProtectedHeader);
+            return com.reactor.cachedb.core.repository.WindowCursor.contractFingerprintUncached(expected);
+        }
+        if (codec.encryptedMapping()) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.unbound();
+        DigestSlot slot = borrowSlot();
+        try {
+            var fp = new SpringDataQueryFingerprint(slot);
+            fp.hashQuery(query);
+            slot.digest.digest(slot.digest32, 0, 32);
+            encodeBase64Url32(slot.digest32, slot.b64Out);
+            fp.bytes = 0L;
+            fp.field("window-contract-v1");
+            fp.field(route);
+            fp.field(scope);
+            fp.field(Integer.toString(sorts.size()));
+            for (int i = 0, n = sorts.size(); i < n; i++) {
+                var sort = sorts.get(i);
+                fp.field(sort.column());
+                fp.field(sort.direction().name());
+            }
+            fp.fieldAsciiBytes(slot.b64Out, 43);
+            slot.digest.digest(slot.digest32, 0, 32);
+            encodeBase64Url32(slot.digest32, slot.b64Out);
+            slot.digest.update(slot.b64Out, 0, 43);
+            slot.digest.digest(slot.digest32, 0, 32);
+            encodeBase64Url32(slot.digest32, slot.b64Out);
+            return new String(slot.b64Out, 0, 43, java.nio.charset.StandardCharsets.US_ASCII);
+        } catch (java.security.DigestException impossible) {
+            throw new IllegalStateException("SHA-256 digest failed", impossible);
+        } finally {
+            releaseSlot(slot);
+        }
+    }
+
+    static java.util.List<String> buildProtectedMetadataHeader(
+            com.reactor.cachedb.core.model.EntityMetadata<?, ?> metadata) {
+        com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateMetadata(metadata);
+        var parts = new ProtectedParts();
+        parts.add("spring-data-protected-window-v1");
+        parts.add(metadata.entityName()); parts.add(metadata.entityType().getName());
+        parts.add(metadata.tableName()); parts.add(metadata.redisNamespace());
+        parts.add(metadata.idColumn()); parts.add(metadata.versionColumn()); parts.add(metadata.deletedColumn());
+        parts.add(metadata.tenantFieldName()); parts.add(Integer.toString(metadata.schemaVersion()));
+        parts.add(metadata.activeMarkerValue()); parts.add(metadata.deletedMarkerValue());
+        parts.add(Integer.toString(metadata.columns().size()));
+        for (String column : metadata.columns()) {
+            parts.add(column); parts.add(metadata.columnTypes().get(column));
+            var encrypted = metadata.encryptedColumns().get(column);
+            parts.add(encrypted == null ? "logical" : "encrypted");
+            if (encrypted != null) {
+                parts.add(encrypted.keyRing()); parts.add(encrypted.scope().name()); parts.add(Boolean.toString(encrypted.blindIndex()));
+            }
+        }
+        return java.util.Collections.unmodifiableList(parts.values);
     }
 
     static String contract(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts) {
@@ -145,28 +288,42 @@ final class SpringDataQueryFingerprint {
             if (codec.encryptedMapping()) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.unbound();
             return alreadyBounded ? contractChecked(query, route, scope, sorts) : contract(query, route, scope, sorts);
         }
+        return contractProtected(query, route, scope, sorts, metadata, codec, alreadyBounded, null);
+    }
+
+    private static String contractProtected(QuerySpec query, String route, String scope, java.util.List<QuerySort> sorts,
+            com.reactor.cachedb.core.model.EntityMetadata<?, ?> metadata,
+            com.reactor.cachedb.core.model.EntityCodec<?> codec,
+            boolean alreadyBounded,
+            java.util.List<String> cachedHeader) {
         try {
             com.reactor.cachedb.core.crypto.EncryptedStorageChecks.requireBound(metadata, codec);
-            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateMetadata(metadata);
+            if (cachedHeader == null) {
+                com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateMetadata(metadata);
+            }
             com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateQuery(metadata, query);
             if (!alreadyBounded) {
                 SpringDataQueries.bounded(query);
             }
             if (sorts == null || sorts.size() > 16) throw com.reactor.cachedb.core.crypto.EncryptedCodecSupport.invalidValue();
             var parts = new ProtectedParts();
-            parts.add("spring-data-protected-window-v1");
-            parts.add(metadata.entityName()); parts.add(metadata.entityType().getName());
-            parts.add(metadata.tableName()); parts.add(metadata.redisNamespace());
-            parts.add(metadata.idColumn()); parts.add(metadata.versionColumn()); parts.add(metadata.deletedColumn());
-            parts.add(metadata.tenantFieldName()); parts.add(Integer.toString(metadata.schemaVersion()));
-            parts.add(metadata.activeMarkerValue()); parts.add(metadata.deletedMarkerValue());
-            parts.add(Integer.toString(metadata.columns().size()));
-            for (String column : metadata.columns()) {
-                parts.add(column); parts.add(metadata.columnTypes().get(column));
-                var encrypted = metadata.encryptedColumns().get(column);
-                parts.add(encrypted == null ? "logical" : "encrypted");
-                if (encrypted != null) {
-                    parts.add(encrypted.keyRing()); parts.add(encrypted.scope().name()); parts.add(Boolean.toString(encrypted.blindIndex()));
+            if (cachedHeader != null) {
+                for (int i = 0, n = cachedHeader.size(); i < n; i++) parts.add(cachedHeader.get(i));
+            } else {
+                parts.add("spring-data-protected-window-v1");
+                parts.add(metadata.entityName()); parts.add(metadata.entityType().getName());
+                parts.add(metadata.tableName()); parts.add(metadata.redisNamespace());
+                parts.add(metadata.idColumn()); parts.add(metadata.versionColumn()); parts.add(metadata.deletedColumn());
+                parts.add(metadata.tenantFieldName()); parts.add(Integer.toString(metadata.schemaVersion()));
+                parts.add(metadata.activeMarkerValue()); parts.add(metadata.deletedMarkerValue());
+                parts.add(Integer.toString(metadata.columns().size()));
+                for (String column : metadata.columns()) {
+                    parts.add(column); parts.add(metadata.columnTypes().get(column));
+                    var encrypted = metadata.encryptedColumns().get(column);
+                    parts.add(encrypted == null ? "logical" : "encrypted");
+                    if (encrypted != null) {
+                        parts.add(encrypted.keyRing()); parts.add(encrypted.scope().name()); parts.add(Boolean.toString(encrypted.blindIndex()));
+                    }
                 }
             }
             parts.add(route); parts.add(scope); parts.add(Integer.toString(sorts.size()));

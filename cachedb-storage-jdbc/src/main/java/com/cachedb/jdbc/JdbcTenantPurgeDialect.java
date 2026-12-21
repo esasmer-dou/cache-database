@@ -28,6 +28,52 @@ public enum JdbcTenantPurgeDialect {
                 + " WHERE scope_token=? AND tenant_token=?"
                 + (this == MSSQL ? "" : this == ORACLE ? " FOR UPDATE WAIT 5" : " FOR UPDATE");
     }
+    /**
+     * Lightweight 2-column write-authorization lock allowing concurrent writers on the same tenant
+     * (Postgres FOR SHARE, MSSQL HOLDLOCK/ROWLOCK) while still conflicting with exclusive purge/gate locks.
+     */
+    public String authorizeWriteSql() {
+        return switch (this) {
+            case POSTGRES -> "SELECT generation,gate_state FROM cachedb_tenant_guard"
+                    + " WHERE scope_token=? AND tenant_token=? FOR SHARE";
+            case MSSQL -> "SELECT generation,gate_state FROM cachedb_tenant_guard WITH (HOLDLOCK,ROWLOCK)"
+                    + " WHERE scope_token=? AND tenant_token=?";
+            case ORACLE -> "SELECT generation,gate_state FROM cachedb_tenant_guard"
+                    + " WHERE scope_token=? AND tenant_token=? FOR UPDATE WAIT 5";
+        };
+    }
+    String authorizeWriteFallbackSql() {
+        return "SELECT generation,gate_state FROM cachedb_tenant_guard"
+                + (this == MSSQL ? " WITH (HOLDLOCK,ROWLOCK)" : "")
+                + " WHERE scope_token=? AND tenant_token=?"
+                + (this == MSSQL ? "" : this == ORACLE ? " FOR UPDATE WAIT 5" : " FOR UPDATE");
+    }
+    /** Fixed-plan set-based multi-tenant authorization query eliminating variable-arity OR chains. */
+    public String authorizeWritesFixedSql() {
+        return switch (this) {
+            case POSTGRES -> "SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
+                    + " FROM cachedb_tenant_guard g"
+                    + " JOIN UNNEST(?::text[], ?::text[]) AS k(s,t)"
+                    + " ON g.scope_token=k.s AND g.tenant_token=k.t"
+                    + " ORDER BY g.scope_token, g.tenant_token FOR SHARE";
+            case MSSQL -> "SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
+                    + " FROM cachedb_tenant_guard g WITH (HOLDLOCK,ROWLOCK)"
+                    + " INNER JOIN OPENJSON(?) WITH (s CHAR(64) '$.s', t CHAR(64) '$.t') AS k"
+                    + " ON g.scope_token=k.s AND g.tenant_token=k.t"
+                    + " ORDER BY g.scope_token, g.tenant_token";
+            case ORACLE -> "SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
+                    + " FROM cachedb_tenant_guard g"
+                    + " WHERE (g.scope_token,g.tenant_token) IN ("
+                    + "SELECT s,t FROM JSON_TABLE(?, '$[*]' COLUMNS (s VARCHAR2(64) PATH '$.s', t VARCHAR2(64) PATH '$.t')))"
+                    + " ORDER BY g.scope_token, g.tenant_token FOR UPDATE WAIT 5";
+        };
+    }
+    static final String AUTHORIZE_WRITES_ORACLE_PLSQL =
+            "BEGIN OPEN ? FOR SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
+                    + " FROM cachedb_tenant_guard g"
+                    + " WHERE (g.scope_token,g.tenant_token) IN ("
+                    + "SELECT s,t FROM JSON_TABLE(?, '$[*]' COLUMNS (s VARCHAR2(64) PATH '$.s', t VARCHAR2(64) PATH '$.t')))"
+                    + " ORDER BY g.scope_token, g.tenant_token FOR UPDATE WAIT 5; END;";
     public String provisionSql() {
         String columns = " (scope_token,tenant_token,generation,gate_state,lease_epoch)";
         return switch (this) {

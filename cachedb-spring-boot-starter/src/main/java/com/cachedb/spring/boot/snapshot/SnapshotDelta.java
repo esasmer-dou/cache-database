@@ -13,9 +13,33 @@ final class SnapshotDelta {
             local ttl=redis.call('PTTL',KEYS[2])
             if ttl <= 0 then return 0 end
             if (hdr[3] or 'json') ~= ARGV[4] then return 0 end
+            local checkKeys={}
+            local checkSeen={}
+            local batchIds={}
+            local rowCount=0
             for i=5,#ARGV,6 do
+              rowCount=rowCount+1
+              batchIds[rowCount]=ARGV[i]
               local content=tonumber(ARGV[i+4])
-              if content > 0 and ARGV[i+1] == '' and redis.call('EXISTS',KEYS[content]) == 0 then return -1 end
+              if content > 0 and ARGV[i+1] == '' and not checkSeen[content] then
+                checkSeen[content]=true
+                checkKeys[#checkKeys+1]=KEYS[content]
+              end
+            end
+            for s=1,#checkKeys,500 do
+              local e=math.min(#checkKeys,s+499)
+              if redis.call('EXISTS',unpack(checkKeys,s,e)) ~= (e-s+1) then return -1 end
+            end
+            local oldDigests={}
+            local oldIndexes={}
+            for s=1,rowCount,500 do
+              local e=math.min(rowCount,s+499)
+              local dVals=redis.call('HMGET',KEYS[3],unpack(batchIds,s,e))
+              local iVals=redis.call('HMGET',KEYS[4],unpack(batchIds,s,e))
+              for k=1,(e-s+1) do
+                oldDigests[s+k-1]=dVals[k]
+                oldIndexes[s+k-1]=iVals[k]
+              end
             end
             local prefix=string.match(KEYS[3],'^(.*):data:')
             local isContent=(ARGV[4] == 'content')
@@ -34,11 +58,13 @@ final class SnapshotDelta {
             local zremByIdx={}
             local staleDigests={}
             local addedSet={}
+            local rowIdx=0
             for i=5,#ARGV,6 do
+              rowIdx=rowIdx+1
               local id=ARGV[i]
-              local oldDigest=redis.call('HGET',KEYS[3],id)
+              local oldDigest=oldDigests[rowIdx]
               if isContent and oldDigest then sremDigests[#sremDigests+1]=oldDigest end
-              local oldIndex=redis.call('HGET',KEYS[4],id)
+              local oldIndex=oldIndexes[rowIdx]
               if oldIndex then
                 local zr=zremByIdx[oldIndex]
                 if not zr then zr={}; zremByIdx[oldIndex]=zr end
@@ -118,12 +144,24 @@ final class SnapshotDelta {
             end
             if #staleDigests > 0 then
               staging=redis.call('GET',prefix..':staging') or ''
-              local stagingDigestsKey=prefix..':digests:'..staging
-              local toUnlink={}
+              local candidates={}
               for k=1,#staleDigests do
                 local d=staleDigests[k]
-                if not addedSet[d] and redis.call('SISMEMBER',stagingDigestsKey,d) == 0 then
-                  toUnlink[#toUnlink+1]=prefix..':content:'..d
+                if not addedSet[d] then candidates[#candidates+1]=d end
+              end
+              local toUnlink={}
+              if #candidates > 0 then
+                if staging == '' then
+                  for k=1,#candidates do toUnlink[#toUnlink+1]=prefix..':content:'..candidates[k] end
+                else
+                  local stagingDigestsKey=prefix..':digests:'..staging
+                  for s=1,#candidates,500 do
+                    local e=math.min(#candidates,s+499)
+                    local present=redis.call('SMISMEMBER',stagingDigestsKey,unpack(candidates,s,e))
+                    for k=1,(e-s+1) do
+                      if present[k] == 0 then toUnlink[#toUnlink+1]=prefix..':content:'..candidates[s+k-1] end
+                    end
+                  end
                 end
               end
               for s=1,#toUnlink,500 do

@@ -34,7 +34,7 @@ final class RedisBoundedPointRead {
             return {values,ttls}
             """;
     private static final byte[] SCRIPT_BYTES = SCRIPT.getBytes(StandardCharsets.UTF_8);
-    private static final byte[] SCRIPT_SHA = sha1Ascii(SCRIPT_BYTES);
+    static final byte[] SCRIPT_SHA = sha1Ascii(SCRIPT_BYTES);
     private static final byte[] ONE_BYTES = {'1'};
     private static final byte[] ZERO_BYTES = {'0'};
 
@@ -82,16 +82,27 @@ final class RedisBoundedPointRead {
     static RawResult readMeasuredRaw(RedisClientOperations client, List<KeyPair> requests, long maxBytes) {
         if (requests.isEmpty() || requests.size() > 512 || maxBytes < 1 || maxBytes > 16L * 1024 * 1024)
             throw new IllegalArgumentException("Invalid bounded point-read batch");
-        var groups = new LinkedHashMap<Integer, Group>();
-        for (int i = 0; i < requests.size(); i++) {
+        int count = requests.size();
+        boolean clustered = client.clustered();
+        if (!clustered || isSingleSlot(requests)) {
+            return readSingleSlotRaw(client, requests, maxBytes);
+        }
+        var groups = LinkedHashMap.<Integer, Group>newLinkedHashMap(Math.min(count * 2, 64));
+        for (int i = 0; i < count; i++) {
             KeyPair request = requests.get(i);
-            add(groups, client.clustered(), request.entity(), new Position(i, true, request.needTtl()));
-            add(groups, client.clustered(), request.tombstone(), new Position(i, false, false));
+            add(groups, true, request.entity(), new Position(i, true, request.needTtl()));
+            add(groups, true, request.tombstone(), new Position(i, false, false));
         }
         long observed = System.nanoTime(); // Conservative TTL origin, before every network/decoding cost.
-        var payloads = new byte[requests.size()][];
-        var tombstones = new byte[requests.size()][];
-        var ttls = new long[requests.size()];
+        if (groups.size() > 1 && client instanceof JedisClusterOperations clusterOps) {
+            RawResult pipelined = tryReadClusterPipelined(clusterOps, groups, count, maxBytes, observed);
+            if (pipelined != null) {
+                return pipelined;
+            }
+        }
+        var payloads = new byte[count][];
+        var tombstones = new byte[count][];
+        var ttls = new long[count];
         Arrays.fill(ttls, RedisPointRead.TTL_NOT_REQUESTED);
         long totalBytes = 0;
         // Sequential slot reads avoid static quotas and never materialize N independent 16 MiB replies.
@@ -101,39 +112,197 @@ final class RedisBoundedPointRead {
             arguments.add(Long.toString(remaining).getBytes(StandardCharsets.US_ASCII));
             for (Position position : group.positions)
                 arguments.add(position.needTtl() ? ONE_BYTES : ZERO_BYTES);
-            {
-                Object raw = fetch(client, group.keys, arguments);
-                if (!(raw instanceof List<?> pair) || pair.size() != 2
-                        || !(pair.get(0) instanceof List<?> values)
-                        || !(pair.get(1) instanceof List<?> expiries)
-                        || values.size() != group.keys.size() || expiries.size() != group.keys.size())
-                    throw malformed();
-                for (int i = 0; i < values.size(); i++) {
-                    Object value = values.get(i);
-                    if (value != null && !(value instanceof byte[])) throw malformed();
-                    byte[] bytes = (byte[]) value;
-                    if (bytes != null) {
-                        totalBytes = Math.addExact(totalBytes, bytes.length);
-                        if (totalBytes > maxBytes) throw malformed();
-                    }
-                    if (!(expiries.get(i) instanceof Long ttl)) throw malformed();
-                    Position position = group.positions.get(i);
-                    if (position.needTtl() ? ttl < -2 : ttl != RedisPointRead.TTL_NOT_REQUESTED)
-                        throw malformed();
-                    if (position.entity()) {
-                        payloads[position.request()] = bytes;
-                        ttls[position.request()] = ttl;
-                    } else tombstones[position.request()] = bytes;
-                }
-            }
+            Object raw = fetch(client, group.keys, arguments);
+            totalBytes = applyGroupReply(raw, group, payloads, tombstones, ttls, totalBytes, maxBytes);
         }
-        var results = new RawRead[requests.size()];
+        var results = new RawRead[count];
         for (int i = 0; i < results.length; i++)
             results[i] = new RawRead(payloads[i], tombstones[i], ttls[i], observed);
         return new RawResult(results, totalBytes);
     }
 
-    private static Object fetch(RedisClientOperations client, List<byte[]> keys, List<byte[]> arguments) {
+    private static boolean isSingleSlot(List<KeyPair> requests) {
+        int slot = JedisClusterCRC16.getSlot(requests.get(0).entity());
+        for (int i = 0; i < requests.size(); i++) {
+            KeyPair kp = requests.get(i);
+            if (JedisClusterCRC16.getSlot(kp.entity()) != slot
+                    || JedisClusterCRC16.getSlot(kp.tombstone()) != slot) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Zero-HashMap single-slot fast path for standalone and hash-tagged cluster point reads. */
+    private static RawResult readSingleSlotRaw(RedisClientOperations client, List<KeyPair> requests, long maxBytes) {
+        int count = requests.size();
+        int keyCount = count << 1;
+        var keys = new ArrayList<byte[]>(keyCount);
+        var arguments = new ArrayList<byte[]>(keyCount + 1);
+        arguments.add(Long.toString(maxBytes).getBytes(StandardCharsets.US_ASCII));
+        for (int i = 0; i < count; i++) {
+            KeyPair kp = requests.get(i);
+            keys.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(kp.entity()));
+            keys.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(kp.tombstone()));
+            arguments.add(kp.needTtl() ? ONE_BYTES : ZERO_BYTES);
+            arguments.add(ZERO_BYTES);
+        }
+        long observed = System.nanoTime();
+        Object raw = fetch(client, keys, arguments);
+        if (!(raw instanceof List<?> pair) || pair.size() != 2
+                || !(pair.get(0) instanceof List<?> values)
+                || !(pair.get(1) instanceof List<?> expiries)
+                || values.size() != keyCount || expiries.size() != keyCount) {
+            throw malformed();
+        }
+        var results = new RawRead[count];
+        long totalBytes = 0L;
+        for (int i = 0; i < count; i++) {
+            int eIdx = i << 1;
+            int tIdx = eIdx + 1;
+            Object eObj = values.get(eIdx);
+            Object tObj = values.get(tIdx);
+            if ((eObj != null && !(eObj instanceof byte[])) || (tObj != null && !(tObj instanceof byte[]))) {
+                throw malformed();
+            }
+            byte[] eBytes = (byte[]) eObj;
+            byte[] tBytes = (byte[]) tObj;
+            if (eBytes != null) {
+                totalBytes = Math.addExact(totalBytes, eBytes.length);
+                if (totalBytes > maxBytes) throw malformed();
+            }
+            if (tBytes != null) {
+                totalBytes = Math.addExact(totalBytes, tBytes.length);
+                if (totalBytes > maxBytes) throw malformed();
+            }
+            if (!(expiries.get(eIdx) instanceof Long eTtl) || !(expiries.get(tIdx) instanceof Long tTtl)) {
+                throw malformed();
+            }
+            boolean needTtl = requests.get(i).needTtl();
+            if ((needTtl ? eTtl < -2 : eTtl != RedisPointRead.TTL_NOT_REQUESTED)
+                    || tTtl != RedisPointRead.TTL_NOT_REQUESTED) {
+                throw malformed();
+            }
+            results[i] = new RawRead(eBytes, tBytes, eTtl, observed);
+        }
+        return new RawResult(results, totalBytes);
+    }
+
+    /**
+     * 2-RTT bounded ClusterPipeline read:
+     * RTT 1 pipelines STRLEN across every slot to certify the global byte budget before any value
+     * is materialized; RTT 2 pipelines per-slot EVALSHA bounded by each slot's exact pre-checked quota.
+     */
+    private static RawResult tryReadClusterPipelined(
+            JedisClusterOperations clusterOps,
+            LinkedHashMap<Integer, Group> groups,
+            int requestCount,
+            long maxBytes,
+            long observed) {
+        redis.clients.jedis.ClusterPipeline probePipe = clusterOps.commands().pipelined();
+        if (probePipe == null) return null;
+        var groupList = new ArrayList<Group>(groups.values());
+        long[] slotBytes = new long[groupList.size()];
+        long totalProbed = 0L;
+        try (probePipe) {
+            var lenResponses = new ArrayList<List<redis.clients.jedis.Response<Long>>>(groupList.size());
+            for (Group g : groupList) {
+                var perGroup = new ArrayList<redis.clients.jedis.Response<Long>>(g.keys.size());
+                for (byte[] key : g.keys) {
+                    perGroup.add(probePipe.strlen(key));
+                }
+                lenResponses.add(perGroup);
+            }
+            probePipe.sync();
+            for (int gIdx = 0; gIdx < lenResponses.size(); gIdx++) {
+                long sSum = 0L;
+                for (var resp : lenResponses.get(gIdx)) {
+                    Long len = resp.get();
+                    if (len != null && len > 0L) {
+                        sSum = Math.addExact(sSum, len);
+                    }
+                }
+                slotBytes[gIdx] = sSum;
+                totalProbed = Math.addExact(totalProbed, sSum);
+                if (totalProbed > maxBytes) {
+                    throw new redis.clients.jedis.exceptions.JedisDataException("CACHEDB_READ_BUDGET");
+                }
+            }
+        } catch (redis.clients.jedis.exceptions.JedisDataException budgetOrType) {
+            throw budgetOrType;
+        } catch (RuntimeException fallback) {
+            return null;
+        }
+        // RTT 2: pipeline per-slot EVALSHA with exact observed quota (total sum of quotas <= maxBytes).
+        long slack = maxBytes - totalProbed;
+        redis.clients.jedis.ClusterPipeline readPipe = clusterOps.commands().pipelined();
+        if (readPipe == null) return null;
+        var payloads = new byte[requestCount][];
+        var tombstones = new byte[requestCount][];
+        var ttls = new long[requestCount];
+        Arrays.fill(ttls, RedisPointRead.TTL_NOT_REQUESTED);
+        long totalBytes = 0L;
+        try (readPipe) {
+            var responses = new ArrayList<redis.clients.jedis.Response<Object>>(groupList.size());
+            for (int gIdx = 0; gIdx < groupList.size(); gIdx++) {
+                Group group = groupList.get(gIdx);
+                long slotQuota = slotBytes[gIdx] + (gIdx == 0 ? slack : 0L);
+                var arguments = new ArrayList<byte[]>(group.keys.size() + 1);
+                arguments.add(Long.toString(slotQuota).getBytes(StandardCharsets.US_ASCII));
+                for (Position position : group.positions) {
+                    arguments.add(position.needTtl() ? ONE_BYTES : ZERO_BYTES);
+                }
+                responses.add(readPipe.evalsha(SCRIPT_SHA, group.keys, arguments));
+            }
+            readPipe.sync();
+            for (int gIdx = 0; gIdx < groupList.size(); gIdx++) {
+                Object raw = responses.get(gIdx).get();
+                totalBytes = applyGroupReply(raw, groupList.get(gIdx), payloads, tombstones, ttls, totalBytes, maxBytes);
+            }
+        } catch (RuntimeException fallback) {
+            return null;
+        }
+        var results = new RawRead[requestCount];
+        for (int i = 0; i < results.length; i++) {
+            results[i] = new RawRead(payloads[i], tombstones[i], ttls[i], observed);
+        }
+        return new RawResult(results, totalBytes);
+    }
+
+    private static long applyGroupReply(
+            Object raw,
+            Group group,
+            byte[][] payloads,
+            byte[][] tombstones,
+            long[] ttls,
+            long totalBytes,
+            long maxBytes) {
+        if (!(raw instanceof List<?> pair) || pair.size() != 2
+                || !(pair.get(0) instanceof List<?> values)
+                || !(pair.get(1) instanceof List<?> expiries)
+                || values.size() != group.keys.size() || expiries.size() != group.keys.size())
+            throw malformed();
+        for (int i = 0; i < values.size(); i++) {
+            Object value = values.get(i);
+            if (value != null && !(value instanceof byte[])) throw malformed();
+            byte[] bytes = (byte[]) value;
+            if (bytes != null) {
+                totalBytes = Math.addExact(totalBytes, bytes.length);
+                if (totalBytes > maxBytes) throw malformed();
+            }
+            if (!(expiries.get(i) instanceof Long ttl)) throw malformed();
+            Position position = group.positions.get(i);
+            if (position.needTtl() ? ttl < -2 : ttl != RedisPointRead.TTL_NOT_REQUESTED)
+                throw malformed();
+            if (position.entity()) {
+                payloads[position.request()] = bytes;
+                ttls[position.request()] = ttl;
+            } else tombstones[position.request()] = bytes;
+        }
+        return totalBytes;
+    }
+
+    static Object fetch(RedisClientOperations client, List<byte[]> keys, List<byte[]> arguments) {
         // Binary script execution retains Jedis Cluster MOVED/ASK handling without a SCRIPT LOAD round trip.
         try {
             var commands = client.commands();

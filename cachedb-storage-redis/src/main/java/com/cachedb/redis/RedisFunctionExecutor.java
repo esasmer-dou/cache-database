@@ -349,6 +349,7 @@ public final class RedisFunctionExecutor {
         int totalKeys = 0;
         int totalArgs = 1;
         int slot = -1;
+        String sharedHashTag = null;
         boolean clustered = jedis.clustered();
         for (int i = 0; i < prepared.size(); i++) {
             var frame = prepared.get(i);
@@ -363,14 +364,68 @@ public final class RedisFunctionExecutor {
                 return false;
             }
             if (clustered) {
+                List<String> fKeys = frame.keys();
                 for (int j = 0; j < kc; j++) {
-                    int s = redis.clients.jedis.util.JedisClusterCRC16.getSlot(frame.keys().get(j));
-                    if (slot < 0) slot = s;
-                    else if (s != slot) return false;
+                    String key = fKeys.get(j);
+                    if (sharedHashTag != null && matchesFirstHashTag(key, sharedHashTag)) {
+                        continue;
+                    }
+                    int s = redis.clients.jedis.util.JedisClusterCRC16.getSlot(key);
+                    if (slot < 0) {
+                        slot = s;
+                        sharedHashTag = extractFirstHashTag(key);
+                    } else if (s != slot) {
+                        return false;
+                    }
                 }
             }
         }
         return true;
+    }
+
+    private static String extractFirstHashTag(String key) {
+        int open = key.indexOf('{');
+        if (open < 0) return null;
+        int close = key.indexOf('}', open + 1);
+        if (close <= open + 1) return null;
+        return key.substring(open, close + 1);
+    }
+
+    private static boolean matchesFirstHashTag(String key, String tag) {
+        int open = key.indexOf('{');
+        return open >= 0 && key.regionMatches(open, tag, 0, tag.length());
+    }
+
+    private static byte[] extractFirstHashTagBytes(byte[] key) {
+        int open = -1;
+        for (int i = 0; i < key.length; i++) {
+            if (key[i] == '{') {
+                open = i;
+                break;
+            }
+        }
+        if (open < 0) return null;
+        for (int i = open + 1; i < key.length; i++) {
+            if (key[i] == '}') {
+                if (i == open + 1) return null;
+                return java.util.Arrays.copyOfRange(key, open, i + 1);
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesFirstHashTagBytes(byte[] key, byte[] tag) {
+        int tLen = tag.length;
+        int limit = key.length - tLen;
+        for (int i = 0; i <= limit; i++) {
+            if (key[i] == '{') {
+                for (int j = 1; j < tLen; j++) {
+                    if (key[i + j] != tag[j]) return false;
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean canUseSingleBatchFcallBytes(List<List<byte[]>> framedKeys, List<List<byte[]>> framedArgs) {
@@ -380,6 +435,7 @@ public final class RedisFunctionExecutor {
         int totalKeys = 0;
         int totalArgs = 1;
         int slot = -1;
+        byte[] sharedHashTag = null;
         boolean clustered = jedis.clustered();
         for (int i = 0; i < framedKeys.size(); i++) {
             List<byte[]> rk = framedKeys.get(i);
@@ -396,9 +452,17 @@ public final class RedisFunctionExecutor {
             }
             if (clustered) {
                 for (int j = 0; j < kc; j++) {
-                    int s = redis.clients.jedis.util.JedisClusterCRC16.getSlot(rk.get(j));
-                    if (slot < 0) slot = s;
-                    else if (s != slot) return false;
+                    byte[] key = rk.get(j);
+                    if (sharedHashTag != null && matchesFirstHashTagBytes(key, sharedHashTag)) {
+                        continue;
+                    }
+                    int s = redis.clients.jedis.util.JedisClusterCRC16.getSlot(key);
+                    if (slot < 0) {
+                        slot = s;
+                        sharedHashTag = extractFirstHashTagBytes(key);
+                    } else if (s != slot) {
+                        return false;
+                    }
                 }
             }
         }
@@ -1086,6 +1150,8 @@ public final class RedisFunctionExecutor {
                 && (config.sourceOverride() == null || config.sourceOverride().isBlank());
     }
 
+    record FinalizeSlice(List<String> keys, List<String> args) {}
+
     boolean flushFinalizeBatch(List<String> keys, List<String> args) {
         if (!supportsBatchCompactionComplete()) {
             return false;
@@ -1101,6 +1167,83 @@ public final class RedisFunctionExecutor {
         } catch (UnsupportedOperationException unsupported) {
             return false;
         }
+    }
+
+    /**
+     * Executes multiple same-slot/same-statsKey finalize slices (and optional cross-slot stream
+     * XACK+XDEL pairs) in a single pipelined RTT, unlocking 1-RTT finalization for HIGH (256),
+     * CRITICAL (512), multi-namespace, and multi-slot Redis Cluster batches.
+     */
+    boolean flushFinalizePipelined(
+            List<FinalizeSlice> slices,
+            java.util.Map<String, java.util.List<redis.clients.jedis.StreamEntryID>> extraAcks,
+            String consumerGroup) {
+        if (!supportsBatchCompactionComplete() || slices == null || slices.isEmpty()) {
+            return false;
+        }
+        boolean hasExtra = extraAcks != null && !extraAcks.isEmpty();
+        if (slices.size() == 1 && !hasExtra) {
+            FinalizeSlice only = slices.get(0);
+            return flushFinalizeBatch(only.keys(), only.args());
+        }
+        String fnName = flushFinalizeFunctionName();
+        long epoch = reloadEpoch;
+        try {
+            return executeFinalizePipeline(fnName, slices, extraAcks, consumerGroup);
+        } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
+            if (missingFunction(failure)) {
+                if (config.autoLoadLibrary()) {
+                    reload(epoch);
+                    try {
+                        return executeFinalizePipeline(fnName, slices, extraAcks, consumerGroup);
+                    } catch (redis.clients.jedis.exceptions.JedisDataException retryFailure) {
+                        if (missingFunction(retryFailure)) {
+                            return false;
+                        }
+                        throw retryFailure;
+                    } catch (UnsupportedOperationException ignored) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            throw failure;
+        } catch (UnsupportedOperationException unsupported) {
+            return false;
+        }
+    }
+
+    private boolean executeFinalizePipeline(
+            String fnName,
+            List<FinalizeSlice> slices,
+            java.util.Map<String, java.util.List<redis.clients.jedis.StreamEntryID>> extraAcks,
+            String consumerGroup) {
+        ArrayList<Response<Object>> fcallResponses = new ArrayList<>(slices.size());
+        try (AbstractPipeline pipeline = jedis.pipeline()) {
+            for (int i = 0; i < slices.size(); i++) {
+                FinalizeSlice slice = slices.get(i);
+                Response<Object> resp = pipeline.fcall(fnName, slice.keys(), slice.args());
+                if (resp == null) {
+                    return false;
+                }
+                fcallResponses.add(resp);
+            }
+            if (extraAcks != null && !extraAcks.isEmpty()) {
+                for (var entry : extraAcks.entrySet()) {
+                    var idList = entry.getValue();
+                    if (idList == null || idList.isEmpty()) continue;
+                    redis.clients.jedis.StreamEntryID[] ids =
+                            idList.toArray(redis.clients.jedis.StreamEntryID[]::new);
+                    pipeline.xack(entry.getKey(), consumerGroup, ids);
+                    pipeline.xdel(entry.getKey(), ids);
+                }
+            }
+            pipeline.sync();
+        }
+        for (int i = 0; i < fcallResponses.size(); i++) {
+            fcallResponses.get(i).get();
+        }
+        return true;
     }
 
     record CompactionCompletion(

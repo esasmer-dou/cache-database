@@ -336,8 +336,9 @@ final class RedisProjectionRuntime<P, ID> {
             throw new IllegalArgumentException("Async projection must preserve the parent identity");
         return queryIndexManager.withCompositeMutation(() -> {
             long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
-            var prior=((RedisBulkDeleteExecutor.State)RedisBulkDeleteExecutor.states(jedis,keyStrategy,(EntityMetadata)metadata,
-                    java.util.List.of(rawId),false,deadline).get(0)).meta();
+            java.util.Map<String, String> prior = jedis.commands().hgetAll(
+                    keyStrategy.indexMetaKey(metadata.redisNamespace(), rawId));
+            if (prior == null) prior = java.util.Map.of();
             var commands=new ArrayList<java.util.List<String>>();
             if (projection == null) {
                 commands.addAll(queryIndexManager.bulkDeleteCommands(rawId,prior));

@@ -29,6 +29,11 @@ public final class OracleQueryDialect implements JdbcQueryDialect {
     }
 
     @Override
+    public String fetchFirstClause() {
+        return " FETCH FIRST ? ROWS ONLY";
+    }
+
+    @Override
     public void bindParameter(PreparedStatement statement, int parameterIndex, Object value) throws SQLException {
         if (value instanceof Boolean booleanValue) {
             statement.setInt(parameterIndex, booleanValue ? 1 : 0);

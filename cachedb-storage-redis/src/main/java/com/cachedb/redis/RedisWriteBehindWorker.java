@@ -567,6 +567,18 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         return atomic;
     }
 
+    private static final String[] COMPACT_HMGET_BASE_FIELDS = {
+        RedisCompactStreamCodec.FIELD_NAME,
+        "namespace",
+        "id",
+        "entity",
+        "version",
+        "type",
+        "tenantGeneration",
+        "tenantToken",
+        "generationScope"
+    };
+
     private List<PendingEntry> resolveCompactionChunk(List<CompactionTokenGroup> tokenGroups) {
         AbstractPipeline pipeline = null;
         try {
@@ -577,15 +589,40 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         if (pipeline == null) {
             return resolveCompactionChunkSequential(tokenGroups);
         }
-        ArrayList<Response<Map<String, String>>> payloadResponses = new ArrayList<>(tokenGroups.size());
+        int groupCount = tokenGroups.size();
+        boolean compactCandidate = mapper.compactBinaryStream();
+        String[][] hmgetFields = compactCandidate ? new String[groupCount][] : null;
+        if (compactCandidate) {
+            for (int i = 0; i < groupCount; i++) {
+                String delCol = mapper.deletedColumnForNamespace(tokenGroups.get(i).namespace());
+                if (delCol == null) {
+                    hmgetFields[i] = null;
+                } else if (delCol.isEmpty()) {
+                    hmgetFields[i] = COMPACT_HMGET_BASE_FIELDS;
+                } else {
+                    String[] withDel = java.util.Arrays.copyOf(
+                            COMPACT_HMGET_BASE_FIELDS, COMPACT_HMGET_BASE_FIELDS.length + 1);
+                    withDel[COMPACT_HMGET_BASE_FIELDS.length] = "col:" + delCol;
+                    hmgetFields[i] = withDel;
+                }
+            }
+        }
+        ArrayList<Response<Map<String, String>>> fullResponses = new ArrayList<>(groupCount);
+        ArrayList<Response<List<String>>> compactResponses = compactCandidate ? new ArrayList<>(groupCount) : null;
         boolean fuseStaleCheck = config.batchStaleCheckEnabled();
-        ArrayList<Response<String>> durabilityResponses = fuseStaleCheck ? new ArrayList<>(tokenGroups.size()) : null;
+        ArrayList<Response<String>> durabilityResponses = fuseStaleCheck ? new ArrayList<>(groupCount) : null;
         try (AbstractPipeline activePipe = pipeline) {
-            for (CompactionTokenGroup tokenGroup : tokenGroups) {
-                payloadResponses.add(
-                        activePipe.hgetAll(
-                                keyStrategy.compactionPayloadKey(
-                                        tokenGroup.namespace(), tokenGroup.id())));
+            for (int i = 0; i < groupCount; i++) {
+                CompactionTokenGroup tokenGroup = tokenGroups.get(i);
+                String payloadKey = keyStrategy.compactionPayloadKey(
+                        tokenGroup.namespace(), tokenGroup.id());
+                if (compactCandidate && hmgetFields[i] != null) {
+                    compactResponses.add(activePipe.hmget(payloadKey, hmgetFields[i]));
+                    fullResponses.add(null);
+                } else {
+                    if (compactCandidate) compactResponses.add(null);
+                    fullResponses.add(activePipe.hgetAll(payloadKey));
+                }
                 if (fuseStaleCheck) {
                     durabilityResponses.add(
                             activePipe.get(
@@ -603,13 +640,60 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             return resolveCompactionChunkSequential(tokenGroups);
         }
 
-        ArrayList<PendingEntry> candidates = new ArrayList<>(tokenGroups.size());
-        ArrayList<CompactionTokenGroup> staleTokens = null;
-        for (int i = 0; i < tokenGroups.size(); i++) {
+        // If any compact HMGET row lacked `_b` (e.g., legacy hash, DELETE hash, or missing key),
+        // fetch full HGETALL only for those rows in one fallback pipeline RTT.
+        @SuppressWarnings("unchecked")
+        Map<String, String>[] resolvedBodies = new Map[groupCount];
+        ArrayList<Integer> fallbackIndices = null;
+        for (int i = 0; i < groupCount; i++) {
             CompactionTokenGroup tokenGroup = tokenGroups.get(i);
             long durableVer = fuseStaleCheck ? parseVersion(durabilityResponses.get(i).get()) : 0L;
             boolean unprotected = !tokenGroup.entry().getFields().containsKey("tenantGeneration");
-            // Skip decoding HGETALL body completely when fused GET durability proves the token is already stale!
+            if (fuseStaleCheck && unprotected && tokenGroup.streamVersion() > 0L
+                    && durableVer > tokenGroup.streamVersion()) {
+                continue;
+            }
+            if (compactCandidate && hmgetFields[i] != null) {
+                List<String> vals = compactResponses.get(i).get();
+                if (vals != null && !vals.isEmpty() && vals.get(0) != null) {
+                    String[] fieldNames = hmgetFields[i];
+                    Map<String, String> body = LinkedHashMap.newLinkedHashMap(fieldNames.length);
+                    for (int f = 0; f < fieldNames.length && f < vals.size(); f++) {
+                        String v = vals.get(f);
+                        if (v != null) {
+                            body.put(fieldNames[f], v);
+                        }
+                    }
+                    resolvedBodies[i] = body;
+                } else {
+                    if (fallbackIndices == null) fallbackIndices = new ArrayList<>();
+                    fallbackIndices.add(i);
+                }
+            } else {
+                resolvedBodies[i] = fullResponses.get(i).get();
+            }
+        }
+        if (fallbackIndices != null) {
+            ArrayList<Response<Map<String, String>>> fbResps = new ArrayList<>(fallbackIndices.size());
+            try (AbstractPipeline fbPipe = jedis.pipeline()) {
+                for (int idx : fallbackIndices) {
+                    CompactionTokenGroup tg = tokenGroups.get(idx);
+                    fbResps.add(fbPipe.hgetAll(keyStrategy.compactionPayloadKey(tg.namespace(), tg.id())));
+                }
+                fbPipe.sync();
+            }
+            for (int j = 0; j < fallbackIndices.size(); j++) {
+                resolvedBodies[fallbackIndices.get(j)] = fbResps.get(j).get();
+            }
+        }
+
+        ArrayList<PendingEntry> candidates = new ArrayList<>(groupCount);
+        ArrayList<CompactionTokenGroup> staleTokens = null;
+        for (int i = 0; i < groupCount; i++) {
+            CompactionTokenGroup tokenGroup = tokenGroups.get(i);
+            long durableVer = fuseStaleCheck ? parseVersion(durabilityResponses.get(i).get()) : 0L;
+            boolean unprotected = !tokenGroup.entry().getFields().containsKey("tenantGeneration");
+            // Skip decoding payload body completely when fused GET durability proves the token is already stale!
             if (fuseStaleCheck && unprotected && tokenGroup.streamVersion() > 0L
                     && durableVer > tokenGroup.streamVersion()) {
                 if (staleTokens == null) staleTokens = new ArrayList<>();
@@ -617,7 +701,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 staleSkippedCount.incrementAndGet();
                 continue;
             }
-            Map<String, String> body = payloadResponses.get(i).get();
+            Map<String, String> body = resolvedBodies[i];
             PendingEntry pendingEntry = resolveCompactionEntry(tokenGroup.sourceStreamKey(), tokenGroup, body);
             if (pendingEntry != null) {
                 if (fuseStaleCheck && durableVer > pendingEntry.operation().version()) {
@@ -1178,19 +1262,21 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         return Math.max(50L, Math.min(1_000L, config.retryBackoffMillis()));
     }
 
+    private record FinalizeGroupKey(String statsKey, int slot) {}
+
     private boolean tryFusedFlushFinalize(List<PendingEntry> chunk) {
-        if (chunk.size() > 128
+        if (chunk.isEmpty()
                 || functionExecutor == null
                 || !functionExecutor.supportsBatchCompactionComplete()
                 || !jedis.supportsBatchUpsertPipeline()
                 || com.reactor.cachedb.core.protection.TenantWriteStampContext.hasStamps()) {
             return false;
         }
-        String singleStatsKey = null;
-        int durCount = 0;
-        int compCount = 0;
-        LinkedHashMap<String, ArrayList<StreamEntryID>> ackIdsByStream = new LinkedHashMap<>();
-        for (int i = 0, n = chunk.size(); i < n; i++) {
+        boolean clustered = jedis.clustered();
+        int n = chunk.size();
+        LinkedHashMap<FinalizeGroupKey, ArrayList<PendingEntry>> groups = new LinkedHashMap<>(4);
+        ArrayList<String> allDurKeys = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
             PendingEntry entry = chunk.get(i);
             var env = entry.generationEnvelope();
             if (env != null && env.protectedEnvelope()) {
@@ -1200,76 +1286,116 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
             if (op.atomicBatch() || op.version() <= 0) {
                 return false;
             }
-            durCount++;
+            String durKey = keyStrategy.durabilityKey(op.redisNamespace(), op.id());
+            allDurKeys.add(durKey);
+            int slot = clustered ? redis.clients.jedis.util.JedisClusterCRC16.getSlot(durKey) : 0;
+            String statsKey = "";
             if (entry.compacted() && !entry.ackIds().isEmpty()) {
-                String sk = keyStrategy.compactionStatsKey(op.redisNamespace());
-                if (singleStatsKey == null) singleStatsKey = sk;
-                else if (!singleStatsKey.equals(sk)) return false;
-                compCount++;
+                statsKey = keyStrategy.compactionStatsKey(op.redisNamespace());
+                if (clustered) {
+                    String pendKey = keyStrategy.compactionPendingKey(op.redisNamespace(), op.id());
+                    String payKey = keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id());
+                    String cStream = keyStrategy.compactionStreamKey(
+                            config.compactionStreamKey(), op.redisNamespace(), op.id(), config.compactionShardCount());
+                    if (redis.clients.jedis.util.JedisClusterCRC16.getSlot(statsKey) != slot
+                            || redis.clients.jedis.util.JedisClusterCRC16.getSlot(pendKey) != slot
+                            || redis.clients.jedis.util.JedisClusterCRC16.getSlot(payKey) != slot
+                            || redis.clients.jedis.util.JedisClusterCRC16.getSlot(cStream) != slot) {
+                        return false;
+                    }
+                }
             }
-            if (!entry.ackIds().isEmpty()) {
-                ackIdsByStream.computeIfAbsent(entry.sourceStreamKey(), ignored -> new ArrayList<>())
-                        .addAll(entry.ackIds());
-            }
+            groups.computeIfAbsent(new FinalizeGroupKey(statsKey, slot), ignored -> new ArrayList<>())
+                    .add(entry);
         }
-        if (durCount > 128 || compCount > 128 || ackIdsByStream.size() > 32) {
-            return false;
-        }
-        for (ArrayList<StreamEntryID> ids : ackIdsByStream.values()) {
-            if (ids.size() > 512) return false;
-        }
-        int totalKeys = durCount + (compCount > 0 ? 1 + compCount * 3 : 0) + ackIdsByStream.size();
-        ArrayList<String> keys = new ArrayList<>(totalKeys);
-        ArrayList<String> args = new ArrayList<>(4 + durCount + compCount * 3 + ackIdsByStream.size() * 4);
-        args.add(Integer.toString(durCount));
-        args.add(Integer.toString(compCount));
-        args.add(Integer.toString(ackIdsByStream.size()));
-        args.add(config.activeConsumerGroup());
-        for (int i = 0, n = chunk.size(); i < n; i++) {
-            QueuedWriteOperation op = chunk.get(i).operation();
-            keys.add(keyStrategy.durabilityKey(op.redisNamespace(), op.id()));
-            args.add(Long.toString(op.version()));
-        }
-        if (compCount > 0) {
-            keys.add(singleStatsKey);
-            for (int i = 0, n = chunk.size(); i < n; i++) {
-                PendingEntry entry = chunk.get(i);
-                if (!entry.compacted() || entry.ackIds().isEmpty()) continue;
-                QueuedWriteOperation op = entry.operation();
-                keys.add(keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()));
-                keys.add(keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id()));
-                keys.add(keyStrategy.compactionStreamKey(
-                        config.compactionStreamKey(), op.redisNamespace(), op.id(), config.compactionShardCount()));
-                args.add(op.redisNamespace());
-                args.add(op.id());
-                args.add(Long.toString(op.version()));
-            }
-        }
-        for (Entry<String, ArrayList<StreamEntryID>> entry : ackIdsByStream.entrySet()) {
-            keys.add(entry.getKey());
-            ArrayList<StreamEntryID> ids = entry.getValue();
-            args.add(Integer.toString(ids.size()));
-            for (int i = 0, m = ids.size(); i < m; i++) {
-                args.add(ids.get(i).toString());
-            }
-        }
-        if (jedis.clustered()) {
-            try {
-                jedis.requireSameSlot(keys);
-            } catch (IllegalArgumentException crossSlot) {
-                return false;
+
+        ArrayList<RedisFunctionExecutor.FinalizeSlice> slices = new ArrayList<>(groups.size());
+        LinkedHashMap<String, List<StreamEntryID>> extraAcks = null;
+        String groupName = config.activeConsumerGroup();
+        for (Entry<FinalizeGroupKey, ArrayList<PendingEntry>> groupEntry : groups.entrySet()) {
+            FinalizeGroupKey gk = groupEntry.getKey();
+            ArrayList<PendingEntry> entries = groupEntry.getValue();
+            int groupSize = entries.size();
+            for (int start = 0; start < groupSize; start += 128) {
+                int end = Math.min(groupSize, start + 128);
+                int sliceLen = end - start;
+                int compCount = 0;
+                LinkedHashMap<String, ArrayList<StreamEntryID>> sliceAcks = new LinkedHashMap<>();
+                for (int i = start; i < end; i++) {
+                    PendingEntry entry = entries.get(i);
+                    if (entry.compacted() && !entry.ackIds().isEmpty()) {
+                        compCount++;
+                    }
+                    if (!entry.ackIds().isEmpty()) {
+                        String stream = entry.sourceStreamKey();
+                        boolean sameSlotStream = !clustered
+                                || redis.clients.jedis.util.JedisClusterCRC16.getSlot(stream) == gk.slot();
+                        ArrayList<StreamEntryID> existing = sameSlotStream ? sliceAcks.get(stream) : null;
+                        boolean fitsInSlice = sameSlotStream
+                                && (existing != null
+                                        ? existing.size() + entry.ackIds().size() <= 512
+                                        : sliceAcks.size() < 32 && entry.ackIds().size() <= 512);
+                        if (fitsInSlice) {
+                            if (existing == null) {
+                                existing = new ArrayList<>(entry.ackIds().size());
+                                sliceAcks.put(stream, existing);
+                            }
+                            existing.addAll(entry.ackIds());
+                        } else {
+                            if (extraAcks == null) extraAcks = new LinkedHashMap<>();
+                            extraAcks.computeIfAbsent(stream, ignored -> new ArrayList<>())
+                                    .addAll(entry.ackIds());
+                        }
+                    }
+                }
+                int totalKeys = sliceLen + (compCount > 0 ? 1 + compCount * 3 : 0) + sliceAcks.size();
+                ArrayList<String> keys = new ArrayList<>(totalKeys);
+                ArrayList<String> args = new ArrayList<>(4 + sliceLen + compCount * 3 + sliceAcks.size() * 4);
+                args.add(Integer.toString(sliceLen));
+                args.add(Integer.toString(compCount));
+                args.add(Integer.toString(sliceAcks.size()));
+                args.add(groupName);
+                for (int i = start; i < end; i++) {
+                    QueuedWriteOperation op = entries.get(i).operation();
+                    keys.add(keyStrategy.durabilityKey(op.redisNamespace(), op.id()));
+                    args.add(Long.toString(op.version()));
+                }
+                if (compCount > 0) {
+                    keys.add(gk.statsKey());
+                    for (int i = start; i < end; i++) {
+                        PendingEntry entry = entries.get(i);
+                        if (!entry.compacted() || entry.ackIds().isEmpty()) continue;
+                        QueuedWriteOperation op = entry.operation();
+                        keys.add(keyStrategy.compactionPendingKey(op.redisNamespace(), op.id()));
+                        keys.add(keyStrategy.compactionPayloadKey(op.redisNamespace(), op.id()));
+                        keys.add(keyStrategy.compactionStreamKey(
+                                config.compactionStreamKey(), op.redisNamespace(), op.id(), config.compactionShardCount()));
+                        args.add(op.redisNamespace());
+                        args.add(op.id());
+                        args.add(Long.toString(op.version()));
+                    }
+                }
+                for (Entry<String, ArrayList<StreamEntryID>> ackEntry : sliceAcks.entrySet()) {
+                    keys.add(ackEntry.getKey());
+                    ArrayList<StreamEntryID> ids = ackEntry.getValue();
+                    args.add(Integer.toString(ids.size()));
+                    for (int j = 0, m = ids.size(); j < m; j++) {
+                        args.add(ids.get(j).toString());
+                    }
+                }
+                slices.add(new RedisFunctionExecutor.FinalizeSlice(keys, args));
             }
         }
         try {
-            if (!functionExecutor.flushFinalizeBatch(keys, args)) {
+            if (!functionExecutor.flushFinalizePipelined(slices, extraAcks, groupName)) {
                 return false;
             }
         } catch (RuntimeException failure) {
             return false;
         }
-        for (int i = 0, n = chunk.size(); i < n; i++) {
+        for (int i = 0; i < n; i++) {
             QueuedWriteOperation op = chunk.get(i).operation();
-            LocalDurabilitySignals.advance(jedis.commands(), keys.get(i), op.version());
+            LocalDurabilitySignals.advance(jedis.commands(), allDurKeys.get(i), op.version());
             durableListener.accept(op);
         }
         if (!deferredDependencies.isEmpty()) {
@@ -2073,11 +2199,18 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         fields.put("deadLetterAttempts", String.valueOf(attempts));
         fields.put("deadLetterEntity", operation.entityName());
         var envelope=RedisQueuedGenerationCodec.decode(operation,fields);
-        if(envelope.protectedEnvelope())RedisQueueGenerationFence.publish(jedis,config.deadLetterStreamKey(),fields,envelope);
-        else jedis.commands().xadd(config.deadLetterStreamKey(),redis.clients.jedis.params.XAddParams.xAddParams(),fields);
-        if (config.deadLetterMaxLength() > 0) {
-            jedis.commands()
-                    .xtrim(config.deadLetterStreamKey(), config.deadLetterMaxLength(), true);
+        if(envelope.protectedEnvelope()){
+            RedisQueueGenerationFence.publish(jedis,config.deadLetterStreamKey(),fields,envelope);
+            if (config.deadLetterMaxLength() > 0) {
+                jedis.commands()
+                        .xtrim(config.deadLetterStreamKey(), config.deadLetterMaxLength(), true);
+            }
+        } else {
+            var xaddParams = redis.clients.jedis.params.XAddParams.xAddParams();
+            if (config.deadLetterMaxLength() > 0) {
+                xaddParams.maxLen(config.deadLetterMaxLength()).approximateTrimming();
+            }
+            jedis.commands().xadd(config.deadLetterStreamKey(), xaddParams, fields);
         }
         deadLetterCount.incrementAndGet();
     }

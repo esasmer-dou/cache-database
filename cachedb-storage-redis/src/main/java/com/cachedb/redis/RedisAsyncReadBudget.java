@@ -1,22 +1,26 @@
 package com.reactor.cachedb.redis;
 
 import com.reactor.cachedb.core.config.RedisReadCoalescingConfig;
-import java.util.ArrayList;
-import java.util.HashSet;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 
-/** Independent native result ownership; the raw transport and its credit accounting are not modified. */
+/**
+ * Lock-free native result ownership with lazy parked deadline sweeper and bitfield leases.
+ * Eliminates the global {@code ReentrantLock}, per-read {@code ScheduledFutureTask} heap node,
+ * and 3 per-lease atomic wrapper allocations while preserving every delivery-credit invariant.
+ */
 final class RedisAsyncReadBudget implements AutoCloseable {
     static final long CONTENT_BYTES = 16L * 1024 * 1024;
     static final long BULK_BYTES = 3 * CONTENT_BYTES;
@@ -25,14 +29,31 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     static final int HARD_DELIVERIES = 6144;
     record Snapshot(long reservedBytes, long limitBytes, int deliveries, int expiryWorkers) {}
     private static final System.Logger LOG = System.getLogger(RedisAsyncReadBudget.class.getName());
-    private final ReentrantLock lock = new ReentrantLock();
-    private final Set<Lease> leases = new HashSet<>();
+
+    private static final VarHandle RESERVED_BYTES_VH;
+    private static final VarHandle ACTIVE_DELIVERIES_VH;
+    private static final VarHandle CLOSED_VH;
+    static {
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            RESERVED_BYTES_VH = lookup.findVarHandle(RedisAsyncReadBudget.class, "reservedBytes", long.class);
+            ACTIVE_DELIVERIES_VH = lookup.findVarHandle(RedisAsyncReadBudget.class, "activeDeliveries", int.class);
+            CLOSED_VH = lookup.findVarHandle(RedisAsyncReadBudget.class, "closed", boolean.class);
+        } catch (ReflectiveOperationException impossible) {
+            throw new ExceptionInInitializerError(impossible);
+        }
+    }
+
     private final long byteLimit, timeoutMillis;
     private final int deliveryLimit;
+    private final Set<Lease> activeLeases = ConcurrentHashMap.newKeySet(256);
+    private final Set<Lease> activeDeadlines = ConcurrentHashMap.newKeySet(256);
+    private final AtomicBoolean sweeperParked = new AtomicBoolean();
+    private final AtomicReference<Thread> deadlineSweeper = new AtomicReference<>();
     private final AtomicInteger expiryWorkers = new AtomicInteger();
-    private final ScheduledThreadPoolExecutor deadlines;
-    private long bytes;
-    private boolean closed;
+    private volatile long reservedBytes;
+    private volatile int activeDeliveries;
+    private volatile boolean closed;
 
     RedisAsyncReadBudget(RedisReadCoalescingConfig config) {
         this(Math.min(config.maxLiveReplyBytes(), HARD_RESULT_BYTES), config.timeoutMillis(), HARD_DELIVERIES);
@@ -45,10 +66,6 @@ final class RedisAsyncReadBudget implements AutoCloseable {
         this.byteLimit = byteLimit;
         this.timeoutMillis = timeoutMillis;
         this.deliveryLimit = deliveryLimit;
-        deadlines = new ScheduledThreadPoolExecutor(1, task -> Thread.ofPlatform()
-                .name("cachedb-native-read-deadlines").daemon(true).inheritInheritableThreadLocals(false).unstarted(task));
-        deadlines.setRemoveOnCancelPolicy(true);
-        deadlines.setExecuteExistingDelayedTasksAfterShutdownPolicy(true);
     }
 
     Lease reservePoint() { return reserve(0); }
@@ -56,113 +73,223 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     Lease reserveBulk() { return reserve(BULK_BYTES); }
 
     private Lease reserve(long charge) {
-        lock.lock();
-        try {
-            if (closed) throw new RejectedExecutionException("Native read runtime is closed");
-            if (leases.size() == deliveryLimit || charge > byteLimit - bytes)
+        if (closed) throw new RejectedExecutionException("Native read runtime is closed");
+        for (;;) {
+            int cur = activeDeliveries;
+            if (cur >= deliveryLimit) {
                 throw new RejectedExecutionException("Native read result/delivery admission is full");
-            var lease = new Lease(charge);
-            leases.add(lease);
-            bytes += charge;
-            return lease;
-        } finally { lock.unlock(); }
+            }
+            if (ACTIVE_DELIVERIES_VH.compareAndSet(this, cur, cur + 1)) break;
+        }
+        if (charge > 0L) {
+            for (;;) {
+                long cur = reservedBytes;
+                if (charge > byteLimit - cur) {
+                    ACTIVE_DELIVERIES_VH.getAndAdd(this, -1);
+                    throw new RejectedExecutionException("Native read result/delivery admission is full");
+                }
+                if (RESERVED_BYTES_VH.compareAndSet(this, cur, cur + charge)) break;
+            }
+        }
+        Lease lease = new Lease(charge);
+        activeLeases.add(lease);
+        if (closed) {
+            activeLeases.remove(lease);
+            if (charge > 0L) RESERVED_BYTES_VH.getAndAdd(this, -charge);
+            ACTIVE_DELIVERIES_VH.getAndAdd(this, -1);
+            throw new RejectedExecutionException("Native read runtime is closed");
+        }
+        return lease;
     }
 
     Snapshot snapshot() {
-        lock.lock();
-        try { return new Snapshot(bytes, byteLimit, leases.size(), expiryWorkers.get()); }
-        finally { lock.unlock(); }
+        return new Snapshot(reservedBytes, byteLimit, activeDeliveries, expiryWorkers.get());
+    }
+
+    private void registerDeadline(Lease lease) {
+        activeDeadlines.add(lease);
+        if (lease.isAlarmStoppedOrClosed()) {
+            activeDeadlines.remove(lease);
+            return;
+        }
+        if (closed) {
+            activeDeadlines.remove(lease);
+            lease.rejectOnClose();
+            return;
+        }
+        Thread sweeper = deadlineSweeper.get();
+        if (sweeper == null) {
+            Thread candidate = Thread.ofPlatform()
+                    .name("cachedb-native-read-deadlines")
+                    .daemon(true)
+                    .inheritInheritableThreadLocals(false)
+                    .unstarted(this::sweepDeadlines);
+            if (deadlineSweeper.compareAndSet(null, candidate)) {
+                candidate.start();
+                sweeper = candidate;
+            } else {
+                sweeper = deadlineSweeper.get();
+            }
+        }
+        if (sweeperParked.compareAndSet(true, false)) {
+            LockSupport.unpark(sweeper);
+        }
+    }
+
+    private void sweepDeadlines() {
+        long maxTickNanos = Math.max(
+                1_000_000L,
+                Math.min(5_000_000L, TimeUnit.MILLISECONDS.toNanos(Math.max(4L, timeoutMillis)) / 4L));
+        while (true) {
+            if (activeDeadlines.isEmpty()) {
+                if (closed) return;
+                sweeperParked.set(true);
+                if (activeDeadlines.isEmpty() && !closed) {
+                    LockSupport.park();
+                }
+                sweeperParked.set(false);
+                continue;
+            }
+            long now = System.nanoTime();
+            long minRemaining = maxTickNanos;
+            for (Lease lease : activeDeadlines) {
+                long remaining = lease.deadline - now;
+                if (remaining <= 0L) {
+                    if (activeDeadlines.remove(lease)) {
+                        lease.dispatchTimeout();
+                    }
+                } else if (remaining < minRemaining) {
+                    minRemaining = remaining;
+                }
+            }
+            if (!activeDeadlines.isEmpty()) {
+                LockSupport.parkNanos(minRemaining);
+            }
+        }
     }
 
     final class Lease implements AutoCloseable {
+        private static final int FLAG_ARMED = 1;
+        private static final int FLAG_CLOSE_REQUESTED = 2;
+        private static final int FLAG_RETURNED = 4;
+        private static final int ALARM_DISPATCHED = 8;
+        private static final int ALARM_DONE = 16;
+        private static final VarHandle STATE_VH;
+        static {
+            try {
+                STATE_VH = MethodHandles.lookup().findVarHandle(Lease.class, "state", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
         private final long charge;
         private final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-        private final AtomicBoolean closeRequested = new AtomicBoolean(), returned = new AtomicBoolean();
-        private final AtomicInteger alarmState = new AtomicInteger();
-        private volatile ScheduledFuture<?> alarm;
+        private volatile int state;
         private volatile Consumer<Throwable> failureDelivery;
-        private boolean armed;
+
         Lease(long charge) { this.charge = charge; }
+
+        boolean isAlarmStoppedOrClosed() {
+            return (state & (FLAG_CLOSE_REQUESTED | ALARM_DISPATCHED | ALARM_DONE)) != 0;
+        }
 
         void armDeadline(Consumer<Throwable> delivery) {
             Objects.requireNonNull(delivery);
-            boolean stopped;
-            lock.lock();
-            try {
-                if (armed) throw new IllegalStateException("Native read deadline already armed");
-                armed = true;
-                if (closeRequested.get()) return;
-                failureDelivery = delivery;
-                stopped = closed;
-            } finally { lock.unlock(); }
-            if (stopped) { rejectOnClose(); return; }
-            try {
-                ScheduledFuture<?> scheduled = deadlines.schedule(() -> dispatchFailure(new JedisConnectionException(
-                        "Native read delivery timed out", new TimeoutException("Native read deadline elapsed"))),
-                        Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                alarm = scheduled;
-                if (alarmState.get() != 0) scheduled.cancel(false);
-            } catch (RejectedExecutionException closing) { rejectOnClose(); }
+            for (;;) {
+                int s = state;
+                if ((s & FLAG_ARMED) != 0) throw new IllegalStateException("Native read deadline already armed");
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_ARMED)) {
+                    if ((s & FLAG_CLOSE_REQUESTED) != 0) return;
+                    break;
+                }
+            }
+            this.failureDelivery = delivery;
+            if (closed) {
+                rejectOnClose();
+                return;
+            }
+            registerDeadline(this);
         }
 
         void rejectOnClose() {
-            if (failureDelivery != null) dispatchFailure(new RejectedExecutionException("Native read runtime is closed"));
+            if (failureDelivery != null) {
+                dispatchFailure(new RejectedExecutionException("Native read runtime is closed"));
+            }
+        }
+
+        private void dispatchTimeout() {
+            dispatchFailure(new JedisConnectionException(
+                    "Native read delivery timed out", new TimeoutException("Native read deadline elapsed")));
         }
 
         private void dispatchFailure(Throwable failure) {
-            if (!alarmState.compareAndSet(0, 1)) return;
-            var scheduled = alarm;
-            if (scheduled != null) scheduled.cancel(false);
+            for (;;) {
+                int s = state;
+                if ((s & (ALARM_DISPATCHED | ALARM_DONE)) != 0) return;
+                if (STATE_VH.compareAndSet(this, s, s | ALARM_DISPATCHED)) break;
+            }
+            activeDeadlines.remove(this);
             expiryWorkers.incrementAndGet();
             try {
                 Thread.ofVirtual().name("cachedb-native-read-expired").inheritInheritableThreadLocals(false).start(() -> {
-                    try { if (!closeRequested.get()) failureDelivery.accept(failure); }
-                    finally {
+                    try {
+                        if ((state & FLAG_CLOSE_REQUESTED) == 0) {
+                            Consumer<Throwable> delivery = failureDelivery;
+                            if (delivery != null) delivery.accept(failure);
+                        }
+                    } finally {
                         expiryWorkers.decrementAndGet();
-                        alarmState.set(2);
+                        STATE_VH.getAndBitwiseOr(this, ALARM_DONE);
                         returnCredit();
                     }
                 });
             } catch (RuntimeException | Error failed) {
                 expiryWorkers.decrementAndGet();
-                alarmState.set(2);
+                STATE_VH.getAndBitwiseOr(this, ALARM_DONE);
                 returnCredit();
                 LOG.log(System.Logger.Level.ERROR, "Cannot start bounded native deadline delivery", failed);
             }
         }
 
         void stopDeliveryDeadline() {
-            alarmState.compareAndSet(0, 2);
-            var scheduled = alarm;
-            if (scheduled != null) scheduled.cancel(false);
+            for (;;) {
+                int s = state;
+                if ((s & (ALARM_DISPATCHED | ALARM_DONE)) != 0) break;
+                if (STATE_VH.compareAndSet(this, s, s | ALARM_DONE)) break;
+            }
+            activeDeadlines.remove(this);
         }
 
         @Override public void close() {
-            closeRequested.set(true);
+            STATE_VH.getAndBitwiseOr(this, FLAG_CLOSE_REQUESTED);
             stopDeliveryDeadline();
             returnCredit();
         }
 
         private void returnCredit() {
-            if (!closeRequested.get() || alarmState.get() == 1 || !returned.compareAndSet(false, true)) return;
-            lock.lock();
-            try {
-                failureDelivery = null;
-                bytes -= charge;
-                leases.remove(this);
-            } finally { lock.unlock(); }
+            for (;;) {
+                int s = state;
+                if ((s & FLAG_CLOSE_REQUESTED) == 0 || (s & FLAG_RETURNED) != 0) return;
+                if ((s & ALARM_DISPATCHED) != 0 && (s & ALARM_DONE) == 0) return;
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_RETURNED)) break;
+            }
+            failureDelivery = null;
+            activeLeases.remove(this);
+            if (charge > 0L) RESERVED_BYTES_VH.getAndAdd(RedisAsyncReadBudget.this, -charge);
+            ACTIVE_DELIVERIES_VH.getAndAdd(RedisAsyncReadBudget.this, -1);
         }
     }
 
     @Override public void close() {
-        ArrayList<Lease> active;
-        lock.lock();
-        try {
-            if (closed) return;
-            closed = true;
-            active = new ArrayList<>(leases);
-        } finally { lock.unlock(); }
-        for (Lease lease : active) lease.rejectOnClose();
-        deadlines.shutdown();
+        if (!CLOSED_VH.compareAndSet(this, false, true)) return;
+        for (Lease lease : activeLeases) {
+            lease.rejectOnClose();
+        }
+        Thread sweeper = deadlineSweeper.get();
+        if (sweeper != null) {
+            sweeperParked.set(false);
+            LockSupport.unpark(sweeper);
+        }
     }
 }
