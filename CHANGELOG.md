@@ -1,518 +1,381 @@
 # Changelog
 
-All notable user-facing changes to **CacheDB** are documented in this file.
+All notable changes to **CacheDB** (`cache-database`) are documented here. Full per-release details live in [Release History](docs/release-history.md) ([Türkçe](tr/docs/surum-gecmisi.md)).
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). For per-release upgrade guidance and links to feature documentation, see [Release History](docs/release-history.md) ([Türkçe](tr/docs/surum-gecmisi.md)).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
 ## [0.19.10] - 2026-12-21
 
-Lower Redis round-trips across default writes, page caches, Cluster pipelines, hydration, and snapshots; 1-RTT set-based SQL writes/patches across Oracle, PostgreSQL, and SQL Server; compact `~SC3:` streams; and lock-free Async/Reactor, Spring Cache/Data, striped pools, and codegen ([EN Notes](docs/releases/v0.19.10.md) · [TR Notlar](tr/docs/releases/v0.19.10.md)).
+Lower Redis round-trips, 1-RTT SQL writes/patches, compact `~SC3:` streams, and lock-free runtime paths. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.10.md) · [TR](tr/docs/releases/v0.19.10.md))
 
-### Highlights
-- **Redis RTT, Cluster & Lua:** Default writes **3 → 2 RTT**, page-cache writes **4 → 2 RTT**, Cluster single-slot scan **5.3× faster** (**-100% heap**), vectorized hydration (**896 → 3** Lua calls, **-99.7%**), and Lua `batchCtx` + hash-tag matching (**3.9×**).
-- **1-RTT SQL writes, patches & JDBC guards:** Oracle temporal `JSON_TABLE` default (**-99.9% binds**), 1-RTT bulk `PATCH` across PostgreSQL/MSSQL/Oracle, MSSQL `SET NOCOUNT ON` + hoisted cache (**-90%** prepares), 1-row Postgres fence CTE (**1.57×**), and lock-free driver/schema guards (**3×–6.8×**, **-100% heap**).
-- **Streams, near cache & snapshots:** Compact `~SC3:` streams (**-73.2%** vs legacy, **1.51× faster**, **-45.2% heap**), zero-alloc UTF-8 tracking (**-100% heap**), and batched `SnapshotDelta` (**-99.8%** Lua calls).
-- **Async/Reactor, Spring, pools & codegen:** Reactor `isDone()` **3.47× faster**, `VarHandle` read budgets **1.92×**, 2-way `RecentTouchFilter` (**-57.7%** misses), Spring Cache raw-key L1 **13.4× faster** (**-100% heap**, **1.72M ops/s**), Spring Data FP **-61.6% heap**, AES-GCM `BatchSession` (**1.27×**, **-75%** lookups), direct `QuerySpec` (**1.7×–4.4×**, **-60.7% heap**), and direct-sink JSON (**-35.6% heap**).
-
-### Upgrade Notes
-- Direct upgrade from `0.19.0`–`0.19.9`; Redis Functions upgrade automatically to `0.19.10`.
+- **Redis & Cluster:** Default writes **3 → 2 RTT**, page writes **4 → 2 RTT**, single-slot scan **5.3× faster** (**-100% heap**), vectorized hydration (**-99.7%** Lua calls).
+- **SQL (Oracle, Postgres, MSSQL):** Oracle temporal `JSON_TABLE` default (**-99.9%** binds), 1-RTT bulk `PATCH` on all three providers, lock-free driver/schema guards (**3×–6.8×**).
+- **Streams & Snapshots:** Compact `~SC3:` streams (**-73.2%** wire vs legacy, **1.51× faster**), zero-alloc UTF-8 tracking (**-100% heap**), batched `SnapshotDelta` (**-99.8%** Lua calls).
+- **Async, Spring & Codegen:** Reactor L1 **3.47× faster**, Spring Cache raw-key L1 **13.4× faster** (**-100% heap**), Spring Data FP **-61.6% heap**, AES-GCM `BatchSession` (**-75%** lookups), direct `QuerySpec` (**-60.7% heap**).
 
 ---
 
 ## [0.19.9] - 2026-12-17
 
-Lower Redis round-trips across queries, deletes, write-behind, and tenant quotas; CLOCK off-heap cache & zero-alloc tracking; 1-RTT Oracle/SQL Server writes; and lighter Reactor, Spring, JSON, encryption, and snapshots ([EN Notes](docs/releases/v0.19.9.md) · [TR Notlar](tr/docs/releases/v0.19.9.md)).
+Lower Redis RTTs, CLOCK off-heap eviction, 1-RTT Oracle/MSSQL bulk writes, and lighter Reactor/Spring/JSON paths. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.9.md) · [TR](tr/docs/releases/v0.19.9.md))
 
-### Highlights
-- **Off-heap cache & tenant quotas:** CLOCK second-chance eviction, zero-alloc UTF-8 tracking (**2.0×–2.6× faster**, **-100% heap**), O(1) tenant memory checks, and 1-RTT page membership writes.
-- **Queries, indexes & sorting:** 1-RTT indexed `AND`/`OR` resolution (**3 → 1 RTT**), **44.7× faster** top-K candidate scoring (**-99.5% heap**), and selective local planner cache invalidation.
-- **Lua batches, write-behind & deletes:** Zero-copy Lua batches (**-99.6%** admission checks), 1-RTT fused write-behind completion (**3 → 1 RTT**), **3.1× faster** binary stream encoding (**-46.7% heap**), and 2-RTT point deletes.
-- **Oracle, SQL Server, Reactor, Spring & JSON:** 1-RTT Oracle PL/SQL `JSON_TABLE` & `ROWID` fencing, typed SQL Server `OPENJSON` staging, single-operator Reactor pipelines (**1.5×–2.3×**, **-38–45% heap**), lighter Spring Cache (**1.6×**, **-33% heap**), and faster JSON/encryption/snapshots.
-
-### Upgrade Notes
-- Direct upgrade from `0.19.0`–`0.19.8`; Redis Functions upgrade automatically to `0.19.9`.
+- **Off-Heap & Quotas:** CLOCK second-chance L1 eviction, zero-alloc UTF-8 tracking (**2.0×–2.6×**, **-100% heap**), O(1) tenant quotas, 1-RTT page writes.
+- **Queries & Sorting:** 1-RTT `AND`/`OR` index queries (**3 → 1 RTT**), **44.7× faster** top-K scoring (**-99.5% heap**), selective planner cache invalidation.
+- **Lua, Streams & SQL:** Zero-copy Lua batches (**-99.6%** checks), 1-RTT flush completion, **3.1× faster** binary stream encoding, 1-RTT Oracle PL/SQL & typed MSSQL `OPENJSON`.
+- **Reactor, Spring & Codecs:** Single-operator Reactor (**1.5×–2.3×**, **-38–45% heap**), lighter Spring Cache (**1.6×**, **-33% heap**), faster JSON/crypto/snapshots.
 
 ---
 
 ## [0.19.8] - 2026-12-16
 
-Faster Redis reads and batch writes, smaller streams, faster SQL write-behind, lock-free Spring/Micrometer runtime, and faster JSON/encryption/snapshots ([EN Notes](docs/releases/v0.19.8.md) · [TR Notlar](tr/docs/releases/v0.19.8.md)).
+Faster Redis reads/batch writes, default compact streams, faster SQL flushes, and lock-free Spring/Micrometer paths. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.8.md) · [TR](tr/docs/releases/v0.19.8.md))
 
-### Highlights
-- **Faster Redis reads & off-heap cache:** Direct off-heap L1 decoding (**2.1× faster**, **-37% heap**) and faster decimal binary codecs (**3.2× faster**, **-60% heap**).
-- **Faster batch writes & smaller streams:** Batch upserts drop from **4 to 2 RTTs**, grouped index updates send far fewer commands, and compact streams are now default (**-59% stream RAM**).
-- **Faster SQL write-behind:** Batched cold-start partial updates (**8.8× faster**), 1-RTT Oracle and SQL Server bulk writes, and adaptive SQL flushes up to 512 rows.
-- **Smoother Spring, JSON, encryption & snapshots:** Lower Spring Cache memory (**-71% heap**), lock-free Micrometer metrics, faster JSON codecs (**1.7×**, **-68% heap**), lower-allocation encryption (**-36% heap**), and faster snapshot loading (**-29% heap**).
-
-### Upgrade Notes
-- Direct upgrade from `0.19.0`–`0.19.7`; Redis Functions upgrade automatically to `0.19.8`.
+- **Reads & Streams:** Direct off-heap L1 decoding (**2.1×**, **-37% heap**), faster decimal codecs (**3.2×**), default compact streams (**-59%** RAM), 2-RTT batch upserts.
+- **SQL Write-Behind:** **8.8× faster** cold partial updates, 1-RTT Oracle/MSSQL bulk writes, adaptive flushes up to 512 rows.
+- **Spring, JSON & Crypto:** Spring Cache **-71% heap**, lock-free Micrometer metrics, **2.3× faster** cursors, **1.7× faster** JSON (**-68% heap**), lighter encryption/snapshots.
 
 ---
 
 ## [0.19.7] - 2026-12-14
 
-Lower heap allocation, higher multi-thread throughput, faster projections/crypto/compression, smarter indexing, and faster Cluster/SQL flushes ([EN Notes](docs/releases/v0.19.7.md) · [TR Notlar](tr/docs/releases/v0.19.7.md)).
+Faster binary projections, encryption, and compression, diff-based string indexes, and concurrent multi-tenant batching. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.7.md) · [TR](tr/docs/releases/v0.19.7.md))
 
-### Highlights
-- **Faster projections, compression & encryption:** Compact binary projections (**6.7× faster**, **-87% heap**), pooled compression (**2.0×**, **-81% heap**), and faster field encryption (**3.1×**, **-83% heap**).
-- **Smarter indexing & faster L1 sync:** Diff-based string index updates (**-83% commands**), concurrent multi-tenant batching (**2.0× faster**), and **5–25 ms** L1 invalidation.
-- **Faster Cluster, SQL & Spring runtime:** Batched Cluster workers and durability updates, 1-RTT Oracle/SQL Server improvements, faster concurrent telemetry (**1.7×**), and lighter Spring Cache key checks.
-
-### Upgrade Notes
-- Direct upgrade from `0.19.0`–`0.19.6`; no Redis Function reload needed from `0.19.6`.
+- **Codecs & Crypto:** Compact binary projections (**6.7×**, **-87% heap**), pooled compression (**2.0×**, **-81% heap**), faster encryption (**3.1×**, **-83% heap**).
+- **Indexes & L1:** Diff-based string indexes (**-83%** commands), concurrent multi-tenant batching (**2.0×**), 5–25 ms L1 invalidation.
+- **Cluster, SQL & Metrics:** 1-RTT Cluster/durability batches, lower SQL round-trips, **1.7× faster** telemetry, **2.9× faster** numeric filtering.
 
 ---
 
 ## [0.19.6] - 2026-12-13
 
-Lower Redis round-trips, smaller write-behind memory footprint, faster range scans, and lighter SQL overhead ([EN Notes](docs/releases/v0.19.6.md) · [TR Notlar](tr/docs/releases/v0.19.6.md)).
+Smaller write-behind queues, 1-RTT Cluster completion, bounded range scans, and batched async/SQL reads. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.6.md) · [TR](tr/docs/releases/v0.19.6.md))
 
-### Highlights
-- **Smaller queues & batched Cluster completion:** Compact write-behind payloads (**-38% to -53% Redis memory**) and **128 → 1 RTT** Cluster batch completions.
-- **Faster queries & bulk reads:** Non-blocking async query stats, score-bounded range scans (**-99% elements scanned**), and batched async bulk/page reads (**-96% to -99% RTTs**).
-- **SQL, eviction & guardrails:** Faster batched SQL writes, streaming warm-up loads, batched capacity eviction, and non-blocking guardrails.
-
-### Upgrade Notes
-- Direct upgrade from `0.19.0`–`0.19.5`; Redis Functions upgrade automatically to `0.19.6`.
+- **Queues & Cluster:** Compact write-behind queues (**-38–53%** Redis RAM) and **128 → 1 RTT** Cluster batch completion.
+- **Queries & Reads:** Async query stats, score-bounded range scans (**-99%** scanned), and batched async/page reads (**-96–99%** RTTs).
+- **SQL & Warm-Up:** Faster Postgres/MSSQL/Oracle batches, 1-RTT multi-tenant checks, and streaming warm-up loads.
 
 ---
 
 ## [0.19.5] - 2026-12-12
 
-Throughput, memory, and round-trip optimization release on Java 21 ([EN Notes](docs/releases/v0.19.5.md) · [TR Notlar](tr/docs/releases/v0.19.5.md)).
+Opt-in raw binary Redis transport, native off-heap L1 cache, 1-RTT tenant quotas, and adaptive write coalescing. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.5.md) · [TR](tr/docs/releases/v0.19.5.md))
 
-### Added
-- **Raw `byte[]` binary Redis transport:** Opt-in binary reads/writes and pre-encoded binary keys (**-34% to -48% heap**, **+34% to +55% RPS**) with transparent decoding of existing `~B2:` and JSON payloads.
-- **Off-heap L1 near-cache tier:** Opt-in native off-heap ring-slab cache scaling up to **2 GiB / 4M entries** (**-99.5% retained Java heap** for 60K entries) with full RESP3/PubSub invalidation.
-- **Adaptive write micro-batcher:** Opt-in concurrent write coalescing for virtual threads (**-95.5% TCP RTTs**, **+41.6% write RPS**, **-26.2% avg latency**).
-- **Compact binary write-behind streams & zero-Map admission:** Opt-in compact `_b` stream framing (**-55.6% size**, **-85.7% fields**) and zero-Map hot-policy checks.
-
-### Changed
-- **Single-RTT atomic Lua tenant quotas:** Cut bounded-tenant write round-trips by **82.8%** (`29 → 5 RTT/write`).
-- **Virtual-thread codec pools & hot-path RTT cuts:** Lock-free virtual-thread scratch pools (**-51.8% `~B2:` alloc**), 1-RTT L1-miss `GET+PTTL` (**-50% RTT**), O(N) atomic batch decoding (**2.6×–2.95× faster**), and batched `reconcileHotSet` (**101 → 2 RTTs**, **-98%**).
-
-### Upgrade Notes
-- Drop-in upgrade from `0.19.0`–`0.19.4`; `libraryVersion` stays `"0.19.4"` (no Redis Function reload needed).
+- **Binary Transport & Off-Heap L1:** Raw `byte[]` Redis transport (**-34–48%** heap, **+34–55%** RPS) and off-heap ring-slab L1 up to **2 GiB / 4M entries** (**-99.5%** Java heap).
+- **Quotas & Write Coalescing:** 1-RTT atomic Lua tenant quotas (**-82.8%** RTT) and adaptive virtual-thread write coalescing (**-95.5%** TCP RTT, **+41.6%** RPS).
+- **Streams & VT Pools:** Opt-in compact binary streams (**-55.6%** wire), zero-Map admission, **2.6×–2.95×** batch decode, and lock-free VT codec pools.
 
 ---
 
 ## [0.19.4] - 2026-11-28
 
-Performance, memory, and round-trip optimization release on Java 21 ([EN Notes](docs/releases/v0.19.4.md) · [TR Notlar](tr/docs/releases/v0.19.4.md)).
+Lock-free registry, 3× denser L1 cache, direct JDBC hydration, and batched query planning/SQL flushers. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.4.md) · [TR](tr/docs/releases/v0.19.4.md))
 
-### Added
-- **Direct JDBC `ResultSet` hydration:** Compile-time indexed row decoding (**+56% faster**, **-76% heap/row**).
-- **Query planning cache & single-RTT Lua helpers:** Cut combined index planning RTTs by **81%**.
-- **Lock-free entity registry:** Copy-On-Write snapshot (**31.6× faster**, **-91% heap**).
-- **Decoded-only L1 near cache:** **3× more immutable entries** in the same byte budget (**+22% throughput**).
-
-### Changed
-- **Faster codecs, SQL batching & Spring/Spool tuning:** Zero-CAS binary codecs (**+18–21% faster**), batched PostgreSQL/SQL Server/Oracle flushers & multi-tenant guards (**-94% SQL RTTs**), pipelined write-behind acks, lock-free Spring Cache L1, binary `SnapshotSpool` (**2× faster**, **-83% heap**), and redundant `count()` skips (**-50%**).
-
-### Fixed
-- Fixed null-field `BINARY_V2` projection decoding, write-behind compaction guard ordering, and SQL Server probe sizing.
-
-### Upgrade Notes
-- Drop-in upgrade from `0.19.0`–`0.19.3`; `libraryVersion` advances to `"0.19.4"` automatically without `FUNCTION FLUSH`.
+- **Registry, L1 & Codecs:** Lock-free Copy-On-Write registry (**31.6×**, **-91% heap**), **3× denser** decoded-only L1, and zero-CAS binary codecs (**+18–21%**).
+- **Query & SQL Batching:** Request-scoped planning cache (**-81%** RTTs), direct `ResultSet` decoding (**+56%**, **-76% heap**), and batched multi-tenant/SQL flushers (**-94%** SQL RTTs).
+- **Spring, Spool & Fixes:** Lock-free Spring Cache L1, binary DEFLATE `SnapshotSpool` (**2×**, **-83% heap**), and null-field projection fix.
 
 ---
 
 ## [0.19.3] - 2026-11-28
 
-Maintenance release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.3.md) · [TR Notlar](tr/docs/releases/v0.19.3.md)).
+Maintenance release preserving custom Jedis `eval` interception with `EVALSHA` and literal `~E1:` headers on `@CacheEncrypted` payloads. ([EN](docs/releases/v0.19.3.md) · [TR](tr/docs/releases/v0.19.3.md))
 
-### Fixed
-- **Custom Jedis subclass `eval` interception (`RedisScriptCache`):** Scoped automatic `EVALSHA` execution to exact `JedisPooled` and `JedisCluster` instances so custom client subclasses overriding `eval(...)` are never bypassed after server script caching.
-- **`@CacheEncrypted` resident envelope visibility (`CacheEntityProcessor`):** Retained single-pass pooled `AES/GCM` encryption in `encodeWrite` while preserving literal `~E1:<keyId>:` envelope prefixes on Redis payloads for online key-rotation scanners and security checks.
-
-### Upgrade Notes
-- Drop-in upgrade from `0.19.0` through `0.19.2`. `RedisFunctionsConfig` retains `libraryVersion = "0.19.2"` on `cachedb_v019`.
+- **Jedis Subclass Interception:** Restricts automatic `EVALSHA` dispatch to exact `JedisPooled`/`JedisCluster` instances so custom subclasses overriding `eval(...)` are never bypassed.
+- **Encrypted Envelope Framing:** Keeps visible `~E1:<keyId>:` field headers on single-pass `@CacheEncrypted` Redis payloads for online key rotation and audits.
 
 ---
 
 ## [0.19.2] - 2026-11-28
 
-Performance and memory efficiency release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.2.md) · [TR Notlar](tr/docs/releases/v0.19.2.md)).
+Compact `BINARY_V2` wire codecs, zero-alloc column switches, lock-free L1/telemetry, pooled compression/crypto, and `EVALSHA` caching. ([EN](docs/releases/v0.19.2.md) · [TR](tr/docs/releases/v0.19.2.md))
 
-### Added
-- **Compact `BINARY_V2` wire protocol (`BinaryPayloadCodec`):** Compile-time generated binary codecs (`~B2:` CompactStrings-safe envelopes and raw `byte[]`) for entities and `@CacheProjectionRecord` models with transparent fallback decoding for existing `V1` payloads.
-- **Direct generated column access (`entityColumnValue`):** Zero-allocation O(1) column lookup across sorting, filtering, and keyset cursor extraction without per-row `Map` materialization.
-- **Redis `EVALSHA` digest cache (`RedisScriptCache`):** Reflection-free SHA-1 Lua script caching across `JedisPooled` and `JedisCluster` with automatic `NOSCRIPT` and ACL fallback to `EVAL`.
-
-### Changed
-- **Lock-free L1 near cache & telemetry:** Replaced monitor-synchronized L1 hit lookups in `RedisNearCacheCoordinator.Store` with lock-free `ConcurrentHashMap` reads, entry-local saturating counters, and lazy CLOCK/W-TinyLFU eviction; upgraded `StoragePerformanceCollector` to `LongAdder` and `VarHandle` ring buffers.
-- **Pooled compression, single-pass field encryption & lightweight JSON encoding:** Added virtual-thread-safe `Deflater`/`Inflater` pools with binary DEFLATE framing (`PayloadCompressionCodec`), pooled `AES/GCM` + `HmacSHA256` engines with single-pass `@CacheEncrypted` write encoding (`JcaFieldEncryption`), and lightweight `BoundedStringBuilderWriter` single-DTO `@CacheJsonRecord` encoding.
-- **Batched Redis & JDBC round-trips:** Pipelined `PTTL + HGET` L1 backfills in `findByIds`, lazy single-digest Spring Data `Window<T>` cursors, linear ASCII key validation in `ClusterHashTagKeyStrategy`, batched `WHERE id IN (...)` version checks in `VersionGuardedWriteSupport`, and single-CTE PostgreSQL `JdbcWriteFence` claims with `UNNEST` batch upserts.
-
-### Upgrade Notes
-- Drop-in upgrade from `0.19.0` and `0.19.1`; existing `V1` Redis payloads decode transparently alongside new `BINARY_V2` writes.
-- `RedisFunctionsConfig` advances `libraryVersion` to `"0.19.2"` on `cachedb_v019` so startup performs lease-coordinated `FUNCTION LOAD REPLACE` automatically without `FUNCTION FLUSH`.
+- **`BINARY_V2` & Direct Columns:** Compact `~B2:` codecs cut payload size **60–67%**, heap **84–88%**, and run **7–8.8× faster** (transparent `V1` decode); compile-time `entityColumnValue` switches eliminate row `Map`s.
+- **Lock-Free L1 & Pools:** Lock-free `ConcurrentHashMap` L1 + `LongAdder` telemetry, pooled DEFLATE compression, and single-pass AES-GCM encryption.
+- **Redis & SQL RTTs:** `EVALSHA` script cache, pipelined `findByIds` L1 backfills, lazy Spring Data `Window` cursors, and single-CTE Postgres write fences.
 
 ---
 
 ## [0.19.1] - 2026-11-28
 
-Maintenance release on the Java 21 `0.19.x` line ([EN Notes](docs/releases/v0.19.1.md) · [TR Notlar](tr/docs/releases/v0.19.1.md)).
+Maintenance release fixing Oracle linguistic-locale pagination, OpenJ9/Semeru JDK 21 JFR portability, and `StockDashboard` samples. ([EN](docs/releases/v0.19.1.md) · [TR](tr/docs/releases/v0.19.1.md))
 
-### Added
-- Synchronized `StockDashboard` (`CountFacetReadModel`) sample endpoints (`/api/examples/v019/stock-dashboard`) and Postman requests across the PostgreSQL, SQL Server, and Oracle sample applications.
-
-### Fixed
-- **Oracle binary keyset pagination under linguistic locales:** Wrapped Oracle string keyset `ORDER BY` expressions in `NLSSORT(..., 'NLS_SORT=BINARY')` so pagination tokens match `NLS_COMP=BINARY` predicates and B-tree index order under every client JVM locale (such as `tr_TR`).
-- **Multi-vendor JDK 21 JFR compatibility:** Removed hard compile-time `jdk.jfr` coupling in virtual-thread pinning instrumentation so builds and diagnostics run cleanly across HotSpot, Temurin, GraalVM, and Eclipse OpenJ9 / IBM Semeru JDK 21 distributions.
-- Completed SQL protection migration ordering (`V019` through `V019_7`), `@CacheEncrypted` AAD delimiter documentation, and bilateral English/Turkish documentation navigation links.
-
-### Upgrade Notes
-- Drop-in upgrade from `0.19.0`. Redis Function library identity remains `cachedb_v019` (`0.19.0`), allowing rolling restarts without flushing Redis Functions.
+- **Oracle Binary Pagination Fix:** Wraps string keyset `ORDER BY` clauses in `NLSSORT(..., 'NLS_SORT=BINARY')` so pagination stays accurate under locales like `tr_TR`.
+- **Multi-Vendor JDK 21 & Samples:** Removes hard `jdk.jfr` compile coupling (OpenJ9/Semeru safe) and adds `StockDashboard` read-model samples across all three SQL providers.
 
 ---
 
 ## [0.19.0] - 2026-11-14
 
-Major platform and feature release moving CacheDB to Java 21 LTS ([EN Notes](docs/releases/v0.19.0.md) · [TR Notlar](tr/docs/releases/v0.19.0.md) · [Upgrade Guide](docs/upgrading-to-0.19.md)).
+Java 21 LTS baseline with virtual threads, Async/Reactor APIs, compile-time Spring Data & Spring Cache, server-assisted L1 tracking, and field encryption. ([EN](docs/releases/v0.19.0.md) · [TR](tr/docs/releases/v0.19.0.md))
 
-### Breaking Changes
-- **Java 21+ baseline:** Minimum runtime, bytecode, and annotation-processor target is now **Java 21 LTS** (with Maven `3.9+` for builds). Java 17 applications remain supported on the `0.18.x` line (`0.18.1`).
-
-### Added
-- **Virtual-thread execution:** Lifecycle-managed virtual-thread executors and monitor-free I/O paths designed for JDK 21 carrier threads.
-- **Async & Reactor repositories:** Bounded `CompletableFuture` repository operations and optional cold `Mono`/`Flux` adapters (`cachedb-reactor`) with automatic caller context propagation.
-- **Spring Data & Spring Cache integrations:** Compile-time Spring Data CRUD and derived query repositories (`cachedb-spring-data`) without runtime reflection, plus an opt-in synchronous Spring `@Cacheable` / `@CachePut` / `@CacheEvict` adapter.
-- **Server-assisted L1 invalidation:** RESP2 `CLIENT TRACKING` invalidation support alongside pub/sub compatibility mode for near-cache deployments.
-- **Opt-in Redis point-read coalescing:** Concurrent cache-miss merging for high-concurrency hot keys (`cachedb.redis.read-coalescing.enabled=true`, disabled by default).
-- **Composite range & ordered seek indexes:** Multi-column equality prefixes combined with `sortBy`, range bounds, and keyset seek pagination.
-- **COUNT / FACET read models & tenant Lua aggregations:** Dedicated `CountFacetReadModel` with leased background refresh and `FRESH`/`STALE`/`MISSING` inspection, plus atomic tenant-verified scalar and facet evaluation.
-- **Field-level encryption, retention & tenant purge:** Authenticated `@CacheEncrypted` field codecs (with optional blind equality indexes), resident-set retention policies, and entity-scoped tenant generation/purge workflows.
-- **Low-cardinality observability:** Dependency-free observation hooks in core with optional Micrometer Observation and OpenTelemetry tracing adapters.
-
-### Upgrade Notes
-- Align `cachedb-bom`, `cachedb-processor`, your SQL provider starter, and optional modules at `0.19.0`, and recompile generated bindings on JDK 21.
-- New runtime options use `CacheRuntimeOptions.builder()`; Redis Functions deploy side-by-side under `cachedb_v019` without requiring `FUNCTION FLUSH`.
+- **Java 21, Async & Reactor:** Virtual-thread executors, monitor-free I/O, bounded `CompletableFuture` APIs, and cold `Mono`/`Flux` adapters (`cachedb-reactor`).
+- **Spring Data & Spring Cache:** Zero-proxy compile-time Spring Data repositories (`cachedb-spring-data`) and Redis/L1-backed `@Cacheable`/`@CachePut`/`@CacheEvict`.
+- **Tracking, Coalescing & Seek:** RESP2 `CLIENT TRACKING` L1 invalidation, opt-in point-read coalescing, composite range/seek indexes, and `CountFacetReadModel`.
+- **Security & Observability:** `@CacheEncrypted` field codecs, resident retention policies, tenant purge, and Micrometer/OpenTelemetry observation hooks.
 
 ---
 
 ## [0.18.1] - 2026-10-27
 
-Maintenance and hardening release for the Java 17 `0.18.x` line ([EN Notes](docs/releases/v0.18.1.md) · [TR Notlar](tr/docs/releases/v0.18.1.md)).
+Java 17 maintenance release hardening composite-index migrations, Cluster causal bulk reads, and soft-TTL near-cache refreshes. ([EN](docs/releases/v0.18.1.md) · [TR](tr/docs/releases/v0.18.1.md))
 
-### Added
-- Composite-index schema signatures reporting `VERIFIED`, `PENDING_REBUILD`, or `NONE`, automatically falling back to single-column indexes until `rebuildIndexes` completes.
-- Planning telemetry counters (`reorderedBatches`, `reorderedOperations`, `reorderSkippedMixedOptIn`) for opt-in independent JDBC write regrouping.
-- Bounded `Runnable`, `Callable`, and `Supplier` context wrappers for propagating tenant and causal read tokens across background tasks.
-
-### Fixed
-- Grouped causal bulk reads by Redis Cluster hash slot and verified minimum entity versions before decoding split payloads.
-- Consolidated soft-TTL near-cache refresh into a lazy, bounded per-runtime coordinator with deterministic shutdown.
+- **Safe Composite-Index Rollouts:** Tracks index signatures and falls back to single-column indexes until `rebuildIndexes` finishes.
+- **Cluster Causal Reads & Telemetry:** Groups causal bulk reads by Cluster hash slot and adds JDBC write-regrouping counters.
+- **Bounded Soft-TTL Refresh:** Consolidates soft-TTL background refreshes into a lazy, deterministically closed per-runtime pool.
 
 ---
 
 ## [0.18.0] - 2026-10-27
 
-Near-cache enhancements, causal read tokens, facets, and composite exact indexes ([EN Notes](docs/releases/v0.18.0.md) · [TR Notlar](tr/docs/releases/v0.18.0.md)).
+Adds bulk & soft-TTL L1 near cache, causal read tokens, scalar aggregations, declarative facets, and composite exact indexes. ([EN](docs/releases/v0.18.0.md) · [TR](tr/docs/releases/v0.18.0.md))
 
-### Added
-- **Bulk & soft-TTL L1 near cache:** Deduplicated bulk L1 miss fetching that preserves caller ordering, optional stale-while-revalidate soft TTL, and scan-resistant frequency admission.
-- **Causal read tokens:** Per-entity minimum Redis version tokens ensuring read-your-writes consistency without falling back to stale SQL rows.
-- **Declarative facets & scalar aggregations:** Indexed `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` (with exact `BigDecimal` precision) and grouped `@CacheFacet` queries over active Redis sets.
-- **Composite exact indexes:** Compile-time generated multi-column equality indexes for selective hot-path filtering.
-- **Tenant-scoped batch, partition & projection reads:** Ownership preflight checks on atomic batches and tenant filtering prior to pagination.
-- **Opt-in independent JDBC write compaction:** `independentWriteReordering = true` on `@CacheEntity` to batch non-adjacent SQL statements for order-independent tables.
+- **Bulk & Soft-TTL L1:** Deduplicated bulk L1 misses, async `stale-while-revalidate` refreshes, and scan-resistant admission.
+- **Causal Reads & Facets:** Minimum-version read-your-writes tokens, indexed `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` (`BigDecimal`), and `@CacheFacet` counts.
+- **Composite Indexes & Tenant Batches:** Compile-time multi-column equality indexes, tenant-verified atomic batches, and opt-in JDBC write compaction.
 
 ---
 
 ## [0.17.0] - 2026-10-26
 
-Declarative deltas, tenant scopes, local watchers, and payload schema evolution ([EN Notes](docs/releases/v0.17.0.md) · [TR Notlar](tr/docs/releases/v0.17.0.md)).
+Adds `@CacheDelta` numeric updates, `@CacheAggregate`, `@CacheTenantId` isolation, `@CacheWatcher`, `@CacheSchemaVersion`, and DEFLATE compression. ([EN](docs/releases/v0.17.0.md) · [TR](tr/docs/releases/v0.17.0.md))
 
-### Added
-- **Declarative numeric deltas & aggregates:** `@CacheDelta` for optimistic atomic numeric adjustments without floating-point drift, and `@CacheAggregate` / derived `countBy...` methods.
-- **Declarative tenant isolation:** `@CacheTenantId` and `CacheTenantContext` enforcing tenant ownership across reads, queries, and atomic writes.
-- **Local predicate watchers:** `registerWatcher` and `@CacheWatcher` callbacks for observing local repository state transitions.
-- **Schema upcasting & payload compression:** `@CacheSchemaVersion` with `CachePayloadUpcaster` for zero-downtime payload evolution, plus optional DEFLATE threshold compression for entities and snapshot spools.
-- **Grouped JDBC PATCH batching & access-ordered L1:** Batched consecutive `PATCH` statements across PostgreSQL, SQL Server, and Oracle, and access-ordered L1 eviction with zero-copy sharing for immutable records.
+- **Deltas & Aggregations:** Exact integer/`BigDecimal` `@CacheDelta` updates and indexed `@CacheAggregate` queries over hot Redis sets.
+- **Tenants & Watchers:** `@CacheTenantId` + `CacheTenantContext` scope enforcement and non-blocking local `@CacheWatcher` predicate listeners.
+- **Schema Upcasting, Compression & Batching:** `@CacheSchemaVersion` upcasters, opt-in DEFLATE payload compression, and grouped JDBC `PATCH` batching.
 
 ---
 
 ## [0.16.0] - 2026-10-26
 
-Partial updates, units of work, bounded L1 near cache, and typed column metamodels ([EN Notes](docs/releases/v0.16.0.md) · [TR Notlar](tr/docs/releases/v0.16.0.md)).
+Adds `@CachePatch` partial updates, `@CacheTransactional`, opt-in bounded L1 near cache, typed `Columns` metamodel, and Micrometer timers. ([EN](docs/releases/v0.16.0.md) · [TR](tr/docs/releases/v0.16.0.md))
 
-### Added
-- **Compile-time `@CachePatch`:** Delta-only Redis updates and fenced SQL `UPDATE` statements across PostgreSQL, SQL Server, and Oracle.
-- **Atomic units of work:** Programmatic transactions and Spring `@CacheTransactional` support with post-commit durability receipts.
-- **Opt-in bounded L1 near cache:** Segmented in-memory L1 cache with TTL, entry/byte limits, cross-node pub/sub invalidation, and disconnect safety.
-- **Typed `Columns` metamodel & single-flight source loads:** Generated `Binding.Columns` references, bounded local single-flight deduplication for cold reads, debounced access tracking, and snapshot dirty-root notifications.
-- **Observability:** Trace context propagation across write-behind streams and distributed jobs, plus Micrometer Redis/SQL timers.
+- **Partial Updates & Transactions:** Compile-time `@CachePatch` delta SQL `UPDATE`s and `@CacheTransactional` atomic units of work with durability receipts.
+- **Bounded L1 Near Cache:** Opt-in segmented L1 cache with TTL/entry/byte caps, pub/sub invalidation, and disconnect fallback.
+- **Metamodel & Controls:** Generated `Columns` metamodel, single-flight cold loads, debounced touches, trace propagation, and Micrometer timers.
 
 ---
 
 ## [0.15.1] - 2026-10-24
 
-Database-aware column limits and wide-entity code generation ([EN Notes](docs/releases/v0.15.1.md) · [TR Notlar](tr/docs/releases/v0.15.1.md)).
+Adds database-aware SQL column-count validation and raises wide-entity code generation up to `4,096` fields. ([EN](docs/releases/v0.15.1.md) · [TR](tr/docs/releases/v0.15.1.md))
 
-### Added
-- Provider-aware JDBC column-count validation (defaulting to `1000` for Oracle, `1024` for SQL Server, and `1600` for PostgreSQL) across schema bootstrap, DDL export, migration planning, and write-behind.
-- Chunked code generation supporting wide mutable entities up to `4,096` persisted fields without exceeding JVM method-size limits, plus compile-time diagnostics for oversized Java record constructors.
+- **Database Column Limits:** Validates table column counts against connected JDBC limits (Oracle `1,000`, MSSQL `1,024`, Postgres `1,600`).
+- **Wide Entities (4,096 Fields):** Chunked generated codecs handle up to `4,096` fields cleanly without JVM bytecode limits, with faster single-query metadata inspection.
 
 ---
 
 ## [0.15.0] - 2026-10-24
 
-Direct payload codecs, `@CacheSeek` pagination, method-level job handlers, and content-reusing snapshots ([EN Notes](docs/releases/v0.15.0.md) · [TR Notlar](tr/docs/releases/v0.15.0.md)).
+Introduces direct length-prefixed codecs, `@CacheSeek` keyset pagination, `@CacheJobHandler`, and content-reusing snapshot refreshes. ([EN](docs/releases/v0.15.0.md) · [TR](tr/docs/releases/v0.15.0.md))
 
-### Added
-- Direct length-prefixed entity/projection codecs and shared immutable generated metadata maps.
-- `@CacheSeek` for compile-time validated multi-column keyset pagination and `@CacheJobHandler` for reflection-free distributed job methods.
-- Streaming SHA-256 snapshot spooling that skips re-uploading unchanged root payloads, plus inclusive snapshot score ranges and bounded dirty-root claims.
-- Automatic publisher-only configuration for `CLIENT_ONLY` nodes and coalesced conditional PostgreSQL write fences for `LATEST_STATE` entities.
-
-### Fixed
-- Kept non-web `WORKER_ONLY` Spring Boot processes alive automatically when running without an embedded HTTP server.
+- **Direct Codecs & Diff Indexes:** Zero-intermediate-`Map` codecs with unchanged wire format, diff-only secondary index updates, and pipelined access touches.
+- **`@CacheSeek` & `@CacheJobHandler`:** Compile-time multi-column keyset pagination and reflection-free distributed job method handlers.
+- **Content-Reusing Snapshots & Workers:** SHA-256 snapshot payload reuse, coalesced Postgres `LATEST_STATE` upserts, and non-web `WORKER_ONLY` keep-alive.
 
 ---
 
 ## [0.14.0] - 2026-10-21
 
-Typed snapshot repositories, Jackson-free JSON codecs, runtime roles, and durable SQL write fences ([EN Notes](docs/releases/v0.14.0.md) · [TR Notlar](tr/docs/releases/v0.14.0.md)).
+Adds typed `SnapshotRepository`, Jackson-free `@CacheJsonRecord` codecs, `CLIENT_ONLY`/`WORKER_ONLY` roles, `cachedb_write_fence`, and in-memory testing. ([EN](docs/releases/v0.14.0.md) · [TR](tr/docs/releases/v0.14.0.md))
 
-### Added
-- **Typed `SnapshotRepository` & `cachedb-json`:** State-aware typed snapshot reads, partition-local cursor revisions, and opt-in `@CacheJsonRecord` compile-time streaming JSON codecs with zero Jackson reflection.
-- **Client / worker runtime roles:** `FULL`, `CLIENT_ONLY`, and `WORKER_ONLY` deployment modes to separate stateless API pods from SQL write-behind and snapshot workers.
-- **Durable SQL write fences (`cachedb_write_fence`):** Persistent entity and tombstone version tracking across PostgreSQL, SQL Server, and Oracle to prevent stale out-of-order upserts from resurrecting deleted rows.
-- **Namespace-sharded Redis Cluster streams & in-memory test kit:** Slot-local write-behind streams, automatic single-retry Redis Function recovery, and infrastructure-free `InMemoryCacheRepository` fixtures.
+- **Typed Snapshots & Jackson-Free JSON:** `SnapshotRepository` with partition revisions and opt-in zero-reflection `@CacheJsonRecord` (`cachedb-json`).
+- **Roles & Durable Write Fences:** Split `CLIENT_ONLY`/`WORKER_ONLY` runtimes and SQL `cachedb_write_fence` preventing deleted-row resurrection across restarts.
+- **Cluster Sharding & Test Kit:** Namespace-sharded Cluster streams, self-healing Redis Functions, and Docker-free `InMemoryCacheRepository`.
 
 ---
 
 ## [0.13.0] - 2026-10-14
 
-Parameterized snapshot predicates, indexed snapshot pagination, atomic write batches, and Redis Cluster adapters ([EN Notes](docs/releases/v0.13.0.md) · [TR Notlar](tr/docs/releases/v0.13.0.md)).
+Expands `@CacheSourceRecord` types, indexed snapshot pagination, atomic `CacheWriteBatch` SQL flushes, pooled sequences, and Redis Cluster adapters. ([EN](docs/releases/v0.13.0.md) · [TR](tr/docs/releases/v0.13.0.md))
 
-### Added
-- Extended `@CacheSourceRecord` scalar support (`OffsetDateTime`, `LocalTime`, `BigInteger`, `Float`, `Short`, `Byte`, enums) and bidirectional `Long`/`UUID` snapshot relations.
-- Parameterized comparison, range, null, and `IN` snapshot predicates, plus indexed `CursorPage` pagination and selected-root snapshot refresh.
-- `CacheWriteBatch` for single-envelope Redis acceptance and single-transaction SQL flushing, partitioned outbox consumers, pooled SQL sequence allocators, and Redis Cluster client adapters.
-
-### Changed
-- Nullable SQL `BOOLEAN` columns mapped to primitive `boolean` now fail fast instead of coercing `NULL` to `false` (use boxed `Boolean`).
-- `hotEntityLimit = 0` now explicitly disables hot admission; use `-1` for unbounded count (`1,000` remains the default).
+- **Snapshot Types & Pagination:** Added `OffsetDateTime`/`LocalTime`/`BigInteger`/`enum` decoding, parameterized predicates, and indexed `CursorPage` snapshot pagination.
+- **Atomic Batches & Outbox:** Single-transaction `CacheWriteBatch` SQL flushes across Postgres/MSSQL/Oracle and partitioned outbox consumers.
+- **Sequences & Redis Cluster:** Pooled SQL sequence allocators and first-class Redis Cluster client adapters with same-slot atomic scopes.
 
 ---
 
 ## [0.12.0] - 2026-09-11
 
-Compile-time snapshot source decoders and declarative relation builders ([EN Notes](docs/releases/v0.12.0.md) · [TR Notlar](tr/docs/releases/v0.12.0.md)).
+Adds compile-time `@CacheSourceRecord` decoders, generated `SOURCE` descriptors, parameterized `SnapshotPredicate`, and `SnapshotRelation` builders. ([EN](docs/releases/v0.12.0.md) · [TR](tr/docs/releases/v0.12.0.md))
 
-### Added
-- Generated entity `SOURCE` constants and `@CacheSourceRecord` constructor decoders for boilerplate-free snapshot SQL reading.
-- Parameterized `SnapshotPredicate` (`EQ`, `AND`, `OR`, nested `IN`) and directional `SnapshotRelation` helpers for one-pass sorted child lists and membership sets.
+- **`@CacheSourceRecord` & `SOURCE`:** Compile-time SQL row decoders directly into Java records with zero `RowMapper` boilerplate.
+- **Predicates & Relations:** Bound `EQ`/`AND`/`OR`/`IN` `SnapshotPredicate` filters and directional `SnapshotRelation` builders across all three SQL providers.
 
 ---
 
 ## [0.11.0] - 2026-09-10
 
-First-class Oracle Database provider and declarative `SnapshotPlan` engine ([EN Notes](docs/releases/v0.11.0.md) · [TR Notlar](tr/docs/releases/v0.11.0.md)).
+Adds first-class Oracle Database (`19c+`) support, the declarative `SnapshotPlan` catalog engine, and provider-aware `JdbcSchemaDialect`. ([EN](docs/releases/v0.11.0.md) · [TR](tr/docs/releases/v0.11.0.md))
 
-### Added
-- **Oracle Database support:** `cachedb-storage-oracle` and `cachedb-spring-boot-starter-oracle` (`ojdbc17`), featuring version-guarded batched `MERGE`, guarded deletes, `900`-element `IN` chunking, outbox checkpointing, migration discovery, and a runnable Oracle sample project.
-- **Declarative `SnapshotPlan`:** Framework-managed snapshot spooling, renewable Redis leases, bounded batch publication, and atomic generation switching across PostgreSQL, SQL Server, and Oracle.
-- Provider-specific `JdbcSchemaDialect` DDL generation and fail-fast startup schema validation.
+- **Oracle Provider:** Added `cachedb-storage-oracle` & `cachedb-spring-boot-starter-oracle` (`ojdbc17`) with version-guarded `MERGE`, outbox checkpoints, and a runnable Oracle sample.
+- **Declarative `SnapshotPlan`:** Scheduled/manual catalog refreshes with disk spooling, renewable Redis leases, and atomic generation cutover.
+- **Schema Dialects & Fail-Fast:** Unified `JdbcSchemaDialect` across Postgres/MSSQL/Oracle/H2 with fail-fast DDL mismatch startup checks.
 
 ---
 
 ## [0.10.1] - 2026-08-13
 
-Anonymous Maven repository alignment across standalone and embedded samples ([EN Notes](docs/releases/v0.10.1.md) · [TR Notlar](tr/docs/releases/v0.10.1.md)).
+Distribution patch aligning all embedded and standalone sample projects on the token-free public Maven repository. ([EN](docs/releases/v0.10.1.md) · [TR](tr/docs/releases/v0.10.1.md))
 
-### Fixed
-- Aligned embedded and standalone sample POMs on the token-free public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) without requiring GitHub Packages credentials.
-- Updated version references across OpenRewrite migration recipes, starter docs, and runnable samples to `0.10.1`.
+- **Anonymous Maven Alignment:** Updated PostgreSQL and SQL Server sample POMs and guides to resolve `0.10.1` from `https://esasmer-dou.github.io/cache-database/maven2` without a GitHub token.
 
 ---
 
 ## [0.10.0] - 2026-08-13
 
-Anonymous public Maven repository, batched SQL Server upserts, and compile-ready migration scaffolds ([EN Notes](docs/releases/v0.10.0.md) · [TR Notlar](tr/docs/releases/v0.10.0.md)).
+Launches the token-free public Maven repository, batched SQL Server upserts, compile-ready migration scaffolds, and `cachedb:certify`. ([EN](docs/releases/v0.10.0.md) · [TR](tr/docs/releases/v0.10.0.md))
 
-### Added
-- Token-free public Maven2 repository hosting BOM, binary, source, and Javadoc JARs with SHA-256 checksums.
-- Compile-ready Migration Planner scaffolds emitting `@CacheProjectionRecord`, `@CacheProjectionDefinition`, and `PartitionedRelationBatchLoader`, plus `UUID` and `java.time` codecs.
-- `cachedb-maven-plugin:certify` goal for verifying route coverage, parity, and memory budgets prior to production cutover.
-
-### Changed
-- Optimized SQL Server write-behind upserts to execute as a batched `UPDATE`, a single locked multi-row version check, and a batched `INSERT`.
+- **Public Maven2 Repository:** Published BOM, binary, sources, Javadoc, and SHA-256 checksums to `https://esasmer-dou.github.io/cache-database/maven2`.
+- **Batched MSSQL & Scaffolds:** Batched SQL Server `UPDATE`/probe/`INSERT` flushes and compile-ready Migration Planner projection scaffolds.
+- **Scalar Codecs & `cachedb:certify`:** Built-in `UUID`/`java.time` codecs and Maven verification goal `cachedb:certify`.
 
 ---
 
 ## [0.9.0] - 2026-08-13
 
-Compile-time parameter inference, direct `CursorPage<T>` repository methods, and typed route references ([EN Notes](docs/releases/v0.9.0.md) · [TR Notlar](tr/docs/releases/v0.9.0.md)).
+Adds compile-time parameter inference, direct `CursorPage<T>` methods, generated `*CacheDbRoutes` constants, and single-write durability helpers. ([EN](docs/releases/v0.9.0.md) · [TR](tr/docs/releases/v0.9.0.md))
 
-### Added
-- Generated `*CacheDbRoutes` companions exposing typed `RepositoryRouteRef` constants for warm plans, coverage checks, and integration tests.
-- Direct `CursorPage<T>` return types on strict `HOT` and bounded `SOURCE` repository methods, plus `CursorPage.map(...)` and timeout-bounded `saveDurably` / `deleteDurably` / `updateHotDurably` helpers.
-- Low-cardinality Actuator and Micrometer route-capacity gauges.
-
-### Changed
-- Annotation processor automatically infers unambiguous predicate, `WindowRequest`, limit, ID, and warm-target method parameters at compile time.
+- **Parameter Inference & `CursorPage<T>`:** Infers repository method parameters by name at compile time and supports returning `CursorPage<T>` directly.
+- **Route Constants & Durability Helpers:** Generates immutable `*CacheDbRoutes` constants and adds `saveDurably`/`deleteDurably`/`updateHotDurably` plus low-cardinality capacity telemetry.
 
 ---
 
 ## [0.8.0] - 2026-08-12
 
-Route-bound keyset cursors, `@CacheRepositoryDefaults`, and durable batch writer ([EN Notes](docs/releases/v0.8.0.md) · [TR Notlar](tr/docs/releases/v0.8.0.md)).
+Adds route-bound `CursorPage<T>` continuation cursors, `@CacheRepositoryDefaults`, `CacheMemoryBudget`, and `CacheDurableBatchWriter`. ([EN](docs/releases/v0.8.0.md) · [TR](tr/docs/releases/v0.8.0.md))
 
-### Added
-- Route-, scope-, and sort-bound keyset continuation cursors with `CursorPage<T>` transport records.
-- `@CacheRepositoryDefaults` and readable `CacheMemoryBudget` constants for centralizing repository limits at compile time.
-- Typed distributed job definitions with structured progress reporting and `CacheDurableBatchWriter` for backpressure-aware bulk imports.
+- **Contract-Bound Cursors:** `CursorPage<T>` binds continuation tokens to route, scope, and sort order so cross-route cursor reuse is rejected.
+- **Defaults, Inventory & Batch Writer:** Adds `@CacheRepositoryDefaults`, `CacheMemoryBudget`, reflection-free route inventory, typed distributed job progress, and `CacheDurableBatchWriter`.
 
 ---
 
 ## [0.7.1] - 2026-08-10
 
-Maven plugin repository resolution fix for clean consumer environments ([EN Notes](docs/releases/v0.7.1.md) · [TR Notlar](tr/docs/releases/v0.7.1.md)).
+Build patch enabling clean remote resolution of `cachedb-maven-plugin:doctor` in consumer and sample POMs. ([EN](docs/releases/v0.7.1.md) · [TR](tr/docs/releases/v0.7.1.md))
 
-### Fixed
-- Added `<pluginRepositories>` configuration to sample POMs and onboarding guides so `cachedb-maven-plugin:doctor` resolves cleanly without a local source build.
+- **Plugin Repository Resolution:** Added `<pluginRepositories>` alongside `<repositories>` in samples and guides so `0.7.1` builds without a local framework install.
 
 ---
 
 ## [0.7.0] - 2026-08-10
 
-Declarative `@CacheRepository` interfaces, provider starters, BOM, and Maven doctor plugin ([EN Notes](docs/releases/v0.7.0.md) · [TR Notlar](tr/docs/releases/v0.7.0.md)).
+Introduces declarative `@CacheRepository` generation, dedicated Postgres/MSSQL starters, `cachedb-bom`, `cachedb-test`, and `cachedb-maven-plugin`. ([EN](docs/releases/v0.7.0.md) · [TR](tr/docs/releases/v0.7.0.md))
 
-### Added
-- Compile-time generated `@CacheRepository` implementations covering `HOT` windows, bounded `SOURCE` queries, projections, keyset pagination, optimistic `updateHot`, and Redis ID allocation.
-- Dedicated `cachedb-spring-boot-starter-postgres` and `cachedb-spring-boot-starter-mssql` starters, `cachedb-bom`, `cachedb-test`, `cachedb-maven-plugin:doctor`, and OpenRewrite migration recipes.
+- **Declarative `@CacheRepository`:** Compile-time `HOT`/`SOURCE` routes, verified `HotWindow` coverage, optimistic `updateHot`, and reflection-free `@CacheScheduledWarm`.
+- **Modular Packaging & Tooling:** Published `cachedb-bom`, dedicated Postgres/MSSQL/Admin starters, `cachedb-test`, `cachedb-maven-plugin:doctor`, and OpenRewrite recipes.
 
 ---
 
 ## [0.6.0] - 2026-08-01
 
-Declarative `@CacheDomain`, generated relations & projections, write receipts, and distributed stream jobs ([EN Notes](docs/releases/v0.6.0.md) · [TR Notlar](tr/docs/releases/v0.6.0.md)).
+Adds `@CacheDomain`, generated `@CacheRelation` & `@CacheProjectionRecord`, `WriteReceipt` durability tracking, Redis Stream jobs, and Actuator health. ([EN](docs/releases/v0.6.0.md) · [TR](tr/docs/releases/v0.6.0.md))
 
-### Added
-- `@CacheDomain(spring = true)`, `@CacheRelation`, `@CachePartitionedIndex`, `@CacheProjectionRecord`, and `@CacheRoute` annotations for zero-reflection compile-time wiring.
-- `WriteReceipt` and `WriteDependency` tracking to distinguish immediate Redis acceptance from asynchronous SQL durability.
-- Failover-safe Redis Stream distributed jobs (`CacheDistributedJobHandler`) and Spring Boot Actuator health indicators for Redis, SQL, write-behind backlog, and dead-letter state.
+- **Declarative Domain & Projections:** Added `@CacheDomain`, `@CacheRelation`, `@CachePartitionedIndex`, `@CacheProjectionRecord`, and `@CacheRoute`.
+- **Durability, Jobs & Health:** Added `WriteReceipt` / `WriteDependency` tracking, failover-safe Redis Stream `CacheDistributedJobHandler`, and Actuator health indicators.
 
 ---
 
 ## [0.5.0] - 2026-07-17
 
-Scheduled multi-pod cache warming and incremental hot-set reconciliation ([EN Notes](docs/releases/v0.5.0.md) · [TR Notlar](tr/docs/releases/v0.5.0.md)).
+Adds multi-pod lease-coordinated `@CacheScheduledWarm` jobs and incremental cursor-based hot-set reconciliation. ([EN](docs/releases/v0.5.0.md) · [TR](tr/docs/releases/v0.5.0.md))
 
-### Added
-- `@CacheScheduledWarm` supporting cron, fixed-delay, and fixed-rate warm schedules coordinated across pods via renewable Redis leases.
-- Cursor-based active-set reconciliation that evicts expired or out-of-policy Redis entries without generating SQL deletes or write-behind mutations.
+- **Coordinated `@CacheScheduledWarm`:** Runs cron/fixed-delay warm plans under a heartbeat-renewed Redis leader lease with follower waiter bounds and failover.
+- **Hot-Set Reconciliation:** Incrementally evicts stale Redis entities/indexes via cursor scans without emitting SQL deletes, with full telemetry counters.
 
 ---
 
 ## [0.4.1] - 2026-07-15
 
-Spring Boot auto-configuration backward-compatibility overload ([EN Notes](docs/releases/v0.4.1.md) · [TR Notlar](tr/docs/releases/v0.4.1.md)).
+Compatibility patch restoring the pre-`0.4.0` Spring Boot auto-configuration `cacheDatabase(...)` factory overload. ([EN](docs/releases/v0.4.1.md) · [TR](tr/docs/releases/v0.4.1.md))
 
-### Fixed
-- Restored the pre-`0.4.0` `cacheDatabase(...)` auto-configuration factory method overload for seamless minor-version upgrades.
+- **API Compatibility:** Restored the delegating `cacheDatabase(...)` auto-configuration factory method so `0.3.x` callers upgrade cleanly.
 
 ---
 
 ## [0.4.0] - 2026-07-15
 
-Generated package-level `Scope`, YAML policy catalogs, and typed `ProjectionSchema` ([EN Notes](docs/releases/v0.4.0.md) · [TR Notlar](tr/docs/releases/v0.4.0.md)).
+Introduces package-level `GeneratedCacheModule.Scope`, YAML `CachePolicyCatalog`, unified `ProjectionSchema`, and incremental admin `SCAN` telemetry. ([EN](docs/releases/v0.4.0.md) · [TR](tr/docs/releases/v0.4.0.md))
 
-### Added
-- Package-level `GeneratedCacheModule.Scope` with lazy, thread-safe entity scope initialization.
-- YAML-configurable `CachePolicyCatalog`, unified `ProjectionSchema` codecs, and dry-run / projection-only / full warm modes.
-
-### Fixed
-- Replaced full startup Redis keyspace scans in admin telemetry with bounded incremental `SCAN` sampling.
+- **Domain Scope & Policies:** Package-level `GeneratedCacheModule.Scope` facade, YAML-validated `CachePolicyCatalog`, and unified `ProjectionSchema`.
+- **Warm & Telemetry:** Typed dry-run/projection/full warm modes, two-phase JDBC registration, and incremental `SCAN` admin keyspace telemetry.
 
 ---
 
 ## [0.3.2] - 2026-07-14
 
-`BigDecimal` codec support and bounded relation/warm REST sample patterns ([EN Notes](docs/releases/v0.3.2.md) · [TR Notlar](tr/docs/releases/v0.3.2.md)).
+Adds exact `BigDecimal` codec/JDBC write-behind support and batched relation + async warm REST sample patterns. ([EN](docs/releases/v0.3.2.md) · [TR](tr/docs/releases/v0.3.2.md))
 
-### Added
-- Exact `BigDecimal` serialization in generated entity codecs and JDBC write-behind binders.
-- Batched `IN (...)` relation loading, asynchronous warm queues with HTTP `429` backpressure, and `202 Accepted` command patterns in the PostgreSQL and SQL Server samples.
+- **Exact `BigDecimal`:** Preserves arbitrary-precision decimals across generated entity codecs and JDBC write-behind binders.
+- **Sample Hardening:** Added batched `IN (...)` child loaders, bounded async warm queues (`429` backpressure), and `202 Accepted` write flows.
 
 ---
 
 ## [0.3.1] - 2026-07-14
 
-Idempotent stale-version handling in SQL write-behind flushers ([EN Notes](docs/releases/v0.3.1.md) · [TR Notlar](tr/docs/releases/v0.3.1.md)).
+Makes stale out-of-order SQL write-behind `UPSERT`/`DELETE` commands idempotent no-ops when SQL already holds an equal or newer version. ([EN](docs/releases/v0.3.1.md) · [TR](tr/docs/releases/v0.3.1.md))
 
-### Fixed
-- Treated already persisted equal-or-newer SQL row versions as idempotent no-ops during `UPSERT` and `DELETE` flushing, eliminating spurious retries under concurrent SQL Server writes.
+- **Idempotent Stale Writes:** Treats `currentVersion >= incomingVersion` `UPSERT`s and newer/missing `DELETE`s as durably satisfied, eliminating unnecessary retry/DLQ pressure on Postgres and MSSQL.
 
 ---
 
 ## [0.3.0] - 2026-07-14
 
-Version-fenced hydration, bounded candidate materialization, and lease-guarded Redis Functions ([EN Notes](docs/releases/v0.3.0.md) · [TR Notlar](tr/docs/releases/v0.3.0.md)).
+Hardens Redis hydration, query candidate bounds, per-tenant admission serialization, and lease-protected Redis Function loading. ([EN](docs/releases/v0.3.0.md) · [TR](tr/docs/releases/v0.3.0.md))
 
-### Added
-- Version-aware JDBC source loaders and atomic compare-and-set Redis hydration preventing stale warm or CDC events from overwriting newer cache state.
-- Statement timeouts, candidate-set materialization caps (`maxMaterializedCandidateIds`), per-tenant admission serialization, and versioned, lease-protected Redis Function deployment.
+- **Version-Fenced Hydration & Guardrails:** Atomic CAS hydration prevents stale overwrites; adds `maxMaterializedCandidateIds`, JDBC timeouts, and opt-in prefix/token indexes.
+- **Tenant Serialization & Redis Functions:** Serializes multi-pod tenant quota checks and adds semantic versioning, SHA-256 hashing, and lease-protected Lua deployment.
 
 ---
 
 ## [0.2.0] - 2026-07-02
 
-JDBC-backed warm plans, controlled read-through tuning, and Java 21 annotation processing ([EN Notes](docs/releases/v0.2.0.md) · [TR Notlar](tr/docs/releases/v0.2.0.md)).
+Adds `registerJdbcBacked(...)`, `CacheWarmPlan`, `ReadThroughConfig`, Java 21 annotation processing, and nullable JDBC binder fixes. ([EN](docs/releases/v0.2.0.md) · [TR](tr/docs/releases/v0.2.0.md))
 
-### Added
-- `registerJdbcBacked(...)`, `CacheWarmPlan`, and `ReadThroughConfig` for warming active routes from existing SQL tables.
-- Java 21 source-level compatibility in the compile-time annotation processor.
-
-### Fixed
-- Preserved nullable SQL columns (such as soft-delete timestamps) in JDBC write-behind binders and prevented duplicate `ORDER BY` tie-breaker columns on SQL Server.
+- **JDBC Warm & Read-Through:** Registers SQL-backed bindings via `registerJdbcBacked(...)`, warms windows with `CacheWarmPlan`, and bounds cold SQL loads with `ReadThroughConfig`.
+- **Java 21 Processor & Fixes:** Supports Java 21 annotation processing, fixes nullable write-behind column NPEs, and deduplicates SQL Server `ORDER BY` tie-breakers.
 
 ---
 
 ## [0.1.0] - 2026-06-14
 
-First stable `0.1.0` framework release ([EN Notes](docs/releases/v0.1.0.md) · [TR Notlar](tr/docs/releases/v0.1.0.md)).
+First stable release promoting the Redis-first engine, compile-time codegen, Migration Planner, and PostgreSQL/SQL Server providers out of beta. ([EN](docs/releases/v0.1.0.md) · [TR](tr/docs/releases/v0.1.0.md))
 
-### Added
-- Promoted core Redis-first entity repositories, compile-time code generation, Migration Planner workflows, multi-pod Redis lease coordination, and the PostgreSQL durable storage provider from public beta to `0.1.0`.
+- **Core Engine & Codegen:** Bounded Redis-first reads, version-fenced async SQL write-behind, zero-reflection compile-time bindings, and ranked projections.
+- **Migration Planner & Providers:** Interactive SQL discovery/scaffolds/parity checks, multi-pod leader leases, default PostgreSQL, and explicit `cachedb-storage-mssql`.
 
 ---
 
 ## [0.1.0-beta.4] - 2026-06-14
 
-Storage-provider SPI and SQL Server (`MSSQL`) provider module ([EN Notes](docs/releases/v0.1.0-beta.4.md) · [TR Notlar](tr/docs/releases/v0.1.0-beta.4.md)).
+Introduces the shared JDBC storage provider SPI (`cachedb-storage-jdbc`) and Microsoft SQL Server (`cachedb-storage-mssql`). ([EN](docs/releases/v0.1.0-beta.4.md) · [TR](tr/docs/releases/v0.1.0-beta.4.md))
 
-### Added
-- Shared `cachedb-storage-jdbc` SPI alongside dedicated `cachedb-storage-postgres` and `cachedb-storage-mssql` modules (`MssqlWriteBehindFlusher`, dialect, failure classifier, and outbox adapter).
+- **Shared JDBC SPI & MSSQL:** Extracted provider-neutral dialect/write-behind/outbox SPI and added `cachedb-storage-mssql` with version-guarded writes and multi-pod checkpoints.
 
 ---
 
 ## [0.1.0-beta.3] - 2026-06-04
 
-Route contracts, payload-level tenant memory budgets, and PostgreSQL outbox polling ([EN Notes](docs/releases/v0.1.0-beta.3.md) · [TR Notlar](tr/docs/releases/v0.1.0-beta.3.md)).
+Adds route-level projection contracts, payload-byte tenant quotas, composite hot policies, and PostgreSQL outbox ingestion. ([EN](docs/releases/v0.1.0-beta.3.md) · [TR](tr/docs/releases/v0.1.0-beta.3.md))
 
-### Added
-- Strict route projection contracts, measured payload-byte tenant memory quotas, composite hot-data admission policies, warm checkpoint/resume, and `PostgresOutboxExternalChangeFeedAdapter`.
+- **Route Contracts & Quotas:** Enforces projection-only routes, combines count/time/state hot policies, and tracks serialized per-tenant payload bytes.
+- **Outbox & Resumable Warm:** Added `PostgresOutboxExternalChangeFeedAdapter` and checkpointed resumable warm plans.
 
 ---
 
 ## [0.1.0-beta.2] - 2026-05-19
 
-Interactive Migration Planner discovery, staging warm, and parity comparison ([EN Notes](docs/releases/v0.1.0-beta.2.md) · [TR Notlar](tr/docs/releases/v0.1.0-beta.2.md)).
+Introduces the interactive Admin UI **Migration Planner** for schema discovery, scaffolding, staging warm, and SQL parity reports. ([EN](docs/releases/v0.1.0-beta.2.md) · [TR](tr/docs/releases/v0.1.0-beta.2.md))
 
-### Added
-- SQL schema discovery, entity/projection code-scaffold generation, dry-run and staging warm execution, side-by-side SQL-vs-CacheDB parity checks, and downloadable cutover readiness reports in Admin UI.
+- **Migration Planner:** Inspects SQL tables/keys, generates starter `@CacheEntity`/projection scaffolds, runs dry-run/staging warms, and compares SQL vs. CacheDB parity.
 
 ---
 
 ## [0.1.0-beta.1] - 2026-04-11
 
-Initial public beta release ([EN Notes](docs/releases/v0.1.0-beta.1.md) · [TR Notlar](tr/docs/releases/v0.1.0-beta.1.md)).
+Initial public beta introducing the Redis-first Java data engine, async SQL write-behind, compile-time bindings, and ranked projections. ([EN](docs/releases/v0.1.0-beta.1.md) · [TR](tr/docs/releases/v0.1.0-beta.1.md))
 
-### Added
-- Core Redis-first read/write engine with asynchronous SQL write-behind, compile-time entity binding generation, ranked and summary projections, Spring Boot starter auto-configuration, and multi-instance Redis consumer coordination.
+- **Initial Beta:** Redis-first reads, async PostgreSQL write-behind, compile-time entity/projection code generation, Spring Boot starter, and multi-pod leader leases.
+
+---
