@@ -4,7 +4,14 @@ import java.io.IOException;
 import java.io.Writer;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Strict token output for generated DTOs. No raw JSON injection, formatter, reflection or registry.
@@ -20,24 +27,37 @@ public final class JsonTokenWriter implements AutoCloseable {
             NAME_COLON = 7;
     private static final String HEX = "0123456789abcdef";
     private final Writer target;
+    private final JsonUtf8Writer utf8Target;
     private final StringBuilder directSink;
     private final int directMaxChars;
     private final JsonCodecLimits limits;
     private int[] scopes;
-    private final char[] numBuf = new char[20];
+    private final char[] numBuf = new char[64];
+    private long utf8Chars;
     private int size = 1;
     private boolean closed;
 
     JsonTokenWriter(Writer target, JsonCodecLimits limits) {
         this.target = Objects.requireNonNull(target, "target");
+        this.utf8Target = null;
         this.directSink = null;
         this.directMaxChars = 0;
         this.limits = Objects.requireNonNull(limits, "limits");
         scopes = new int[Math.min(16, limits.maxDepth() + 1)];
     }
 
+    JsonTokenWriter(JsonUtf8Writer utf8Target, JsonCodecLimits limits) {
+        this.target = null;
+        this.utf8Target = Objects.requireNonNull(utf8Target, "utf8Target");
+        this.directSink = null;
+        this.limits = Objects.requireNonNull(limits, "limits");
+        this.directMaxChars = limits.maxDocumentChars();
+        scopes = new int[Math.min(16, limits.maxDepth() + 1)];
+    }
+
     JsonTokenWriter(StringBuilder directSink, JsonCodecLimits limits) {
         this.target = null;
+        this.utf8Target = null;
         this.directSink = Objects.requireNonNull(directSink, "directSink");
         this.limits = Objects.requireNonNull(limits, "limits");
         this.directMaxChars = limits.maxDocumentChars();
@@ -52,6 +72,7 @@ public final class JsonTokenWriter implements AutoCloseable {
     void reset() {
         size = 1;
         scopes[0] = DOCUMENT;
+        utf8Chars = 0L;
         closed = false;
     }
 
@@ -61,6 +82,12 @@ public final class JsonTokenWriter implements AutoCloseable {
                 throw new IOException("JSON document character budget exceeded");
             }
             directSink.append(c);
+        } else if (utf8Target != null) {
+            if (1 > directMaxChars - utf8Chars) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            utf8Chars++;
+            utf8Target.write(c);
         } else {
             target.write(c);
         }
@@ -72,6 +99,13 @@ public final class JsonTokenWriter implements AutoCloseable {
                 throw new IOException("JSON document character budget exceeded");
             }
             directSink.append(s);
+        } else if (utf8Target != null) {
+            int len = s.length();
+            if (len > directMaxChars - utf8Chars) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            utf8Chars += len;
+            utf8Target.write(s, 0, len);
         } else {
             target.write(s);
         }
@@ -83,6 +117,12 @@ public final class JsonTokenWriter implements AutoCloseable {
                 throw new IOException("JSON document character budget exceeded");
             }
             directSink.append(s, offset, offset + length);
+        } else if (utf8Target != null) {
+            if (length > directMaxChars - utf8Chars) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            utf8Chars += length;
+            utf8Target.write(s, offset, length);
         } else {
             target.write(s, offset, length);
         }
@@ -94,6 +134,12 @@ public final class JsonTokenWriter implements AutoCloseable {
                 throw new IOException("JSON document character budget exceeded");
             }
             directSink.append(data, offset, length);
+        } else if (utf8Target != null) {
+            if (length > directMaxChars - utf8Chars) {
+                throw new IOException("JSON document character budget exceeded");
+            }
+            utf8Chars += length;
+            utf8Target.write(data, offset, length);
         } else {
             target.write(data, offset, length);
         }
@@ -410,9 +456,200 @@ public final class JsonTokenWriter implements AutoCloseable {
         emitChar('"');
     }
 
+    public void value(UUID value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        if (36 > limits.maxDocumentChars()) throw new IOException("JSON string budget exceeded");
+        beforeValue();
+        char[] buf = numBuf;
+        buf[0] = '"';
+        long msb = value.getMostSignificantBits();
+        long lsb = value.getLeastSignificantBits();
+        writeHex(buf, 1, msb >>> 32, 8);
+        buf[9] = '-';
+        writeHex(buf, 10, msb >>> 16, 4);
+        buf[14] = '-';
+        writeHex(buf, 15, msb, 4);
+        buf[19] = '-';
+        writeHex(buf, 20, lsb >>> 48, 4);
+        buf[24] = '-';
+        writeHex(buf, 25, lsb, 12);
+        buf[37] = '"';
+        emitChars(buf, 0, 38);
+    }
+
+    public void value(LocalDate value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        int year = value.getYear();
+        if (year < 0 || year > 9999) {
+            trustedAsciiString(value.toString());
+            return;
+        }
+        if (10 > limits.maxDocumentChars()) throw new IOException("JSON string budget exceeded");
+        beforeValue();
+        char[] buf = numBuf;
+        buf[0] = '"';
+        int p = writeIsoDate(buf, 1, year, value.getMonthValue(), value.getDayOfMonth());
+        buf[p++] = '"';
+        emitChars(buf, 0, p);
+    }
+
+    public void value(LocalTime value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        char[] buf = numBuf;
+        buf[0] = '"';
+        int p = writeIsoTime(buf, 1, value.getHour(), value.getMinute(), value.getSecond(), value.getNano(), false);
+        if (p - 1 > limits.maxDocumentChars()) throw new IOException("JSON string budget exceeded");
+        buf[p++] = '"';
+        beforeValue();
+        emitChars(buf, 0, p);
+    }
+
+    public void value(LocalDateTime value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        int year = value.getYear();
+        if (year < 0 || year > 9999) {
+            trustedAsciiString(value.toString());
+            return;
+        }
+        char[] buf = numBuf;
+        buf[0] = '"';
+        int p = writeIsoDate(buf, 1, year, value.getMonthValue(), value.getDayOfMonth());
+        buf[p++] = 'T';
+        p = writeIsoTime(buf, p, value.getHour(), value.getMinute(), value.getSecond(), value.getNano(), false);
+        if (p - 1 > limits.maxDocumentChars()) throw new IOException("JSON string budget exceeded");
+        buf[p++] = '"';
+        beforeValue();
+        emitChars(buf, 0, p);
+    }
+
+    public void value(Instant value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        long epochSec = value.getEpochSecond();
+        // Fast path covers years 0000..9999 cleanly without Instant.toString() String/StringBuilder allocation.
+        if (epochSec < -62_167_219_200L || epochSec > 253_402_300_799L) {
+            trustedAsciiString(value.toString());
+            return;
+        }
+        LocalDateTime utc = LocalDateTime.ofEpochSecond(epochSec, value.getNano(), ZoneOffset.UTC);
+        char[] buf = numBuf;
+        buf[0] = '"';
+        int p = writeIsoDate(buf, 1, utc.getYear(), utc.getMonthValue(), utc.getDayOfMonth());
+        buf[p++] = 'T';
+        p = writeIsoTime(buf, p, utc.getHour(), utc.getMinute(), utc.getSecond(), utc.getNano(), true);
+        buf[p++] = 'Z';
+        if (p - 1 > limits.maxDocumentChars()) throw new IOException("JSON string budget exceeded");
+        buf[p++] = '"';
+        beforeValue();
+        emitChars(buf, 0, p);
+    }
+
+    public void value(OffsetDateTime value) throws IOException {
+        if (value == null) {
+            nullValue();
+            return;
+        }
+        int year = value.getYear();
+        int totalOffset = value.getOffset().getTotalSeconds();
+        if (year < 0 || year > 9999 || (totalOffset % 60) != 0) {
+            trustedAsciiString(value.toString());
+            return;
+        }
+        char[] buf = numBuf;
+        buf[0] = '"';
+        int p = writeIsoDate(buf, 1, year, value.getMonthValue(), value.getDayOfMonth());
+        buf[p++] = 'T';
+        p = writeIsoTime(buf, p, value.getHour(), value.getMinute(), value.getSecond(), value.getNano(), false);
+        if (totalOffset == 0) {
+            buf[p++] = 'Z';
+        } else {
+            int absMin = Math.abs(totalOffset) / 60;
+            buf[p++] = totalOffset < 0 ? '-' : '+';
+            p = write2Digits(buf, p, absMin / 60);
+            buf[p++] = ':';
+            p = write2Digits(buf, p, absMin % 60);
+        }
+        if (p - 1 > limits.maxDocumentChars()) throw new IOException("JSON string budget exceeded");
+        buf[p++] = '"';
+        beforeValue();
+        emitChars(buf, 0, p);
+    }
+
+    private static void writeHex(char[] buf, int off, long value, int digits) {
+        for (int i = digits - 1; i >= 0; i--) {
+            buf[off + i] = HEX.charAt((int) (value & 0xF));
+            value >>>= 4;
+        }
+    }
+
+    private static int write2Digits(char[] buf, int p, int v) {
+        buf[p] = (char) ('0' + (v / 10));
+        buf[p + 1] = (char) ('0' + (v % 10));
+        return p + 2;
+    }
+
+    private static int writeIsoDate(char[] buf, int p, int year, int month, int day) {
+        buf[p] = (char) ('0' + (year / 1000));
+        buf[p + 1] = (char) ('0' + ((year / 100) % 10));
+        buf[p + 2] = (char) ('0' + ((year / 10) % 10));
+        buf[p + 3] = (char) ('0' + (year % 10));
+        buf[p + 4] = '-';
+        p = write2Digits(buf, p + 5, month);
+        buf[p++] = '-';
+        return write2Digits(buf, p, day);
+    }
+
+    private static int writeIsoTime(
+            char[] buf, int p, int hour, int min, int sec, int nano, boolean alwaysSeconds) {
+        p = write2Digits(buf, p, hour);
+        buf[p++] = ':';
+        p = write2Digits(buf, p, min);
+        if (alwaysSeconds || sec != 0 || nano != 0) {
+            buf[p++] = ':';
+            p = write2Digits(buf, p, sec);
+            if (nano != 0) {
+                buf[p++] = '.';
+                // Match ISO-8601 JDK formatting: 3, 6, or 9 fractional digits.
+                int n = nano;
+                if (n % 1_000_000 == 0) {
+                    int ms = n / 1_000_000;
+                    buf[p++] = (char) ('0' + (ms / 100));
+                    buf[p++] = (char) ('0' + ((ms / 10) % 10));
+                    buf[p++] = (char) ('0' + (ms % 10));
+                } else if (n % 1_000 == 0) {
+                    int us = n / 1_000;
+                    for (int div = 100_000; div >= 1; div /= 10) {
+                        buf[p++] = (char) ('0' + ((us / div) % 10));
+                    }
+                } else {
+                    for (int div = 100_000_000; div >= 1; div /= 10) {
+                        buf[p++] = (char) ('0' + ((n / div) % 10));
+                    }
+                }
+            }
+        }
+        return p;
+    }
+
     public void flush() throws IOException {
         top();
-        if (target != null) {
+        if (utf8Target != null) {
+            utf8Target.flush();
+        } else if (target != null) {
             target.flush();
         }
     }
@@ -422,7 +659,9 @@ public final class JsonTokenWriter implements AutoCloseable {
         if (closed) return;
         if (size != 1 || scopes[0] != DONE) throw new IOException("Incomplete JSON document");
         closed = true;
-        if (target != null) {
+        if (utf8Target != null) {
+            utf8Target.flush();
+        } else if (target != null) {
             target.flush();
         }
     }

@@ -4,13 +4,14 @@
 
 Yayımlanan tüm CacheDB paketlerine kimlik doğrulaması olmadan herkese açık Maven deposundan (`https://esasmer-dou.github.io/cache-database/maven2`) ve [GitHub Sürümleri](https://github.com/esasmer-dou/cache-database/releases) sayfasından ulaşabilirsiniz.
 
-- **Java 21+ uygulamaları:** **`0.19.x`** hattını kullanın (güncel: **[0.19.10](releases/v0.19.10.md)**). Bkz. [0.19 Geçiş Rehberi](upgrading-to-0.19.md).
+- **Java 21+ uygulamaları:** **`0.19.x`** hattını kullanın (güncel: **[0.19.11](releases/v0.19.11.md)**). Bkz. [0.19 Geçiş Rehberi](upgrading-to-0.19.md).
 - **Java 17 uygulamaları:** `0.18.x` hattındaki **[0.18.1](releases/v0.18.1.md)** sürümünü kullanın.
 
 ## Sürümler
 
 | Sürüm | Tarih | Java | Öne Çıkanlar |
 | --- | --- | --- | --- |
+| **[0.19.11](releases/v0.19.11.md)** | 2026-12-23 | 21+ | 0-RTT sorgu/sıcak-küme, 2-RTT projection, 64-kovalı zaman çarkı, doğrudan JSON (7,5× yazma), -%96 sıkıştırma, -%90 JDBC üst-veri |
 | **[0.19.10](releases/v0.19.10.md)** | 2026-12-21 | 21+ | 2-RTT yazma/sayfa, 5,3× Cluster tarama, 1-RTT SQL yazma/PATCH, `~SC3:` stream (-%73), kilitsiz Reactor (3,5×) ve Spring Cache L1 (13,4×) |
 | **[0.19.9](releases/v0.19.9.md)** | 2026-12-17 | 21+ | CLOCK off-heap L1, 1-RTT AND/OR ve 44,7× top-K, sıfır-kopya Lua, 1-RTT flush ve Oracle/MSSQL, tek operatörlü Reactor |
 | **[0.19.8](releases/v0.19.8.md)** | 2026-12-16 | 21+ | Doğrudan off-heap L1 (2,1×), 2-RTT toplu yazma, varsayılan kompakt stream (-%59 RAM), 1-RTT SQL yazımı, kilitsiz Spring (-%71 heap) |

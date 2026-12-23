@@ -99,8 +99,23 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
     @Override public java.util.OptionalLong aggregateIndexCounts(int candidates,
             java.util.function.IntFunction<IndexReadKeys> windows, String tenant) {
         int tail = candidates % RedisStandaloneIndexSnapshot.MAX_ROWS;
-        // Small owned tails currently use the native path and can have different ACL support.
-        if (tenant != null && tail > 0 && tail <= MAX_NATIVE_COUNT_OWNER_READS) return java.util.OptionalLong.empty();
+        int prefix = candidates - tail;
+        if (tenant != null && tail > 0 && tail <= MAX_NATIVE_COUNT_OWNER_READS) {
+            if (prefix <= RedisStandaloneIndexSnapshot.MAX_ROWS) {
+                return java.util.OptionalLong.empty();
+            }
+            try {
+                var head = RedisStandaloneIndexSnapshot.indexCounts(client.getPool(), prefix, windows, tenant);
+                if (head.isEmpty()) return java.util.OptionalLong.empty();
+                var w = windows.apply(prefix);
+                var tailBatch = aggregateIndexBatch(w.entities(), w.tombstones(), w.indexMetadata(), w.owners(), tenant, "*", true);
+                return tailBatch.isPresent()
+                        ? java.util.OptionalLong.of(head.getAsLong() + tailBatch.get().count())
+                        : java.util.OptionalLong.empty();
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure); throw failure;
+            }
+        }
         try { return RedisStandaloneIndexSnapshot.indexCounts(client.getPool(), candidates, windows, tenant); }
         catch (RuntimeException failure) {
             RedisTopologyChangeSource.failure(this, failure); throw failure;
@@ -114,11 +129,31 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
         catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
     }
 
-    Optional<List<IndexAggregateBatch>> aggregateIndexBatches(int candidates,
+    @Override
+    public Optional<List<IndexAggregateBatch>> aggregateIndexBatches(int candidates,
             java.util.function.IntFunction<IndexReadKeys> windows, String tenant, String field, boolean countOnly) {
         int tail = candidates % RedisStandaloneIndexSnapshot.MAX_ROWS;
+        int prefix = candidates - tail;
         if (tail > 0 && tail <= MAX_NATIVE_FACET_WATCH_KEYS / (tenant == null ? 3 : 4)) {
-            return Optional.empty();
+            if (prefix <= RedisStandaloneIndexSnapshot.MAX_ROWS) {
+                return Optional.empty();
+            }
+            try {
+                var head = RedisStandaloneIndexSnapshot.aggregateIndexEvals(
+                        client.getPool(), prefix, windows, tenant, field, countOnly);
+                if (head.isEmpty()) return Optional.empty();
+                var w = windows.apply(prefix);
+                var tailBatch = aggregateIndexBatch(
+                        w.entities(), w.tombstones(), w.indexMetadata(), w.owners(), tenant, field, countOnly);
+                if (tailBatch.isEmpty()) return Optional.empty();
+                var combined = new java.util.ArrayList<IndexAggregateBatch>(head.get().size() + 1);
+                combined.addAll(head.get());
+                combined.add(tailBatch.get());
+                return Optional.of(combined);
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure);
+                throw failure;
+            }
         }
         try {
             return RedisStandaloneIndexSnapshot.aggregateIndexEvals(
@@ -133,8 +168,27 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
             java.util.function.IntFunction<IndexReadKeys> windows, String tenant, String groupField, String valueField) {
         int rows = valueField == null ? RedisStandaloneIndexSnapshot.MAX_ROWS : RedisStandaloneIndexSnapshot.MAX_ROWS / 2;
         int tail = candidates % rows;
-        if (tail > 0 && tail <= MAX_NATIVE_FACET_WATCH_KEYS / (tenant == null ? 3 : 4))
-            return java.util.Optional.empty();
+        int prefix = candidates - tail;
+        if (tail > 0 && tail <= MAX_NATIVE_FACET_WATCH_KEYS / (tenant == null ? 3 : 4)) {
+            if (prefix <= rows) {
+                return java.util.Optional.empty();
+            }
+            try {
+                var head = RedisStandaloneIndexSnapshot.facetIndexEvals(
+                        client.getPool(), prefix, windows, tenant, groupField, valueField);
+                if (head.isEmpty()) return java.util.Optional.empty();
+                var w = windows.apply(prefix);
+                var tailBatch = facetIndexBatch(
+                        w.entities(), w.tombstones(), w.indexMetadata(), w.owners(), tenant, groupField, valueField);
+                if (tailBatch.isEmpty()) return java.util.Optional.empty();
+                var combined = new java.util.ArrayList<FacetIndexBatch>(head.get().size() + 1);
+                combined.addAll(head.get());
+                combined.add(tailBatch.get());
+                return Optional.of(combined);
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure); throw failure;
+            }
+        }
         try { return RedisStandaloneIndexSnapshot.facetIndexEvals(client.getPool(), candidates, windows, tenant, groupField, valueField); }
         catch (RuntimeException failure) {
             RedisTopologyChangeSource.failure(this, failure); throw failure;
@@ -149,8 +203,34 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
     @Override public FacetPhaseResult<FacetIndexCounts> facetIndexCountsPhase(int candidates,
             java.util.function.IntFunction<IndexReadKeys> windows, String tenant, String groupField) {
         int tail = candidates % RedisStandaloneIndexSnapshot.MAX_ROWS;
-        if (tail > 0 && tail <= MAX_NATIVE_FACET_WATCH_KEYS / (tenant == null ? 3 : 4))
-            return FacetPhaseResult.declined(FacetPhaseDecline.UNSUPPORTED);
+        int prefix = candidates - tail;
+        if (tail > 0 && tail <= MAX_NATIVE_FACET_WATCH_KEYS / (tenant == null ? 3 : 4)) {
+            if (prefix <= RedisStandaloneIndexSnapshot.MAX_ROWS) {
+                return FacetPhaseResult.declined(FacetPhaseDecline.UNSUPPORTED);
+            }
+            try {
+                var head = RedisStandaloneIndexSnapshot.facetCountPhase(
+                        client.getPool(), prefix, windows, tenant, groupField);
+                if (head.batches().isEmpty()) return head;
+                var w = windows.apply(prefix);
+                var tailCmd = RedisClientOperations.facetIndexCommand(
+                        w.entities(), w.tombstones(), w.indexMetadata(), w.owners(),
+                        tenant, groupField, null, 16L * 1024 * 1024, true);
+                Object tailRaw = eval(tailCmd.script(), tailCmd.keys(), tailCmd.arguments());
+                if (tailRaw instanceof List<?> list && !list.isEmpty()
+                        && "cachedb-facet-phase-budget-v1".equals(list.get(0))) {
+                    return FacetPhaseResult.declined(FacetPhaseDecline.SOFT_BYTE_BUDGET);
+                }
+                FacetIndexCounts tailBatch = RedisClientOperations.parseFacetIndexCounts(
+                        tailRaw, tail, 16L * 1024 * 1024);
+                var combined = new java.util.ArrayList<FacetIndexCounts>(head.batches().get().size() + 1);
+                combined.addAll(head.batches().get());
+                combined.add(tailBatch);
+                return FacetPhaseResult.available(combined);
+            } catch (RuntimeException failure) {
+                RedisTopologyChangeSource.failure(this, failure); throw failure;
+            }
+        }
         try { return RedisStandaloneIndexSnapshot.facetCountPhase(client.getPool(), candidates, windows, tenant, groupField); }
         catch (RuntimeException failure) { RedisTopologyChangeSource.failure(this, failure); throw failure; }
     }

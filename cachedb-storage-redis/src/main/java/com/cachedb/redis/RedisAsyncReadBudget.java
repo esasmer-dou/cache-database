@@ -44,10 +44,16 @@ final class RedisAsyncReadBudget implements AutoCloseable {
         }
     }
 
+    private static final int WHEEL_BUCKETS = 64;
+    private static final int WHEEL_MASK = WHEEL_BUCKETS - 1;
     private final long byteLimit, timeoutMillis;
+    private final long wheelTickNanos;
+    private final long wheelOriginNanos = System.nanoTime();
     private final int deliveryLimit;
     private final Set<Lease> activeLeases = ConcurrentHashMap.newKeySet(256);
-    private final Set<Lease> activeDeadlines = ConcurrentHashMap.newKeySet(256);
+    @SuppressWarnings("unchecked")
+    private final Set<Lease>[] deadlineWheel = new Set[WHEEL_BUCKETS];
+    private final AtomicInteger activeDeadlineCount = new AtomicInteger();
     private final AtomicBoolean sweeperParked = new AtomicBoolean();
     private final AtomicReference<Thread> deadlineSweeper = new AtomicReference<>();
     private final AtomicInteger expiryWorkers = new AtomicInteger();
@@ -66,6 +72,12 @@ final class RedisAsyncReadBudget implements AutoCloseable {
         this.byteLimit = byteLimit;
         this.timeoutMillis = timeoutMillis;
         this.deliveryLimit = deliveryLimit;
+        this.wheelTickNanos = Math.max(
+                1_000_000L,
+                Math.min(20_000_000L, TimeUnit.MILLISECONDS.toNanos(Math.max(4L, timeoutMillis)) / 4L));
+        for (int i = 0; i < WHEEL_BUCKETS; i++) {
+            deadlineWheel[i] = ConcurrentHashMap.newKeySet(16);
+        }
     }
 
     Lease reservePoint() { return reserve(0); }
@@ -106,14 +118,30 @@ final class RedisAsyncReadBudget implements AutoCloseable {
         return new Snapshot(reservedBytes, byteLimit, activeDeliveries, expiryWorkers.get());
     }
 
+    private int wheelBucketFor(long deadlineNanos) {
+        long delta = deadlineNanos - wheelOriginNanos;
+        long tick = delta <= 0L ? 0L : delta / wheelTickNanos;
+        return (int) (tick & WHEEL_MASK);
+    }
+
+    private boolean removeDeadline(Lease lease) {
+        if (deadlineWheel[wheelBucketFor(lease.deadline)].remove(lease)) {
+            activeDeadlineCount.decrementAndGet();
+            return true;
+        }
+        return false;
+    }
+
     private void registerDeadline(Lease lease) {
-        activeDeadlines.add(lease);
+        if (deadlineWheel[wheelBucketFor(lease.deadline)].add(lease)) {
+            activeDeadlineCount.incrementAndGet();
+        }
         if (lease.isAlarmStoppedOrClosed()) {
-            activeDeadlines.remove(lease);
+            removeDeadline(lease);
             return;
         }
         if (closed) {
-            activeDeadlines.remove(lease);
+            removeDeadline(lease);
             lease.rejectOnClose();
             return;
         }
@@ -137,32 +165,45 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     }
 
     private void sweepDeadlines() {
-        long maxTickNanos = Math.max(
-                1_000_000L,
-                Math.min(5_000_000L, TimeUnit.MILLISECONDS.toNanos(Math.max(4L, timeoutMillis)) / 4L));
+        long currentTick = 0L;
         while (true) {
-            if (activeDeadlines.isEmpty()) {
+            if (activeDeadlineCount.get() == 0) {
                 if (closed) return;
                 sweeperParked.set(true);
-                if (activeDeadlines.isEmpty() && !closed) {
+                if (activeDeadlineCount.get() == 0 && !closed) {
                     LockSupport.park();
                 }
                 sweeperParked.set(false);
+                long nowTick = Math.max(0L, (System.nanoTime() - wheelOriginNanos) / wheelTickNanos);
+                if (nowTick > currentTick + 1L) {
+                    currentTick = nowTick - 1L;
+                }
                 continue;
             }
             long now = System.nanoTime();
-            long minRemaining = maxTickNanos;
-            for (Lease lease : activeDeadlines) {
-                long remaining = lease.deadline - now;
-                if (remaining <= 0L) {
-                    if (activeDeadlines.remove(lease)) {
-                        lease.dispatchTimeout();
+            long targetTick = Math.max(0L, (now - wheelOriginNanos) / wheelTickNanos);
+            long minRemaining = wheelTickNanos;
+            long startTick = (targetTick - currentTick >= WHEEL_BUCKETS)
+                    ? targetTick - WHEEL_BUCKETS + 1L
+                    : currentTick;
+            for (long tick = startTick; tick <= targetTick; tick++) {
+                Set<Lease> bucket = deadlineWheel[(int) (tick & WHEEL_MASK)];
+                if (bucket.isEmpty()) continue;
+                for (Lease lease : bucket) {
+                    long remaining = lease.deadline - now;
+                    if (remaining <= 0L) {
+                        if (removeDeadline(lease)) {
+                            lease.dispatchTimeout();
+                        }
+                    } else if (remaining < minRemaining) {
+                        minRemaining = remaining;
                     }
-                } else if (remaining < minRemaining) {
-                    minRemaining = remaining;
                 }
             }
-            if (!activeDeadlines.isEmpty()) {
+            if (targetTick > currentTick) {
+                currentTick = targetTick;
+            }
+            if (activeDeadlineCount.get() > 0) {
                 LockSupport.parkNanos(minRemaining);
             }
         }
@@ -229,7 +270,7 @@ final class RedisAsyncReadBudget implements AutoCloseable {
                 if ((s & (ALARM_DISPATCHED | ALARM_DONE)) != 0) return;
                 if (STATE_VH.compareAndSet(this, s, s | ALARM_DISPATCHED)) break;
             }
-            activeDeadlines.remove(this);
+            removeDeadline(this);
             expiryWorkers.incrementAndGet();
             try {
                 Thread.ofVirtual().name("cachedb-native-read-expired").inheritInheritableThreadLocals(false).start(() -> {
@@ -258,7 +299,7 @@ final class RedisAsyncReadBudget implements AutoCloseable {
                 if ((s & (ALARM_DISPATCHED | ALARM_DONE)) != 0) break;
                 if (STATE_VH.compareAndSet(this, s, s | ALARM_DONE)) break;
             }
-            activeDeadlines.remove(this);
+            removeDeadline(this);
         }
 
         @Override public void close() {

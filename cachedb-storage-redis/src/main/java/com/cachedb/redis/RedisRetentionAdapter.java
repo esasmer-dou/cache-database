@@ -182,7 +182,7 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
     private List<Row> snapshot(String token,List<Candidate> candidates,long cutoff,Map<String,String> ownerTokenCache) {
         String ns=metadata.redisNamespace();
         List<?> observedOwners;
-        if (metadata.tenantFieldName()==null && !settings.generationGuarded()) {
+        if (!settings.generationGuarded()) {
             observedOwners=Collections.nCopies(candidates.size(),"");
         } else {
             var ownerKeys=new ArrayList<String>(candidates.size()+1); ownerKeys.add(lease);
@@ -200,8 +200,9 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
             readKeys.add(keys.indexMetaKey(ns,id));
             readKeys.add(settings.generationGuarded()?generationKey(owner,ownerTokenCache):lease);
         }
+        String snapshotMode = settings.generationGuarded() ? "1" : (metadata.tenantFieldName() != null ? "2" : "0");
         var args=new ArrayList<String>(List.of(token,Integer.toString(candidates.size()),Integer.toString(fields.size()),
-                settings.generationGuarded()?"1":"0"));
+                snapshotMode));
         args.addAll(fields); observedOwners.forEach(owner->args.add(text(owner)));
         List<?> raw=list(redis.eval(snapshot,readKeys,args));
         if (raw.size()!=candidates.size()) throw new RetentionException(STORAGE_FAILURE);
@@ -266,7 +267,7 @@ public final class RedisRetentionAdapter<T,ID> implements RetentionTarget {
         boolean add(Row row) {
             int oldSize=arguments.size(),oldKeys=positions.size(),oldBytes=bytes;
             String ns=metadata.redisNamespace(),id=row.candidate().id();
-            String payloadToken = row.payload().isEmpty() ? "" : ("sha1:" + RedisScriptCache.sha1Hex(row.payload()));
+            String payloadToken = row.payload().isEmpty() ? "" : ("sha1:" + RedisScriptCache.computeSha1Hex(row.payload()));
             add(id); add(row.candidate().score()); add(row.version()); add(row.owner()); add(row.hot()); add(payloadToken);
             String tenantToken=ownerToken(row.owner(),ownerTokenCache);
             add(Integer.toString(settings.generationGuarded()?key(generationKey(row.owner(),ownerTokenCache)):0));

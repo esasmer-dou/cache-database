@@ -33,6 +33,11 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
     private final long pollIntervalMillis;
     private final boolean createCheckpointTable;
     private final int transactionIsolation;
+    private final String cachedEnsureCheckpointSql;
+    private final String cachedReadCheckpointForUpdateSql;
+    private final String cachedReadBatchSql;
+    private final String cachedWriteCheckpointSql;
+    private final String cachedDirectUpdateCheckpointSql;
     private final java.util.concurrent.locks.ReentrantLock initializationLock = new java.util.concurrent.locks.ReentrantLock();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean checkpointTableInitialized = new AtomicBoolean(false);
@@ -65,6 +70,12 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
                 partition != null && !builder.transactionIsolationExplicit
                         ? Connection.TRANSACTION_READ_COMMITTED
                         : builder.transactionIsolation;
+        this.cachedEnsureCheckpointSql = this.dialect.ensureCheckpointSql(this.mapping.checkpointTable());
+        this.cachedReadCheckpointForUpdateSql = this.dialect.readCheckpointForUpdateSql(this.mapping.checkpointTable());
+        this.cachedReadBatchSql = this.dialect.readBatchSql(this.mapping, this.batchSize, this.partition);
+        this.cachedWriteCheckpointSql = this.dialect.writeCheckpointSql(this.mapping.checkpointTable());
+        this.cachedDirectUpdateCheckpointSql = "UPDATE " + this.mapping.checkpointTable()
+                + " SET last_event_id = ?, updated_at = CURRENT_TIMESTAMP WHERE adapter_name = ?";
     }
 
     public static Builder builder(DataSource dataSource, JdbcOutboxDialect dialect) {
@@ -283,8 +294,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
             return false;
         }
         try (PreparedStatement statement =
-                connection.prepareStatement(
-                        dialect.ensureCheckpointSql(mapping.checkpointTable()))) {
+                connection.prepareStatement(cachedEnsureCheckpointSql)) {
             statement.setQueryTimeout(30);
             dialect.bindEnsureCheckpoint(statement, adapterName);
             statement.executeUpdate();
@@ -294,8 +304,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
 
     private long readCheckpointForUpdate(Connection connection) throws SQLException {
         try (PreparedStatement statement =
-                connection.prepareStatement(
-                        dialect.readCheckpointForUpdateSql(mapping.checkpointTable()))) {
+                connection.prepareStatement(cachedReadCheckpointForUpdateSql)) {
             statement.setQueryTimeout(30);
             statement.setString(1, adapterName);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -309,7 +318,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
 
     private List<OutboxRow> readBatch(Connection connection, long checkpoint) throws SQLException {
         try (PreparedStatement statement =
-                connection.prepareStatement(dialect.readBatchSql(mapping, batchSize, partition))) {
+                connection.prepareStatement(cachedReadBatchSql)) {
             statement.setQueryTimeout(30);
             statement.setFetchSize(Math.min(batchSize, 1_000));
             dialect.bindReadBatch(statement, checkpoint, batchSize);
@@ -335,9 +344,22 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
     }
 
     private void writeCheckpoint(Connection connection, long lastEventId) throws SQLException {
+        if (checkpointRowEnsured.get()
+                && (JdbcWriteBehindSupport.isRealPostgres(connection)
+                        || JdbcWriteBehindSupport.isRealOracle(connection)
+                        || JdbcWriteBehindSupport.isRealSqlServer(connection))) {
+            try (PreparedStatement statement =
+                    connection.prepareStatement(cachedDirectUpdateCheckpointSql)) {
+                statement.setQueryTimeout(30);
+                statement.setLong(1, lastEventId);
+                statement.setString(2, adapterName);
+                if (statement.executeUpdate() > 0) {
+                    return;
+                }
+            }
+        }
         try (PreparedStatement statement =
-                connection.prepareStatement(
-                        dialect.writeCheckpointSql(mapping.checkpointTable()))) {
+                connection.prepareStatement(cachedWriteCheckpointSql)) {
             statement.setQueryTimeout(30);
             dialect.bindWriteCheckpoint(statement, adapterName, lastEventId);
             statement.executeUpdate();

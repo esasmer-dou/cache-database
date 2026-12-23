@@ -118,28 +118,62 @@ final class RedisAsyncBoundedValues {
             return null;
         }
         long slack = maximum - totalProbed;
+        int groupCount = groupList.size();
+        long perSlotSlack = groupCount > 0 ? slack / groupCount : 0L;
+        long remSlack = groupCount > 0 ? slack % groupCount : 0L;
         redis.clients.jedis.ClusterPipeline readPipe = clusterOps.commands().pipelined();
         if (readPipe == null) return null;
         var result = new String[totalKeys];
         long used = 0L;
+        ArrayList<List<byte[]>> allNames = new ArrayList<>(groupCount);
+        ArrayList<List<byte[]>> allArgs = new ArrayList<>(groupCount);
+        ArrayList<redis.clients.jedis.Response<Object>> responses = new ArrayList<>(groupCount);
         try (readPipe) {
-            var responses = new ArrayList<redis.clients.jedis.Response<Object>>(groupList.size());
-            for (int gIdx = 0; gIdx < groupList.size(); gIdx++) {
+            for (int gIdx = 0; gIdx < groupCount; gIdx++) {
                 var group = groupList.get(gIdx);
                 var names = new ArrayList<byte[]>(group.size());
                 var args = new ArrayList<byte[]>(group.size() + 1);
-                args.add(Long.toString(slotBytes[gIdx] + (gIdx == 0 ? slack : 0L)).getBytes(StandardCharsets.US_ASCII));
+                args.add(Long.toString(slotBytes[gIdx] + perSlotSlack + (gIdx == 0 ? remSlack : 0L))
+                        .getBytes(StandardCharsets.US_ASCII));
                 for (var key : group) { names.add(key.name()); args.add(ZERO_BYTES); }
+                allNames.add(names);
+                allArgs.add(args);
                 responses.add(readPipe.evalsha(RedisBoundedPointRead.SCRIPT_SHA, names, args));
             }
             readPipe.sync();
-            for (int gIdx = 0; gIdx < groupList.size(); gIdx++) {
-                used = unpackGroup(responses.get(gIdx).get(), groupList.get(gIdx), result, used, maximum);
-            }
-            return Arrays.asList(result);
         } catch (RuntimeException fallback) {
             return null;
         }
+        ArrayList<Integer> noscriptSlots = null;
+        for (int gIdx = 0; gIdx < groupCount; gIdx++) {
+            try {
+                used = unpackGroup(responses.get(gIdx).get(), groupList.get(gIdx), result, used, maximum);
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                if (noscriptSlots == null) noscriptSlots = new ArrayList<>();
+                noscriptSlots.add(gIdx);
+            } catch (RuntimeException fallback) {
+                return null;
+            }
+        }
+        if (noscriptSlots != null) {
+            redis.clients.jedis.ClusterPipeline retryPipe = clusterOps.commands().pipelined();
+            if (retryPipe == null) return null;
+            ArrayList<redis.clients.jedis.Response<Object>> retryResps = new ArrayList<>(noscriptSlots.size());
+            try (retryPipe) {
+                for (int gIdx : noscriptSlots) {
+                    retryResps.add(retryPipe.eval(
+                            RedisBoundedPointRead.SCRIPT_BYTES, allNames.get(gIdx), allArgs.get(gIdx)));
+                }
+                retryPipe.sync();
+                for (int j = 0; j < noscriptSlots.size(); j++) {
+                    int gIdx = noscriptSlots.get(j);
+                    used = unpackGroup(retryResps.get(j).get(), groupList.get(gIdx), result, used, maximum);
+                }
+            } catch (RuntimeException fallback) {
+                return null;
+            }
+        }
+        return Arrays.asList(result);
     }
 
     private static void unpackSingleSlot(Object raw, String[] result, long maximum) {

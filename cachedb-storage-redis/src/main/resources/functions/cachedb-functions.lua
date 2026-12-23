@@ -34,7 +34,7 @@ redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
         return redis.error_reply('Trailing batched upsert data')
     end
     local batchCtx = {gen = {}, alloc = {}, runtime = {}, runtimeCounts = {}, pubAcl = {}, runId = nil,
-                      payloadDelta = {}, pendingDelta = {}, tombstones = {}}
+                      payloadDelta = {}, pendingDelta = {}, tombstones = {}, hotAdds = {}}
     local function flushBatchCtx()
         local tombs = batchCtx.tombstones
         for s = 1, #tombs, 500 do
@@ -46,6 +46,29 @@ redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
         for statsKey, delta in pairs(batchCtx.pendingDelta) do
             if delta > 0 then redis.call('HINCRBY', statsKey, 'pendingCount', delta) end
         end
+        local allEvicted = nil
+        for hotSetKey, info in pairs(batchCtx.hotAdds) do
+            local ha = info.args
+            for s = 1, #ha, 1000 do
+                redis.call('ZADD', hotSetKey, unpack(ha, s, math.min(#ha, s + 999)))
+            end
+            if info.lru and info.limit > 0 then
+                local card = redis.call('ZCARD', hotSetKey)
+                if card > info.limit then
+                    local evicted = redis.call('ZRANGE', hotSetKey, 0, card - info.limit - 1)
+                    if #evicted > 0 then
+                        for s = 1, #evicted, 500 do
+                            redis.call('ZREM', hotSetKey, unpack(evicted, s, math.min(#evicted, s + 499)))
+                        end
+                        if not allEvicted then allEvicted = evicted
+                        else
+                            for j = 1, #evicted do allEvicted[#allEvicted + 1] = evicted[j] end
+                        end
+                    end
+                end
+            end
+        end
+        return allEvicted
     end
     local versions = {}
     for i = 1, n do
@@ -56,7 +79,10 @@ redis.register_function('__UPSERT_FUNCTION___batch', function(keys, args)
         end
         versions[i] = res
     end
-    flushBatchCtx()
+    local evicted = flushBatchCtx()
+    if evicted and #evicted > 0 then
+        return {'__CDB_HOT_EVICT__', versions, evicted}
+    end
     return versions
 end)
 

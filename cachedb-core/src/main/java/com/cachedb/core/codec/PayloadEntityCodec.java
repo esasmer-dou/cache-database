@@ -47,7 +47,17 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
             byte[] raw = delegate.toWireBytes(entity);
             if (raw == null) return null;
             if (version > 1) {
-                raw = wrapBinaryVersionEnvelope(version, raw);
+                byte[] header = new byte[7];
+                header[0] = BinaryPayloadCodec.MAGIC_0;
+                header[1] = BinaryPayloadCodec.VERSION_3_ENVELOPE;
+                int pos = 2;
+                int v = version;
+                while ((v & ~0x7F) != 0) {
+                    header[pos++] = (byte) ((v & 0x7F) | 0x80);
+                    v >>>= 7;
+                }
+                header[pos++] = (byte) v;
+                return PayloadCompressionCodec.compressVersionedBytesIfBeneficial(header, pos, raw, threshold);
             }
             return PayloadCompressionCodec.compressBytesIfBeneficial(raw, threshold);
         }

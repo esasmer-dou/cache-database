@@ -106,14 +106,7 @@ public interface RedisClientOperations extends AutoCloseable {
         boolean sameSlot = true;
         try { requireSameSlot(keys); } catch (IllegalArgumentException crossSlot) { sameSlot = false; }
         if (sameSlot) {
-            Object raw = eval("""
-                    local bytes=0
-                    for _,key in ipairs(KEYS) do
-                      bytes=bytes+redis.call('STRLEN',key)
-                      if bytes>tonumber(ARGV[1]) then return redis.error_reply('Payload read byte budget exceeded') end
-                    end
-                    return redis.call('MGET',unpack(KEYS))
-                    """, keys, List.of(Long.toString(maxBytes)));
+            Object raw = eval(RedisFacetIndexScripts.BOUNDED_MULTI_GET, keys, List.of(Long.toString(maxBytes)));
             var values = new ArrayList<String>(keys.size());
             for (Object value : (List<?>) raw) values.add(value == null ? null : value.toString());
             return values;
@@ -124,46 +117,98 @@ public interface RedisClientOperations extends AutoCloseable {
             pipeline.sync();
         }
         long total = 0;
-        for (var length : lengths) {
-            total = Math.addExact(total,length.get());
+        long[] observedLens = new long[keys.size()];
+        for (int i = 0; i < keys.size(); i++) {
+            long len = lengths.get(i).get();
+            observedLens[i] = len;
+            total = Math.addExact(total, len);
             if (total > maxBytes) throw new IllegalStateException("Payload read byte budget exceeded");
         }
-        var replies = new ArrayList<redis.clients.jedis.Response<Object>>(keys.size());
+        // Group cross-slot keys by CRC16 slot: 1 multi-key Lua EVALSHA per slot instead of N individual calls.
+        LinkedHashMap<Integer, ArrayList<Integer>> slotGroups = LinkedHashMap.newLinkedHashMap(Math.min(keys.size(), 64));
+        for (int i = 0; i < keys.size(); i++) {
+            int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(keys.get(i));
+            slotGroups.computeIfAbsent(slot, ignored -> new ArrayList<>()).add(i);
+        }
+        ArrayList<ArrayList<Integer>> groups = new ArrayList<>(slotGroups.values());
+        ArrayList<List<String>> groupKeys = new ArrayList<>(groups.size());
+        ArrayList<List<String>> groupArgs = new ArrayList<>(groups.size());
+        long slack = maxBytes - total;
+        long perGroupSlack = groups.isEmpty() ? 0L : slack / groups.size();
+        long remSlack = groups.isEmpty() ? 0L : slack % groups.size();
+        for (int g = 0; g < groups.size(); g++) {
+            ArrayList<Integer> idxs = groups.get(g);
+            ArrayList<String> gk = new ArrayList<>(idxs.size());
+            long gBytes = 0L;
+            for (int j = 0; j < idxs.size(); j++) {
+                int idx = idxs.get(j);
+                gk.add(keys.get(idx));
+                gBytes = Math.addExact(gBytes, observedLens[idx]);
+            }
+            long budget = Math.addExact(gBytes, perGroupSlack + (g == 0 ? remSlack : 0L));
+            groupKeys.add(gk);
+            groupArgs.add(List.of(Long.toString(budget)));
+        }
+        var replies = new ArrayList<redis.clients.jedis.Response<Object>>(groups.size());
         boolean useSha = RedisScriptCache.supportsEvalsha(commands());
         try (var pipeline = pipeline()) {
-            for (int i = 0; i < keys.size(); i++) {
-                List<String> k = List.of(keys.get(i));
-                List<String> a = List.of(Long.toString(lengths.get(i).get()));
+            for (int g = 0; g < groups.size(); g++) {
                 replies.add(useSha
-                        ? pipeline.evalsha(RedisFacetIndexScripts.BOUNDED_SINGLE_GET_SHA, k, a)
-                        : pipeline.eval(RedisFacetIndexScripts.BOUNDED_SINGLE_GET, k, a));
+                        ? pipeline.evalsha(RedisFacetIndexScripts.BOUNDED_MULTI_GET_SHA, groupKeys.get(g), groupArgs.get(g))
+                        : pipeline.eval(RedisFacetIndexScripts.BOUNDED_MULTI_GET, groupKeys.get(g), groupArgs.get(g)));
             }
             pipeline.sync();
         }
-        var values = new ArrayList<String>(keys.size());
-        for (int i = 0; i < replies.size(); i++) {
-            Object value;
+        String[] resolved = new String[keys.size()];
+        ArrayList<Integer> retryGroups = null;
+        for (int g = 0; g < groups.size(); g++) {
             try {
-                value = replies.get(i).get();
+                Object raw = replies.get(g).get();
+                unpackSlotMget(raw, groups.get(g), resolved);
             } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
-                value = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_GET,
-                        List.of(keys.get(i)), List.of(Long.toString(lengths.get(i).get())));
+                if (retryGroups == null) retryGroups = new ArrayList<>();
+                retryGroups.add(g);
             } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
                 String msg = denied.getMessage();
                 if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
-                    value = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_GET,
-                            List.of(keys.get(i)), List.of(Long.toString(lengths.get(i).get())));
+                    if (retryGroups == null) retryGroups = new ArrayList<>();
+                    retryGroups.add(g);
                 } else {
                     throw denied;
                 }
             }
-            values.add(value == null ? null : value.toString());
         }
-        return values;
+        if (retryGroups != null) {
+            ArrayList<redis.clients.jedis.Response<Object>> retryReplies = new ArrayList<>(retryGroups.size());
+            try (var pipeline = pipeline()) {
+                for (int rg : retryGroups) {
+                    retryReplies.add(pipeline.eval(
+                            RedisFacetIndexScripts.BOUNDED_MULTI_GET, groupKeys.get(rg), groupArgs.get(rg)));
+                }
+                pipeline.sync();
+            }
+            for (int j = 0; j < retryGroups.size(); j++) {
+                unpackSlotMget(retryReplies.get(j).get(), groups.get(retryGroups.get(j)), resolved);
+            }
+        }
+        return Arrays.asList(resolved);
+    }
+
+    private static void unpackSlotMget(Object raw, ArrayList<Integer> idxs, String[] resolved) {
+        List<?> vals = (List<?>) raw;
+        for (int j = 0; j < idxs.size(); j++) {
+            Object v = vals.get(j);
+            resolved[idxs.get(j)] = v == null ? null : v.toString();
+        }
     }
 
     record IndexAggregateBatch(long count, List<String> values, List<Integer> nullCandidates) {
         public IndexAggregateBatch(long count, List<String> values) { this(count, values, List.of()); }
+    }
+
+    default Optional<List<IndexAggregateBatch>> aggregateIndexBatches(int candidates,
+            java.util.function.IntFunction<IndexReadKeys> windows, String tenant, String field, boolean countOnly) {
+        return Optional.empty();
     }
 
     /** One read-only server call per bounded common-slot batch; numeric arithmetic stays in Java. */
@@ -244,40 +289,91 @@ public interface RedisClientOperations extends AutoCloseable {
         if (!countOnly && !hasField) throw new IllegalArgumentException("Numeric aggregation requires a field");
         var keys = indexBatchKeys(entities, tombstones, indexMetadata, ownerKeys, tenant, hasField);
         int size = entities.size();
-        return new IndexReadCommand("""
-                local n=tonumber(ARGV[3]); local count=0; local values={}; local bytes=0; local nulls={}
+        String script = (countOnly && !hasField)
+                ? """
+                local n=tonumber(ARGV[3]); local count=0; local values={}; local nulls={}
                 local owned=ARGV[4]=='1'; local ownerOffset=2*n
-                if ARGV[1]~='' then ownerOffset=3*n end
-                if ARGV[2]=='1' and ARGV[1]=='' then
-                  local tenant=ARGV[5]; local tenantLength=#tenant
-                  -- Atomic batch-wide liveness proof avoids two Lua command dispatches per row.
-                  local live=redis.call('EXISTS',unpack(KEYS,1,n))==n and redis.call('EXISTS',unpack(KEYS,n+1,2*n))==0
-                  if live then
-                    if not owned then return {n,values,nulls} end
-                  end
-                  for i=1,n do
-                    local allowed=live or (redis.call('EXISTS',KEYS[i])==1 and redis.call('EXISTS',KEYS[n+i])==0)
-                    if allowed and owned then
-                      local key=KEYS[ownerOffset+i]
-                      -- The inclusive end reads one extra byte, so a longer tenant prefix cannot match.
-                      local observed=redis.pcall('GETRANGE',key,0,tenantLength)
-                      allowed=observed==tenant
-                      if not allowed and type(observed)=='table' and observed.err then
-                        if not redis.acl_check_cmd or redis.acl_check_cmd('GETRANGE',key,0,tenantLength) then
-                          return observed
-                        end
-                        allowed=redis.call('STRLEN',key)==tenantLength and redis.call('GET',key)==tenant
-                      end
-                    end
-                    if allowed then count=count+1 end
-                  end
-                  return {count,values,nulls}
+                local tenant=ARGV[5]; local tenantLength=#tenant
+                -- Atomic batch-wide liveness proof avoids two Lua command dispatches per row.
+                local live=redis.call('EXISTS',unpack(KEYS,1,n))==n and redis.call('EXISTS',unpack(KEYS,n+1,2*n))==0
+                if live then
+                  if not owned then return {n,values,nulls} end
                 end
                 for i=1,n do
-                  local allowed=redis.call('EXISTS',KEYS[i])==1 and redis.call('EXISTS',KEYS[n+i])==0
+                  local allowed=live or (redis.call('EXISTS',KEYS[i])==1 and redis.call('EXISTS',KEYS[n+i])==0)
                   if allowed and owned then
                     local key=KEYS[ownerOffset+i]
-                    allowed=redis.call('STRLEN',key)==#ARGV[5] and redis.call('GET',key)==ARGV[5]
+                    -- The inclusive end reads one extra byte, so a longer tenant prefix cannot match.
+                    local observed=redis.pcall('GETRANGE',key,0,tenantLength)
+                    allowed=observed==tenant
+                    if not allowed and type(observed)=='table' and observed.err then
+                      if not redis.acl_check_cmd or redis.acl_check_cmd('GETRANGE',key,0,tenantLength) then
+                        return observed
+                      end
+                      allowed=redis.call('STRLEN',key)==tenantLength and redis.call('GET',key)==tenant
+                    end
+                  end
+                  if allowed then count=count+1 end
+                end
+                return {count,values,nulls}
+                """
+                : """
+                local n=tonumber(ARGV[3]); local count=0; local values={}; local bytes=0; local nulls={}
+                local owned=ARGV[4]=='1'; local ownerOffset=3*n
+                local tenant=ARGV[5]; local tenantLength=#tenant
+                local allLive=false
+                if redis.acl_check_cmd then
+                  local eCnt=redis.pcall('EXISTS',unpack(KEYS,1,n))
+                  if type(eCnt)=='table' and eCnt.err then
+                    if redis.acl_check_cmd('EXISTS',unpack(KEYS,1,n)) then return eCnt end
+                  elseif eCnt==n then
+                    local tCnt=redis.pcall('EXISTS',unpack(KEYS,n+1,2*n))
+                    if type(tCnt)=='table' and tCnt.err then
+                      if redis.acl_check_cmd('EXISTS',unpack(KEYS,n+1,2*n)) then return tCnt end
+                    else allLive=(tCnt==0) end
+                  end
+                else
+                  allLive=redis.call('EXISTS',unpack(KEYS,1,n))==n and redis.call('EXISTS',unpack(KEYS,n+1,2*n))==0
+                end
+                local ownerValues=false; local ownerPositions=false
+                if allLive and owned then
+                  local qualified=false
+                  for i=1,n do
+                    local key=KEYS[ownerOffset+i]
+                    if redis.call('STRLEN',key)==tenantLength then
+                      if qualified then qualified[#qualified+1]=key; ownerPositions[i]=#qualified end
+                    elseif not qualified then
+                      qualified={}; ownerPositions={}
+                      for j=1,i-1 do qualified[j]=KEYS[ownerOffset+j]; ownerPositions[j]=j end
+                    end
+                  end
+                  local ownerCount=qualified and #qualified or n
+                  if ownerCount>0 then
+                    local observed=false
+                    if redis.acl_check_cmd then
+                      observed=qualified and redis.pcall('MGET',unpack(qualified)) or redis.pcall('MGET',unpack(KEYS,ownerOffset+1,ownerOffset+n))
+                      if type(observed)=='table' and observed.err then
+                        if qualified then
+                          if redis.acl_check_cmd('MGET',unpack(qualified)) then return observed end
+                        elseif redis.acl_check_cmd('MGET',unpack(KEYS,ownerOffset+1,ownerOffset+n)) then return observed end
+                        observed=false
+                      end
+                    else
+                      observed=qualified and redis.call('MGET',unpack(qualified)) or redis.call('MGET',unpack(KEYS,ownerOffset+1,ownerOffset+n))
+                    end
+                    if observed then ownerValues=observed end
+                  else ownerValues={} end
+                end
+                for i=1,n do
+                  local allowed=allLive or (redis.call('EXISTS',KEYS[i])==1 and redis.call('EXISTS',KEYS[n+i])==0)
+                  if allowed and owned then
+                    if ownerValues then
+                      local pos=ownerPositions and ownerPositions[i] or i
+                      allowed=pos~=nil and ownerValues[pos]==tenant
+                    else
+                      local key=KEYS[ownerOffset+i]
+                      allowed=redis.call('STRLEN',key)==tenantLength and redis.call('GET',key)==tenant
+                    end
                   end
                   if allowed then
                     local value=false
@@ -293,14 +389,15 @@ public interface RedisClientOperations extends AutoCloseable {
                     if ARGV[2]=='0' or ARGV[1]=='' or value~='__NULL__' then
                       count=count+1
                       if ARGV[2]=='0' and value~='__NULL__' then
-                        table.insert(values,value)
+                        values[#values+1]=value
                       end
                     end
-                    if ARGV[2]=='1' and ARGV[1]~='' and value=='__NULL__' then table.insert(nulls,i-1) end
+                    if ARGV[2]=='1' and ARGV[1]~='' and value=='__NULL__' then nulls[#nulls+1]=i-1 end
                   end
                 end
                 return {count,values,nulls}
-                """, keys, List.of(hasField ? field : "", countOnly ? "1" : "0", Integer.toString(size),
+                """;
+        return new IndexReadCommand(script, keys, List.of(hasField ? field : "", countOnly ? "1" : "0", Integer.toString(size),
                         ownerKeys == null ? "0" : "1", tenant == null ? "" : tenant));
     }
 
@@ -625,9 +722,7 @@ public interface RedisClientOperations extends AutoCloseable {
         boolean sameSlot = true;
         try { requireSameSlot(distinct); } catch (IllegalArgumentException crossSlot) { sameSlot = false; }
         if (sameSlot) {
-            Object raw = eval("local n=0; for _,k in ipairs(KEYS) do n=n+redis.call('SCARD',k); "
-                    + "if n>tonumber(ARGV[1]) then return redis.error_reply('CacheDB materialized membership budget exceeded') end end; "
-                    + "local result={}; for _,k in ipairs(KEYS) do table.insert(result,redis.call('SMEMBERS',k)) end; return result",
+            Object raw = eval(RedisFacetIndexScripts.BOUNDED_MULTI_SMEMBERS,
                     distinct, List.of(String.valueOf(maxMembers)));
             var sets = (List<?>) raw;
             if (sets.size() != distinct.size()) throw new IllegalStateException("Invalid set batch response");
@@ -644,43 +739,88 @@ public interface RedisClientOperations extends AutoCloseable {
             pipeline.sync();
         }
         long total = 0;
-        for (var value : cardinalities.values()) {
-            total += value.get();
+        long[] observedCards = new long[distinct.size()];
+        for (int i = 0; i < distinct.size(); i++) {
+            long c = cardinalities.get(distinct.get(i)).get();
+            observedCards[i] = c;
+            total += c;
             if (total > maxMembers) throw new IllegalStateException("CacheDB materialized membership budget exceeded");
         }
-        var responses = new LinkedHashMap<String, redis.clients.jedis.Response<Object>>();
+        LinkedHashMap<Integer, ArrayList<Integer>> slotGroups = LinkedHashMap.newLinkedHashMap(Math.min(distinct.size(), 64));
+        for (int i = 0; i < distinct.size(); i++) {
+            int slot = redis.clients.jedis.util.JedisClusterCRC16.getSlot(distinct.get(i));
+            slotGroups.computeIfAbsent(slot, ignored -> new ArrayList<>()).add(i);
+        }
+        ArrayList<ArrayList<Integer>> groups = new ArrayList<>(slotGroups.values());
+        ArrayList<List<String>> groupKeys = new ArrayList<>(groups.size());
+        ArrayList<List<String>> groupArgs = new ArrayList<>(groups.size());
+        long slack = maxMembers - total;
+        long perGroupSlack = groups.isEmpty() ? 0L : slack / groups.size();
+        long remSlack = groups.isEmpty() ? 0L : slack % groups.size();
+        for (int g = 0; g < groups.size(); g++) {
+            ArrayList<Integer> idxs = groups.get(g);
+            ArrayList<String> gk = new ArrayList<>(idxs.size());
+            long gCard = 0L;
+            for (int j = 0; j < idxs.size(); j++) {
+                int idx = idxs.get(j);
+                gk.add(distinct.get(idx));
+                gCard += observedCards[idx];
+            }
+            groupKeys.add(gk);
+            groupArgs.add(List.of(Long.toString(gCard + perGroupSlack + (g == 0 ? remSlack : 0L))));
+        }
+        var responses = new ArrayList<redis.clients.jedis.Response<Object>>(groups.size());
         boolean useSha = RedisScriptCache.supportsEvalsha(commands());
         try (var pipeline = pipeline()) {
-            for (String key : distinct) {
-                List<String> k = List.of(key);
-                List<String> a = List.of(String.valueOf(cardinalities.get(key).get()));
-                responses.put(key, useSha
-                        ? pipeline.evalsha(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS_SHA, k, a)
-                        : pipeline.eval(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS, k, a));
+            for (int g = 0; g < groups.size(); g++) {
+                responses.add(useSha
+                        ? pipeline.evalsha(RedisFacetIndexScripts.BOUNDED_MULTI_SMEMBERS_SHA, groupKeys.get(g), groupArgs.get(g))
+                        : pipeline.eval(RedisFacetIndexScripts.BOUNDED_MULTI_SMEMBERS, groupKeys.get(g), groupArgs.get(g)));
             }
             pipeline.sync();
-            for (var entry : responses.entrySet()) {
-                Object raw;
-                try {
-                    raw = entry.getValue().get();
-                } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
-                    raw = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS,
-                            List.of(entry.getKey()), List.of(String.valueOf(cardinalities.get(entry.getKey()).get())));
-                } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
-                    String msg = denied.getMessage();
-                    if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
-                        raw = eval(RedisFacetIndexScripts.BOUNDED_SINGLE_SMEMBERS,
-                                List.of(entry.getKey()), List.of(String.valueOf(cardinalities.get(entry.getKey()).get())));
-                    } else {
-                        throw denied;
-                    }
+        }
+        ArrayList<Integer> retryGroups = null;
+        for (int g = 0; g < groups.size(); g++) {
+            try {
+                unpackSlotSmembers(responses.get(g).get(), groups.get(g), distinct, result);
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                if (retryGroups == null) retryGroups = new ArrayList<>();
+                retryGroups.add(g);
+            } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
+                String msg = denied.getMessage();
+                if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
+                    if (retryGroups == null) retryGroups = new ArrayList<>();
+                    retryGroups.add(g);
+                } else {
+                    throw denied;
                 }
-                var members = new LinkedHashSet<String>();
-                for (Object value : (List<?>) raw) members.add(String.valueOf(value));
-                result.put(entry.getKey(), members);
+            }
+        }
+        if (retryGroups != null) {
+            ArrayList<redis.clients.jedis.Response<Object>> retryReplies = new ArrayList<>(retryGroups.size());
+            try (var pipeline = pipeline()) {
+                for (int rg : retryGroups) {
+                    retryReplies.add(pipeline.eval(
+                            RedisFacetIndexScripts.BOUNDED_MULTI_SMEMBERS, groupKeys.get(rg), groupArgs.get(rg)));
+                }
+                pipeline.sync();
+            }
+            for (int j = 0; j < retryGroups.size(); j++) {
+                unpackSlotSmembers(retryReplies.get(j).get(), groups.get(retryGroups.get(j)), distinct, result);
             }
         }
         return result;
+    }
+
+    private static void unpackSlotSmembers(
+            Object raw, ArrayList<Integer> idxs, List<String> distinct, Map<String, Set<String>> result) {
+        var sets = (List<?>) raw;
+        if (sets.size() != idxs.size()) throw new IllegalStateException("Invalid set batch response");
+        for (int j = 0; j < sets.size(); j++) {
+            var members = new LinkedHashSet<String>();
+            for (Object value : (List<?>) sets.get(j)) members.add(String.valueOf(value));
+            result.put(distinct.get(idxs.get(j)), members);
+        }
     }
 
     default Map<String, Set<String>> smembersBatch(Collection<String> keys) {
@@ -954,11 +1094,25 @@ final class RedisFacetIndexScripts {
             ORDERED_PAYLOAD_WINDOW.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     static final byte[] ORDERED_PAYLOAD_WINDOW_SHA_BYTES =
             RedisScriptCache.sha1Hex(ORDERED_PAYLOAD_WINDOW).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    static final String BOUNDED_MULTI_GET = """
+            local bytes=0
+            for _,key in ipairs(KEYS) do
+              bytes=bytes+redis.call('STRLEN',key)
+              if bytes>tonumber(ARGV[1]) then return redis.error_reply('Payload read byte budget exceeded') end
+            end
+            return redis.call('MGET',unpack(KEYS))
+            """;
+    static final String BOUNDED_MULTI_GET_SHA = RedisScriptCache.sha1Hex(BOUNDED_MULTI_GET);
     static final String BOUNDED_SINGLE_GET = """
             if redis.call('STRLEN',KEYS[1])>tonumber(ARGV[1]) then return redis.error_reply('Payload grew during bounded read') end
             return redis.call('GET',KEYS[1])
             """;
     static final String BOUNDED_SINGLE_GET_SHA = RedisScriptCache.sha1Hex(BOUNDED_SINGLE_GET);
+    static final String BOUNDED_MULTI_SMEMBERS =
+            "local n=0; for _,k in ipairs(KEYS) do n=n+redis.call('SCARD',k); "
+                    + "if n>tonumber(ARGV[1]) then return redis.error_reply('CacheDB materialized membership budget exceeded') end end; "
+                    + "local result={}; for _,k in ipairs(KEYS) do table.insert(result,redis.call('SMEMBERS',k)) end; return result";
+    static final String BOUNDED_MULTI_SMEMBERS_SHA = RedisScriptCache.sha1Hex(BOUNDED_MULTI_SMEMBERS);
     static final String BOUNDED_SINGLE_SMEMBERS =
             "local n=redis.call('SCARD',KEYS[1]); if n>tonumber(ARGV[1]) then "
                     + "return redis.error_reply('CacheDB candidate budget exceeded') end; return redis.call('SMEMBERS',KEYS[1])";

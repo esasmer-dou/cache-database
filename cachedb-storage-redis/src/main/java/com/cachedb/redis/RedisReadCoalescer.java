@@ -69,9 +69,14 @@ final class RedisReadCoalescer implements AutoCloseable {
         void onDeadline();
     }
 
+    private static final int WHEEL_BUCKETS = 64;
+    private static final int WHEEL_MASK = WHEEL_BUCKETS - 1;
     private final Semaphore asyncAdmission;
-    private final java.util.Set<DeadlineEntry> activeDeadlines =
-            java.util.concurrent.ConcurrentHashMap.newKeySet(256);
+    private final long wheelTickNanos;
+    private final long wheelOriginNanos = System.nanoTime();
+    @SuppressWarnings("unchecked")
+    private final java.util.Set<DeadlineEntry>[] deadlineWheel = new java.util.Set[WHEEL_BUCKETS];
+    private final AtomicInteger activeDeadlineCount = new AtomicInteger();
     private final AtomicBoolean sweeperParked = new AtomicBoolean();
     private final AtomicReference<Thread> deadlineSweeper = new AtomicReference<>();
     private final AtomicInteger deadlineDeliveries = new AtomicInteger();
@@ -129,10 +134,32 @@ final class RedisReadCoalescer implements AutoCloseable {
         asyncLimit = Math.addExact(config.maxQueuedRequests(),
                 Math.addExact(maxInFlight, config.maxAsyncDirect()));
         asyncAdmission = new Semaphore(asyncLimit);
+        this.wheelTickNanos = Math.max(
+                1_000_000L,
+                Math.min(20_000_000L, TimeUnit.MILLISECONDS.toNanos(Math.max(4L, config.timeoutMillis())) / 4L));
+        for (int i = 0; i < WHEEL_BUCKETS; i++) {
+            deadlineWheel[i] = java.util.concurrent.ConcurrentHashMap.newKeySet(16);
+        }
+    }
+
+    private int wheelBucketFor(long deadlineNanos) {
+        long delta = deadlineNanos - wheelOriginNanos;
+        long tick = delta <= 0L ? 0L : delta / wheelTickNanos;
+        return (int) (tick & WHEEL_MASK);
+    }
+
+    private boolean removeDeadline(DeadlineEntry entry) {
+        if (deadlineWheel[wheelBucketFor(entry.deadlineNanos())].remove(entry)) {
+            activeDeadlineCount.decrementAndGet();
+            return true;
+        }
+        return false;
     }
 
     private void registerDeadline(DeadlineEntry entry) {
-        activeDeadlines.add(entry);
+        if (deadlineWheel[wheelBucketFor(entry.deadlineNanos())].add(entry)) {
+            activeDeadlineCount.incrementAndGet();
+        }
         Thread sweeper = deadlineSweeper.get();
         if (sweeper == null) {
             Thread candidate = Thread.ofPlatform()
@@ -153,37 +180,50 @@ final class RedisReadCoalescer implements AutoCloseable {
     }
 
     private void sweepDeadlines() {
-        long maxTickNanos = Math.max(
-                1_000_000L,
-                Math.min(5_000_000L, TimeUnit.MILLISECONDS.toNanos(Math.max(4L, config.timeoutMillis())) / 4L));
+        long currentTick = 0L;
         while (true) {
-            if (activeDeadlines.isEmpty()) {
+            if (activeDeadlineCount.get() == 0) {
                 // Existing active deadlines survive close(); exit only once closed AND drained.
                 if (closed) return;
                 sweeperParked.set(true);
-                if (activeDeadlines.isEmpty() && !closed) {
+                if (activeDeadlineCount.get() == 0 && !closed) {
                     java.util.concurrent.locks.LockSupport.park();
                 }
                 sweeperParked.set(false);
+                long nowTick = Math.max(0L, (System.nanoTime() - wheelOriginNanos) / wheelTickNanos);
+                if (nowTick > currentTick + 1L) {
+                    currentTick = nowTick - 1L;
+                }
                 continue;
             }
             long now = System.nanoTime();
-            long minRemaining = maxTickNanos;
-            for (DeadlineEntry entry : activeDeadlines) {
-                long remaining = entry.deadlineNanos() - now;
-                if (remaining <= 0L) {
-                    if (activeDeadlines.remove(entry)) {
-                        try {
-                            entry.onDeadline();
-                        } catch (RuntimeException | Error failure) {
-                            LOG.log(System.Logger.Level.ERROR, "Deadline sweeper dispatch failed", failure);
+            long targetTick = Math.max(0L, (now - wheelOriginNanos) / wheelTickNanos);
+            long minRemaining = wheelTickNanos;
+            long startTick = (targetTick - currentTick >= WHEEL_BUCKETS)
+                    ? targetTick - WHEEL_BUCKETS + 1L
+                    : currentTick;
+            for (long tick = startTick; tick <= targetTick; tick++) {
+                var bucket = deadlineWheel[(int) (tick & WHEEL_MASK)];
+                if (bucket.isEmpty()) continue;
+                for (DeadlineEntry entry : bucket) {
+                    long remaining = entry.deadlineNanos() - now;
+                    if (remaining <= 0L) {
+                        if (removeDeadline(entry)) {
+                            try {
+                                entry.onDeadline();
+                            } catch (RuntimeException | Error failure) {
+                                LOG.log(System.Logger.Level.ERROR, "Deadline sweeper dispatch failed", failure);
+                            }
                         }
+                    } else if (remaining < minRemaining) {
+                        minRemaining = remaining;
                     }
-                } else if (remaining < minRemaining) {
-                    minRemaining = remaining;
                 }
             }
-            if (!activeDeadlines.isEmpty()) {
+            if (targetTick > currentTick) {
+                currentTick = targetTick;
+            }
+            if (activeDeadlineCount.get() > 0) {
                 java.util.concurrent.locks.LockSupport.parkNanos(minRemaining);
             }
         }
@@ -379,7 +419,7 @@ final class RedisReadCoalescer implements AutoCloseable {
                     }
                     for (Batch nextBatch : next) dispatch(nextBatch);
                     try {
-                        if (activeDeadlines.remove(batchAlarm)) {
+                        if (removeDeadline(batchAlarm)) {
                             alarmDone.set(true);
                         }
                         if (deliveryClaimed.compareAndSet(false, true)) {
@@ -406,7 +446,7 @@ final class RedisReadCoalescer implements AutoCloseable {
                 }
             });
         } catch (Throwable dispatchFailure) {
-            if (activeDeadlines.remove(batchAlarm)) alarmDone.set(true);
+            if (removeDeadline(batchAlarm)) alarmDone.set(true);
             lock.lock();
             try {
                 inFlight--;
@@ -694,6 +734,7 @@ final class RedisReadCoalescer implements AutoCloseable {
     }
 
     private Batch dispatchOrRetain(List<Batch> next, boolean retain) {
+        if (next.isEmpty()) return null;
         // Retain only one wholly synchronous successor; mixed/async and siblings still need workers.
         if (retain && next.size() == 1 && next.getFirst().synchronousOnly()) {
             Batch successor = next.getFirst();
@@ -752,7 +793,10 @@ final class RedisReadCoalescer implements AutoCloseable {
 
     /** Caller holds lock; callbacks, network I/O and waiting are forbidden in this method. */
     private List<Batch> drain() {
-        var next = new ArrayList<Batch>(maxInFlight);
+        if (closed || queue.isEmpty() || inFlight >= maxInFlight || !deliveryAvailable()) {
+            return List.of();
+        }
+        var next = new ArrayList<Batch>(Math.min(maxInFlight - inFlight, queue.size()));
         int identities = config.enabled() ? config.maxBatchKeys() : 1;
         while (!closed && inFlight < maxInFlight && deliveryAvailable()) {
             if (queue.isEmpty()) break;
@@ -837,7 +881,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         lock.lock();
         try {
             return new State(inFlight, asyncDirect, syncDirect, queueReservations, queuedBytes,
-                    asyncLimit - asyncAdmission.availablePermits(), activeDeadlines.size(), deadlineDeliveries.get(),
+                    asyncLimit - asyncAdmission.availablePermits(), activeDeadlineCount.get(), deadlineDeliveries.get(),
                     reservedReplyBytes, deliveryBatches, (int) queue.stream().filter(request -> request.individual).count(),
                     syncOverflowWaiters, syncOverflowBytes);
         } finally {
@@ -934,7 +978,7 @@ final class RedisReadCoalescer implements AutoCloseable {
 
         void armDeadline() {
             registerDeadline(this);
-            if (deliveryClaimed.get()) activeDeadlines.remove(this);
+            if (deliveryClaimed.get()) removeDeadline(this);
         }
 
         void dispatchExpiry() {
@@ -967,7 +1011,7 @@ final class RedisReadCoalescer implements AutoCloseable {
 
         void cancelAlarm() {
             alarmState.compareAndSet(0, 2); // Prevent a cancellation/expiry-start race from bypassing admission.
-            activeDeadlines.remove(this);
+            removeDeadline(this);
         }
 
         void expire() {

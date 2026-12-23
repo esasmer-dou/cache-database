@@ -232,59 +232,95 @@ public class StoragePerformanceCollector {
         return tag.trim();
     }
 
-    private static final class LatencyAccumulator {
+    /**
+     * Cache-line-isolated latency stripe (64B padded on both sides) eliminating cross-core
+     * RFO cache-line ping-pong and ARM64 {@code STLR} release barriers on every Redis/SQL op.
+     */
+    private static final class PaddedLatencyStripe {
+        private static final int STRIPE_SAMPLES = 16;
+        private static final int STRIPE_SAMPLE_MASK = STRIPE_SAMPLES - 1;
+        private static final VarHandle MAX_VH;
+        private static final VarHandle LAST_VH;
+        private static final VarHandle EPOCH_VH;
         private static final VarHandle LONG_ARRAY = MethodHandles.arrayElementVarHandle(long[].class);
+
+        static {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                MAX_VH = lookup.findVarHandle(PaddedLatencyStripe.class, "maxMicros", long.class);
+                LAST_VH = lookup.findVarHandle(PaddedLatencyStripe.class, "lastMicros", long.class);
+                EPOCH_VH = lookup.findVarHandle(PaddedLatencyStripe.class, "lastObservedAtEpochMillis", long.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
+        @SuppressWarnings("unused")
+        long p1, p2, p3, p4, p5, p6, p7;
+        volatile long maxMicros;
+        volatile long lastMicros;
+        volatile long lastObservedAtEpochMillis;
+        int sampleCursor;
+        // 16B array header + 22*8B = 192B (exact 3x 64B cache lines) to eliminate TLAB false sharing across stripes.
+        final long[] samples = new long[STRIPE_SAMPLES + 6];
+        @SuppressWarnings("unused")
+        long q1, q2, q3, q4, q5, q6, q7;
+
+        PaddedLatencyStripe() {
+            Arrays.fill(samples, 0, STRIPE_SAMPLES, LatencyAccumulator.UNSET);
+        }
+
+        void record(long normalized, long nowMillis) {
+            long curMax = (long) MAX_VH.getOpaque(this);
+            if (normalized > curMax) {
+                while (normalized > curMax) {
+                    long witness = (long) MAX_VH.compareAndExchange(this, curMax, normalized);
+                    if (witness == curMax) break;
+                    curMax = witness;
+                }
+            }
+            if ((long) LAST_VH.getOpaque(this) != normalized) {
+                LAST_VH.setOpaque(this, normalized);
+            }
+            if ((long) EPOCH_VH.getOpaque(this) != nowMillis) {
+                EPOCH_VH.setOpaque(this, nowMillis);
+            }
+            int idx = (sampleCursor++) & STRIPE_SAMPLE_MASK;
+            LONG_ARRAY.setOpaque(samples, idx, normalized);
+        }
+
+        void clear() {
+            MAX_VH.setRelease(this, 0L);
+            LAST_VH.setRelease(this, 0L);
+            EPOCH_VH.setRelease(this, 0L);
+            sampleCursor = 0;
+            for (int i = 0; i < STRIPE_SAMPLES; i++) {
+                LONG_ARRAY.setRelease(samples, i, LatencyAccumulator.UNSET);
+            }
+        }
+    }
+
+    private static final class LatencyAccumulator {
+        private static final int STRIPE_COUNT = 16;
+        private static final int STRIPE_MASK = STRIPE_COUNT - 1;
         private static final long UNSET = -1L;
 
         private final LongAdder operationCount = new LongAdder();
         private final LongAdder totalMicros = new LongAdder();
-        private final AtomicLong maxMicros = new AtomicLong();
-        private final AtomicLong lastMicros = new AtomicLong();
-        private final AtomicLong lastObservedAtEpochMillis = new AtomicLong();
-        private final AtomicLong sampleIndex = new AtomicLong();
-        private volatile boolean ringFull;
-        private final long[] samples = new long[SAMPLE_LIMIT];
+        private final PaddedLatencyStripe[] stripes = new PaddedLatencyStripe[STRIPE_COUNT];
 
         LatencyAccumulator() {
-            Arrays.fill(samples, UNSET);
+            for (int i = 0; i < STRIPE_COUNT; i++) {
+                stripes[i] = new PaddedLatencyStripe();
+            }
         }
 
         void record(long elapsedMicros, long nowMillis) {
             long normalized = Math.max(0L, elapsedMicros);
             operationCount.increment();
             totalMicros.add(normalized);
-            long currentMax = maxMicros.getOpaque();
-            if (normalized > currentMax) {
-                updateMax(normalized, currentMax);
-            }
-            if (lastMicros.getOpaque() != normalized) {
-                lastMicros.setOpaque(normalized);
-            }
-            if (lastObservedAtEpochMillis.getOpaque() != nowMillis) {
-                lastObservedAtEpochMillis.setOpaque(nowMillis);
-            }
-            int slot;
-            if (!ringFull) {
-                long idx = sampleIndex.getAndIncrement();
-                if (idx >= SAMPLE_LIMIT - 1) {
-                    ringFull = true;
-                }
-                slot = (int) (idx & SAMPLE_MASK);
-            } else {
-                slot = java.util.concurrent.ThreadLocalRandom.current().nextInt(SAMPLE_LIMIT);
-            }
-            LONG_ARRAY.setRelease(samples, slot, normalized);
-        }
-
-        private void updateMax(long candidate, long observed) {
-            long current = observed;
-            while (candidate > current) {
-                long witness = maxMicros.compareAndExchangeRelease(current, candidate);
-                if (witness == current) {
-                    return;
-                }
-                current = witness;
-            }
+            long tid = Thread.currentThread().threadId();
+            stripes[(int) ((tid ^ (tid >>> 6)) & STRIPE_MASK)].record(normalized, nowMillis);
         }
 
         LatencyMetricSnapshot snapshot() {
@@ -294,15 +330,31 @@ public class StoragePerformanceCollector {
             }
             long[] buffer = new long[SAMPLE_LIMIT];
             int collected = 0;
-            for (int i = 0; i < SAMPLE_LIMIT; i++) {
-                long value = (long) LONG_ARRAY.getAcquire(samples, i);
-                if (value != UNSET) {
-                    buffer[collected++] = value;
+            long max = 0L;
+            long latestEpoch = 0L;
+            long latestMicros = 0L;
+            for (int s = 0; s < STRIPE_COUNT; s++) {
+                PaddedLatencyStripe stripe = stripes[s];
+                long sMax = (long) PaddedLatencyStripe.MAX_VH.getAcquire(stripe);
+                if (sMax > max) {
+                    max = sMax;
+                }
+                long sEpoch = (long) PaddedLatencyStripe.EPOCH_VH.getAcquire(stripe);
+                long sLast = (long) PaddedLatencyStripe.LAST_VH.getAcquire(stripe);
+                if (sEpoch >= latestEpoch && (sEpoch > latestEpoch || sLast > latestMicros)) {
+                    latestEpoch = sEpoch;
+                    latestMicros = sLast;
+                }
+                long[] sSamples = stripe.samples;
+                for (int i = 0; i < PaddedLatencyStripe.STRIPE_SAMPLES && collected < SAMPLE_LIMIT; i++) {
+                    long value = (long) PaddedLatencyStripe.LONG_ARRAY.getAcquire(sSamples, i);
+                    if (value != UNSET) {
+                        buffer[collected++] = value;
+                    }
                 }
             }
             if (collected == 0) {
-                long fallback = lastMicros.get();
-                buffer[0] = fallback;
+                buffer[0] = latestMicros;
                 collected = 1;
             } else {
                 Arrays.sort(buffer, 0, collected);
@@ -312,22 +364,17 @@ public class StoragePerformanceCollector {
                     totalMicros.sum() / Math.max(1L, count),
                     percentile(buffer, collected, 0.95d),
                     percentile(buffer, collected, 0.99d),
-                    maxMicros.get(),
-                    lastMicros.get(),
-                    lastObservedAtEpochMillis.get()
+                    max,
+                    latestMicros,
+                    latestEpoch
             );
         }
 
         void clear() {
             operationCount.reset();
             totalMicros.reset();
-            maxMicros.set(0L);
-            lastMicros.set(0L);
-            lastObservedAtEpochMillis.set(0L);
-            sampleIndex.set(0L);
-            ringFull = false;
-            for (int i = 0; i < SAMPLE_LIMIT; i++) {
-                LONG_ARRAY.setRelease(samples, i, UNSET);
+            for (int i = 0; i < STRIPE_COUNT; i++) {
+                stripes[i].clear();
             }
         }
 

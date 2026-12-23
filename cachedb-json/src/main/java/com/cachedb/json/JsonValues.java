@@ -470,6 +470,35 @@ public final class JsonValues {
         return value == null ? null : decode.apply(value);
     }
 
+    public static <E extends Enum<E>> E enumValue(
+            JsonTokenReader reader, JsonCodecLimits limits, E[] values) throws IOException {
+        return reader.nextEnumOrNull(values);
+    }
+
+    public static java.util.UUID uuid(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextUuidOrNull();
+    }
+
+    public static java.time.Instant instant(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextInstantOrNull();
+    }
+
+    public static java.time.LocalDate localDate(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextLocalDateOrNull();
+    }
+
+    public static java.time.LocalTime localTime(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextLocalTimeOrNull();
+    }
+
+    public static java.time.LocalDateTime localDateTime(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextLocalDateTimeOrNull();
+    }
+
+    public static java.time.OffsetDateTime offsetDateTime(JsonTokenReader reader, JsonCodecLimits limits) throws IOException {
+        return reader.nextOffsetDateTimeOrNull();
+    }
+
     public static <T> List<T> list(JsonTokenReader reader, JsonCodecLimits limits, TokenReader<T> decoder)
             throws IOException {
         if (reader.isNull()) return null;
@@ -514,6 +543,36 @@ public final class JsonValues {
             throw new IOException("JSON string budget exceeded");
         }
         writer.trustedAsciiString(value);
+    }
+
+    public static void uuid(JsonTokenWriter writer, java.util.UUID value, JsonCodecLimits limits)
+            throws IOException {
+        writer.value(value);
+    }
+
+    public static void instant(JsonTokenWriter writer, java.time.Instant value, JsonCodecLimits limits)
+            throws IOException {
+        writer.value(value);
+    }
+
+    public static void localDate(JsonTokenWriter writer, java.time.LocalDate value, JsonCodecLimits limits)
+            throws IOException {
+        writer.value(value);
+    }
+
+    public static void localTime(JsonTokenWriter writer, java.time.LocalTime value, JsonCodecLimits limits)
+            throws IOException {
+        writer.value(value);
+    }
+
+    public static void localDateTime(JsonTokenWriter writer, java.time.LocalDateTime value, JsonCodecLimits limits)
+            throws IOException {
+        writer.value(value);
+    }
+
+    public static void offsetDateTime(JsonTokenWriter writer, java.time.OffsetDateTime value, JsonCodecLimits limits)
+            throws IOException {
+        writer.value(value);
     }
 
     /** Pre-quotes plain ASCII enum names once at class initialization; returns {@code null} if any constant needs escaping. */

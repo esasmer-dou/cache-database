@@ -27,11 +27,11 @@ public final class CacheTenantContext {
         if (tenant == null || tenant.isBlank() || tenant.length() > 256) throw new IllegalArgumentException("Invalid tenant identity");
         return tenant;
     }
-    public static Scope withTenant(String tenant) { return bind(new Captured(checked(tenant), false)); }
+    public static Scope withTenant(String tenant) { return bind(checked(tenant), false); }
     /** Masks ambient tenant AND administrative authority for a lexical bridge invocation. */
-    public static Scope empty() { return bind(EMPTY); }
+    public static Scope empty() { return bind(null, false); }
     /** Trusted maintenance entry point; never derive this permission from request data. */
-    public static Scope administrative() { return bind(ADMIN); }
+    public static Scope administrative() { return bind(null, true); }
     private static Captured capture() {
         Scope scope = CURRENT.get();
         if (scope == null) return EMPTY;
@@ -39,9 +39,12 @@ public final class CacheTenantContext {
         return new Captured(scope.tenant, scope.administrative);
     }
     private static Scope bind(Captured captured) {
+        return bind(captured.tenant, captured.administrative);
+    }
+    private static Scope bind(String tenant, boolean administrative) {
         Scope previous = CURRENT.get();
         if (previous != null && previous.depth >= 64) throw new IllegalStateException("Tenant scope nesting exceeds 64");
-        Scope scope = new Scope(captured.tenant, captured.administrative, previous); CURRENT.set(scope); return scope;
+        Scope scope = new Scope(tenant, administrative, previous); CURRENT.set(scope); return scope;
     }
     private static void restore(Scope scope) {
         scope.closed = true;
@@ -57,7 +60,10 @@ public final class CacheTenantContext {
         }
     }
     public static void runWithTenant(String tenant, Runnable task) {
-        Objects.requireNonNull(task); runCaptured(new Captured(checked(tenant), false), task);
+        Objects.requireNonNull(task);
+        Scope scope = bind(checked(tenant), false);
+        try { task.run(); }
+        finally { restore(scope); }
     }
     public static <V> V callWithTenant(String tenant, Callable<V> task) throws Exception {
         Objects.requireNonNull(task);

@@ -40,8 +40,10 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             new java.util.concurrent.ConcurrentHashMap<>(16);
     private final java.util.concurrent.ConcurrentHashMap<PatchShapePlan, String> patchOpenJsonSqlCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
+    private static final int DEDICATED_RING_SIZE = 64;
+    private static final int DEDICATED_RING_MASK = DEDICATED_RING_SIZE - 1;
     private final java.util.concurrent.atomic.AtomicReferenceArray<java.lang.ref.WeakReference<Connection>>
-            configuredDedicatedLockTimeout = new java.util.concurrent.atomic.AtomicReferenceArray<>(16);
+            configuredDedicatedLockTimeout = new java.util.concurrent.atomic.AtomicReferenceArray<>(DEDICATED_RING_SIZE);
     private final ThreadLocal<StatementCache> activeStatementCache = new ThreadLocal<>();
 
     private record SqlShapeKey(
@@ -63,6 +65,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             String deleteOpenJsonSql,
             String updateSql,
             String insertSql,
+            String singleRowCompoundUpsertSql,
             String upsertOpenJsonSql,
             String currentVersionsOpenJsonSql,
             List<String> updateColNames,
@@ -186,7 +189,16 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                                 && options.restoreLockTimeoutAfterTransaction()
                                 && toSqlServerIsolationCode(options.transactionIsolation()) > 0;
                         SessionSettings batchSettings = createSessionSettings(connection, compoundHandled);
-                        Integer perChunkIsolation = compoundHandled ? null : options.transactionIsolation();
+                        Integer targetIsolation = compoundHandled ? null : options.transactionIsolation();
+                        int previousIsolation = -1;
+                        boolean hoistedIsolationChanged = false;
+                        if (targetIsolation != null) {
+                            previousIsolation = connection.getTransactionIsolation();
+                            if (previousIsolation != targetIsolation) {
+                                connection.setTransactionIsolation(targetIsolation);
+                                hoistedIsolationChanged = true;
+                            }
+                        }
                         boolean applied = false;
                         try (StatementCache sharedStatements = new StatementCache(connection)) {
                             if (batchSettings != null) {
@@ -195,11 +207,14 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                             }
                             for (int start = 0; start < operations.size(); start += chunkSize) {
                                 int end = Math.min(operations.size(), start + chunkSize);
-                                executeInTransaction(connection, prepared.slice(start, end), perChunkIsolation, null, sharedStatements);
+                                executeInTransaction(connection, prepared.slice(start, end), null, null, sharedStatements);
                             }
                         } finally {
                             if (applied) {
                                 batchSettings.restore(connection);
+                            }
+                            if (hoistedIsolationChanged) {
+                                connection.setTransactionIsolation(previousIsolation);
                             }
                         }
                     }
@@ -252,7 +267,8 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 // Dedicated pool: apply SET LOCK_TIMEOUT once per physical SQL Server connection.
                 if (realMssql) {
                     Connection physical = JdbcWriteBehindSupport.physicalConnection(connection);
-                    int slot = System.identityHashCode(physical) & 15;
+                    int h = System.identityHashCode(physical);
+                    int slot = (h ^ (h >>> 16)) & DEDICATED_RING_MASK;
                     var ref = configuredDedicatedLockTimeout.get(slot);
                     if (ref != null && ref.get() == physical) {
                         return;
@@ -559,6 +575,13 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             return index;
         }
 
+        if (batch.size() == 1
+                && plan.singleRowCompoundUpsertSql() != null
+                && isRealSqlServer(statements.connection())) {
+            upsertSingleCompound(statements, plan, batch.get(0));
+            return index;
+        }
+
         List<String> updateColNames = plan.updateColNames();
         JdbcWriteBehindSupport.ColumnKind[] updateKinds = plan.updateKinds();
         JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
@@ -678,12 +701,13 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                     ? dialect.deleteOpenJsonSql(template, dialect.sqlCastType(idType))
                     : null;
             computed = new MssqlShapePlan(
-                    dialect.deleteSql(template), deleteOpenJsonSql, null, null, null, null,
+                    dialect.deleteSql(template), deleteOpenJsonSql, null, null, null, null, null,
                     List.of(), null, List.of(), null, idKind, openJsonIdEligible, false);
         } else {
             List<Map.Entry<String, String>> templateEntries = entries(template);
             String updateSql = dialect.updateSql(template, templateEntries);
             String insertSql = dialect.insertSql(template, templateEntries);
+            String singleCompoundSql = dialect.singleRowCompoundUpsertSql(template, templateEntries);
             String openJsonSql = openJsonIdEligible
                     ? dialect.currentVersionsOpenJsonSql(template, dialect.sqlCastType(idType))
                     : null;
@@ -720,6 +744,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                     null,
                     updateSql,
                     insertSql,
+                    singleCompoundSql,
                     upsertOpenJsonSql,
                     openJsonSql,
                     List.copyOf(updateColNames),
@@ -848,6 +873,28 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             case INSTANT, OFFSET_DATE_TIME -> "DATETIMEOFFSET(7)";
             default -> null;
         };
+    }
+
+    private void upsertSingleCompound(
+            StatementCache statements, MssqlShapePlan plan, QueuedWriteOperation operation) throws SQLException {
+        PreparedStatement statement = statements.get(plan.singleRowCompoundUpsertSql());
+        Map<String, String> cols = operation.columns();
+        List<String> updateCols = plan.updateColNames();
+        JdbcWriteBehindSupport.ColumnKind[] updateKinds = plan.updateKinds();
+        List<String> insertCols = plan.insertColNames();
+        JdbcWriteBehindSupport.ColumnKind[] insertKinds = plan.insertKinds();
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
+        int p = 1;
+        for (int c = 0; c < updateCols.size(); c++) {
+            JdbcWriteBehindSupport.bindTypedValue(statement, p++, cols.get(updateCols.get(c)), updateKinds[c]);
+        }
+        JdbcWriteBehindSupport.bindTypedValue(statement, p++, operation.id(), idKind);
+        statement.setLong(p++, operation.version());
+        for (int c = 0; c < insertCols.size(); c++) {
+            JdbcWriteBehindSupport.bindTypedValue(statement, p++, cols.get(insertCols.get(c)), insertKinds[c]);
+        }
+        JdbcWriteBehindSupport.bindTypedValue(statement, p, operation.id(), idKind);
+        statement.execute();
     }
 
     private void upsertOpenJson(

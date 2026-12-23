@@ -178,6 +178,12 @@ public final class JcaFieldEncryption {
         return new BatchSession(namespace, rowId);
     }
 
+    /** Opens a row-scoped blind-index session reusing one permit, Mac slot, and key lookup across columns. */
+    public BatchSession openBlindIndexSession(String namespace) {
+        CryptoSupport.component(namespace, MAX_NAMESPACE_BYTES);
+        return new BatchSession(namespace, null);
+    }
+
     /** Row-scoped reusable crypto context for multi-column encrypted entity codecs. */
     public final class BatchSession implements AutoCloseable {
         private final String namespace;
@@ -205,8 +211,10 @@ public final class JcaFieldEncryption {
                     permitHeld = true;
                 }
                 CryptoSlot borrowed = borrowSlot();
-                this.aadPrefixLen = CryptoSupport.encodeAadPrefix(namespace, rowId, borrowed.aadPrefixBuf);
-                borrowed.aadPrefixDirty = this.aadPrefixLen;
+                if (rowId != null) {
+                    this.aadPrefixLen = CryptoSupport.encodeAadPrefix(namespace, rowId, borrowed.aadPrefixBuf);
+                    borrowed.aadPrefixDirty = this.aadPrefixLen;
+                }
                 this.slot = borrowed;
             }
             return slot;
@@ -234,6 +242,7 @@ public final class JcaFieldEncryption {
         }
 
         public String encrypt(String keyRing, String column, String plaintext) {
+            if (rowId == null) throw new IllegalStateException("BatchSession requires rowId for encrypt");
             if (!keyRing.equals(cachedCurrentRing)) {
                 CryptoSupport.name(keyRing);
             }
@@ -297,6 +306,7 @@ public final class JcaFieldEncryption {
         }
 
         public String decrypt(String keyRing, String column, String envelope) {
+            if (rowId == null) throw new IllegalStateException("BatchSession requires rowId for decrypt");
             if (!keyRing.equals(cachedByIdRing)) {
                 CryptoSupport.name(keyRing);
             }
@@ -310,7 +320,15 @@ public final class JcaFieldEncryption {
             }
             try { CryptoSupport.nameSlice(envelope, PREFIX.length(), separator); }
             catch (CacheEncryptionException invalid) { throw new CacheEncryptionException(INVALID_ENVELOPE); }
-            String keyId = envelope.substring(PREFIX.length(), separator);
+            int keyIdLen = separator - PREFIX.length();
+            KeyMaterial cachedKey = null;
+            if (keyRing.equals(cachedByIdRing)
+                    && cachedByIdKey != null
+                    && cachedByIdKeyId != null
+                    && cachedByIdKeyId.length() == keyIdLen
+                    && envelope.regionMatches(PREFIX.length(), cachedByIdKeyId, 0, keyIdLen)) {
+                cachedKey = cachedByIdKey;
+            }
             int packedLen = CryptoSupport.decodedBase64UrlLength(envelope, separator + 1);
             if (packedLen < NONCE_BYTES + TAG_BYTES) throw new CacheEncryptionException(INVALID_ENVELOPE);
             int plainLen = packedLen - NONCE_BYTES - TAG_BYTES;
@@ -330,7 +348,7 @@ public final class JcaFieldEncryption {
                     clear = null;
                     CryptoSupport.decodeCanonicalBase64UrlInto(envelope, separator + 1, packed);
                 }
-                KeyMaterial key = resolveById(keyRing, keyId);
+                KeyMaterial key = cachedKey != null ? cachedKey : resolveById(keyRing, envelope.substring(PREFIX.length(), separator));
                 s.cipher.init(Cipher.DECRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, packed, 0, NONCE_BYTES));
                 s.cipher.updateAAD(s.aadPrefixBuf, 0, aadPrefixLen);
                 s.scratchDirty = Math.max(s.scratchDirty,
@@ -354,6 +372,35 @@ public final class JcaFieldEncryption {
                 throw new CacheEncryptionException(CRYPTO_FAILURE);
             } finally {
                 if (heapClear != null) Arrays.fill(heapClear, (byte) 0);
+            }
+        }
+
+        public String blindIndex(String keyRing, String column, String plaintext) {
+            if (!keyRing.equals(cachedCurrentRing)) {
+                CryptoSupport.name(keyRing);
+            }
+            CryptoSupport.component(column, MAX_COLUMN_BYTES);
+            if (plaintext == null) return null;
+            CryptoSupport.textLength(plaintext, MAX_FIELD_BYTES);
+            try {
+                CryptoSlot s = ensureSlot();
+                KeyMaterial key = resolveCurrent(keyRing);
+                s.initMacIfNeeded(key.blindIndexKey());
+                s.scratchDirty = Math.max(s.scratchDirty,
+                        CryptoSupport.updateBlindDomain(s.mac, keyRing, namespace, column, s.scratch));
+                s.scratchDirty = Math.max(s.scratchDirty,
+                        CryptoSupport.updateMacUtf8(s.mac, plaintext, s.scratch));
+                s.mac.doFinal(s.scratch, 0);
+                int outLen = 4 + ((HMAC_SHA256_BYTES * 4 + 2) / 3);
+                int outOff = HMAC_SHA256_BYTES;
+                byte[] scratch = s.scratch;
+                scratch[outOff] = '~'; scratch[outOff + 1] = 'B'; scratch[outOff + 2] = '1'; scratch[outOff + 3] = ':';
+                CryptoSupport.encodeBase64Url(scratch, 0, HMAC_SHA256_BYTES, scratch, outOff + 4);
+                s.scratchDirty = Math.max(s.scratchDirty, outOff + outLen);
+                return new String(scratch, outOff, outLen, StandardCharsets.US_ASCII);
+            } catch (GeneralSecurityException | java.security.ProviderException failure) {
+                this.slot = null;
+                throw new CacheEncryptionException(CRYPTO_FAILURE);
             }
         }
 

@@ -282,6 +282,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
     }
 
     private void runLoop(String consumerName) {
+        long clusterIdleBackoffMillis = 1L;
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
                 XReadGroupParams params = selectBlockingReadParams();
@@ -297,6 +298,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 }
                 if (hasEntries(responses)) {
                     markProgress(now);
+                    clusterIdleBackoffMillis = 1L;
                 }
                 if (!hasEntries(responses)
                         && config.recoverPendingEntries()
@@ -316,12 +318,20 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
                 }
 
                 if (!hasEntries(responses)) {
-                    sleepQuietly(config.idleSleepMillis());
+                    long maxIdle = Math.max(1L, config.idleSleepMillis());
+                    if (params == nonBlockingReadParams && jedis.clustered()) {
+                        long sleepMs = Math.min(clusterIdleBackoffMillis, maxIdle);
+                        clusterIdleBackoffMillis = Math.min(maxIdle, clusterIdleBackoffMillis << 1);
+                        sleepQuietly(sleepMs);
+                    } else {
+                        sleepQuietly(maxIdle);
+                    }
                     continue;
                 }
 
                 if (claimedRecoveryEntries) {
                     markProgress(now);
+                    clusterIdleBackoffMillis = 1L;
                 }
 
                 long currentBacklog = backlogLength(now);
@@ -567,6 +577,15 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         return atomic;
     }
 
+    private static final String[] COMPACT_HMGET_UNPROTECTED_FIELDS = {
+        RedisCompactStreamCodec.FIELD_NAME,
+        "namespace",
+        "id",
+        "entity",
+        "version",
+        "type"
+    };
+
     private static final String[] COMPACT_HMGET_BASE_FIELDS = {
         RedisCompactStreamCodec.FIELD_NAME,
         "namespace",
@@ -594,16 +613,20 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         String[][] hmgetFields = compactCandidate ? new String[groupCount][] : null;
         if (compactCandidate) {
             for (int i = 0; i < groupCount; i++) {
-                String delCol = mapper.deletedColumnForNamespace(tokenGroups.get(i).namespace());
+                CompactionTokenGroup tg = tokenGroups.get(i);
+                String delCol = mapper.deletedColumnForNamespace(tg.namespace());
                 if (delCol == null) {
                     hmgetFields[i] = null;
-                } else if (delCol.isEmpty()) {
-                    hmgetFields[i] = COMPACT_HMGET_BASE_FIELDS;
                 } else {
-                    String[] withDel = java.util.Arrays.copyOf(
-                            COMPACT_HMGET_BASE_FIELDS, COMPACT_HMGET_BASE_FIELDS.length + 1);
-                    withDel[COMPACT_HMGET_BASE_FIELDS.length] = "col:" + delCol;
-                    hmgetFields[i] = withDel;
+                    boolean hasGen = tg.entry().getFields().containsKey("tenantGeneration");
+                    String[] base = hasGen ? COMPACT_HMGET_BASE_FIELDS : COMPACT_HMGET_UNPROTECTED_FIELDS;
+                    if (delCol.isEmpty()) {
+                        hmgetFields[i] = base;
+                    } else {
+                        String[] withDel = java.util.Arrays.copyOf(base, base.length + 1);
+                        withDel[base.length] = "col:" + delCol;
+                        hmgetFields[i] = withDel;
+                    }
                 }
             }
         }
@@ -1114,8 +1137,10 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
         while (attempts <= retryPolicy.maxRetries()) {
             try (var scope = trace.restore(pendingEntry.operation().traceMetadata())) {
                 flusher.flush(pendingEntry.operation());
-                markDurable(pendingEntry.operation());
-                acknowledgeOrDefer(pendingEntry);
+                if (!tryFusedFlushFinalize(List.of(pendingEntry))) {
+                    markDurable(pendingEntry.operation());
+                    acknowledgeOrDefer(pendingEntry);
+                }
                 flushedCount.incrementAndGet();
                 return;
             } catch (SQLException | RuntimeException exception) {

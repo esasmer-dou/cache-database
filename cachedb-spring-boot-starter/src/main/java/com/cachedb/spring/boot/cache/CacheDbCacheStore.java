@@ -49,7 +49,8 @@ final class CacheDbCacheStore {
               return redis.error_reply('Invalid Spring Cache generation metadata')
             end
             local metaTtl=tonumber(ARGV[5])
-            local renewFloor=metaTtl - 5000
+            local valTtl=tonumber(ARGV[6])
+            local renewFloor=math.min(metaTtl - 5000, valTtl + 10000)
             if not fresh then
               if redis.call('PTTL',KEYS[1]) < renewFloor then redis.call('PEXPIRE',KEYS[1],ARGV[5]) end
               if redis.call('PTTL',KEYS[2]) < renewFloor then redis.call('PEXPIRE',KEYS[2],ARGV[5]) end
@@ -65,12 +66,16 @@ final class CacheDbCacheStore {
             end
             if #revision ~= 36 then return redis.error_reply('Invalid Spring Cache key version') end
             local function value()
-              if redis.call('STRLEN',KEYS[4]) > tonumber(ARGV[7]) then
+              local vlen=redis.call('STRLEN',KEYS[4])
+              if vlen > tonumber(ARGV[7]) then
                 return redis.error_reply('Spring Cache value byte limit exceeded')
               end
               local payload=redis.call('GET',KEYS[4])
+              if not payload then
+                return {2,incarnation,generation,revision,false,-2,0}
+              end
               local ttl=redis.call('PTTL',KEYS[4])
-              if payload and (ttl < 0 or ttl > tonumber(ARGV[6])) then
+              if ttl < 0 or ttl > tonumber(ARGV[6]) then
                 return redis.error_reply('Spring Cache value TTL is invalid')
               end
               return {2,incarnation,generation,revision,payload,ttl,0}
@@ -134,7 +139,8 @@ final class CacheDbCacheStore {
             CacheDbCacheInvalidationCoordinator invalidations) {
         this.redis = redis; this.config = config; this.invalidations = invalidations;
         long ttlMillis = config.ttl().toMillis();
-        metadataTtl = Long.toString(ttlMillis + 60000);
+        long headroom = Math.max(60_000L, Math.min(ttlMillis, 600_000L));
+        metadataTtl = Long.toString(ttlMillis + headroom);
         valueTtl = Long.toString(ttlMillis);
         maxValueBytesStr = Integer.toString(config.maxValueBytes());
     }

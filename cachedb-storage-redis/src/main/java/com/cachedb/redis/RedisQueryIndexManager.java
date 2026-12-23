@@ -2004,6 +2004,58 @@ public final class RedisQueryIndexManager<T, ID> {
                         + " route contract before serving production traffic.");
     }
 
+    public boolean needsSynchronousWarm(QuerySpec querySpec) {
+        if (querySpec == null || !config.cacheWarmingEnabled()) {
+            return false;
+        }
+        QueryGroup root = querySpec.rootGroup();
+        if (root == null || root.nodes().isEmpty()) {
+            return false;
+        }
+        while (root.nodes().size() == 1 && root.nodes().get(0) instanceof QueryGroup inner) {
+            root = inner;
+        }
+        if (root.nodes().isEmpty()) {
+            return false;
+        }
+        if (!hasMultiChildAndGroup(root)) {
+            return false;
+        }
+        if (root.operator() == QueryGroupOperator.AND) {
+            List<QueryNode> children = root.nodes();
+            int childCount = children.size();
+            if (childCount >= 2 && childCount <= 64) {
+                boolean allSingleSet = true;
+                for (int i = 0; i < childCount; i++) {
+                    if (singleSetKey(children.get(i)) == null) {
+                        allSingleSet = false;
+                        break;
+                    }
+                }
+                if (allSingleSet) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasMultiChildAndGroup(QueryNode node) {
+        if (!(node instanceof QueryGroup group)) {
+            return false;
+        }
+        List<QueryNode> children = group.nodes();
+        if (group.operator() == QueryGroupOperator.AND && children.size() >= 2) {
+            return true;
+        }
+        for (int i = 0, n = children.size(); i < n; i++) {
+            if (hasMultiChildAndGroup(children.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void warm(QuerySpec querySpec) {
         validateProtectedQuery(querySpec);
         if (!config.cacheWarmingEnabled()) {
@@ -2015,7 +2067,24 @@ public final class RedisQueryIndexManager<T, ID> {
                 return;
             }
             try {
-                warmNode(querySpec.rootGroup());
+                ArrayList<QueryNode> leafFilters = new ArrayList<>();
+                collectLeafFilters(querySpec.rootGroup(), leafFilters);
+                PrefetchedPlannerData prefetched = leafFilters.isEmpty() ? null : prefetchPlannerData(leafFilters);
+                PrefetchedPlannerData prev = prefetched != null ? activePrefetchedPlanner.get() : null;
+                if (prefetched != null) {
+                    activePrefetchedPlanner.set(prefetched);
+                }
+                try {
+                    warmNode(querySpec.rootGroup());
+                } finally {
+                    if (prefetched != null) {
+                        if (prev == null) {
+                            activePrefetchedPlanner.remove();
+                        } else {
+                            activePrefetchedPlanner.set(prev);
+                        }
+                    }
+                }
             } catch (RuntimeException exception) {
                 markIndexFeaturesDegradedSafely();
             }
@@ -2023,6 +2092,19 @@ public final class RedisQueryIndexManager<T, ID> {
             throw exception;
         } catch (Exception impossible) {
             throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static void collectLeafFilters(QueryNode node, List<QueryNode> out) {
+        if (node instanceof QueryFilter) {
+            out.add(node);
+            return;
+        }
+        if (node instanceof QueryGroup group) {
+            List<QueryNode> children = group.nodes();
+            for (int i = 0, n = children.size(); i < n; i++) {
+                collectLeafFilters(children.get(i), out);
+            }
         }
     }
 
@@ -2090,7 +2172,13 @@ public final class RedisQueryIndexManager<T, ID> {
                         }
                     }
                 }
-                rank += chunkSize;
+                rank += batch.size();
+                if (batch.size() < chunkSize) {
+                    break;
+                }
+                if (chunkSize < 1024) {
+                    chunkSize = Math.min(1024, chunkSize << 1);
+                }
             }
 
             if (ordered.isEmpty()) {
@@ -3460,10 +3548,10 @@ public final class RedisQueryIndexManager<T, ID> {
         } else {
             long[] childCardinalities = new long[childCount];
             Integer[] order = new Integer[childCount];
-            Map<String, Long> prefetched = prefetchChildCardinalities(rawChildren);
-            Map<String, Long> previousPrefetched = prefetched != null ? activePrefetchedCards.get() : null;
+            PrefetchedPlannerData prefetched = prefetchPlannerData(rawChildren);
+            PrefetchedPlannerData previousPrefetched = prefetched != null ? activePrefetchedPlanner.get() : null;
             if (prefetched != null) {
-                activePrefetchedCards.set(prefetched);
+                activePrefetchedPlanner.set(prefetched);
             }
             try {
                 for (int i = 0; i < childCount; i++) {
@@ -3473,9 +3561,9 @@ public final class RedisQueryIndexManager<T, ID> {
             } finally {
                 if (prefetched != null) {
                     if (previousPrefetched == null) {
-                        activePrefetchedCards.remove();
+                        activePrefetchedPlanner.remove();
                     } else {
-                        activePrefetchedCards.set(previousPrefetched);
+                        activePrefetchedPlanner.set(previousPrefetched);
                     }
                 }
             }
@@ -3854,47 +3942,54 @@ public final class RedisQueryIndexManager<T, ID> {
         LinkedHashSet<String> matches = new LinkedHashSet<>();
         IndexQueryScope<T> scope = activeQueryScope.get();
         LinkedHashMap<String, T> preloaded = scope != null ? LinkedHashMap.newLinkedHashMap(count) : null;
-        if (jedis.supportsBinaryTransport() && codec.binaryWireCodec() && !codec.encryptedMapping()) {
-            byte[][] rawKeys = new byte[count * 2][];
-            for (int i = 0; i < count; i++) {
-                String id = orderedIds.get(i);
-                rawKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(ns, id));
-                rawKeys[count + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(ns, id));
-            }
-            List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
-            for (int index = 0; index < count; index++) {
-                byte[] payload = rawPayloads.get(index);
-                if (payload == null || rawPayloads.get(count + index) != null) {
-                    continue;
+        var compiled = queryEvaluator.compile(metadata, codec, residualNode);
+        boolean binary = jedis.supportsBinaryTransport() && codec.binaryWireCodec() && !codec.encryptedMapping();
+        // Chunk residual MGETs at 512 IDs (1024 keys) to avoid monolithic 20K-key Redis stalls & humongous arrays.
+        for (int base = 0; base < count; base += 512) {
+            int end = Math.min(count, base + 512);
+            int slice = end - base;
+            if (binary) {
+                byte[][] rawKeys = new byte[slice * 2][];
+                for (int i = 0; i < slice; i++) {
+                    String id = orderedIds.get(base + i);
+                    rawKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(ns, id));
+                    rawKeys[slice + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(ns, id));
                 }
-                T entity = codec.fromWireBytes(payload);
-                if (queryEvaluator.matches(entity, codec, residualNode)) {
-                    String id = orderedIds.get(index);
-                    matches.add(id);
-                    if (preloaded != null) {
-                        preloaded.put(id, entity);
+                List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
+                for (int i = 0; i < slice; i++) {
+                    byte[] payload = rawPayloads.get(i);
+                    if (payload == null || rawPayloads.get(slice + i) != null) {
+                        continue;
+                    }
+                    T entity = codec.fromWireBytes(payload);
+                    if (compiled.test(entity)) {
+                        String id = orderedIds.get(base + i);
+                        matches.add(id);
+                        if (preloaded != null) {
+                            preloaded.put(id, entity);
+                        }
                     }
                 }
-            }
-        } else {
-            String[] keys = new String[count * 2];
-            for (int i = 0; i < count; i++) {
-                String id = orderedIds.get(i);
-                keys[i] = keyStrategy.entityKey(ns, id);
-                keys[count + i] = keyStrategy.tombstoneKey(ns, id);
-            }
-            List<String> payloads = jedis.mget(keys);
-            for (int index = 0; index < count; index++) {
-                String payload = payloads.get(index);
-                if (payload == null || payloads.get(count + index) != null) {
-                    continue;
+            } else {
+                String[] keys = new String[slice * 2];
+                for (int i = 0; i < slice; i++) {
+                    String id = orderedIds.get(base + i);
+                    keys[i] = keyStrategy.entityKey(ns, id);
+                    keys[slice + i] = keyStrategy.tombstoneKey(ns, id);
                 }
-                T entity = codec.fromRedisValue(payload);
-                if (queryEvaluator.matches(entity, codec, residualNode)) {
-                    String id = orderedIds.get(index);
-                    matches.add(id);
-                    if (preloaded != null) {
-                        preloaded.put(id, entity);
+                List<String> payloads = jedis.mget(keys);
+                for (int i = 0; i < slice; i++) {
+                    String payload = payloads.get(i);
+                    if (payload == null || payloads.get(slice + i) != null) {
+                        continue;
+                    }
+                    T entity = codec.fromRedisValue(payload);
+                    if (compiled.test(entity)) {
+                        String id = orderedIds.get(base + i);
+                        matches.add(id);
+                        if (preloaded != null) {
+                            preloaded.put(id, entity);
+                        }
                     }
                 }
             }
@@ -4711,7 +4806,7 @@ public final class RedisQueryIndexManager<T, ID> {
                 includeHistogram && isRangeOperator(filter.operator())
                         ? histogramForColumn(filter.column())
                         : List.of();
-        long sampledCardinality = determineSampledCardinality(filter, fullSetCardinality);
+        long sampledCardinality = determineSampledCardinality(filter, fullSetCardinality, includeHistogram);
         double selectivityRatio =
                 Math.min(
                         1.0d,
@@ -4924,8 +5019,9 @@ public final class RedisQueryIndexManager<T, ID> {
         return Math.min(minCount, Math.max(0L, independenceEstimate));
     }
 
-    private long determineSampledCardinality(QueryFilter filter, long fullSetCardinality) {
-        if (isRangeOperator(filter.operator())) {
+    private long determineSampledCardinality(
+            QueryFilter filter, long fullSetCardinality, boolean includeHistogram) {
+        if (includeHistogram && isRangeOperator(filter.operator())) {
             String sortKey = keyStrategy.indexSortKey(metadata.redisNamespace(), filter.column());
             return Math.min(
                     jedis.commands().zcard(sortKey),
@@ -5048,10 +5144,28 @@ public final class RedisQueryIndexManager<T, ID> {
         }
     }
 
-    private final ThreadLocal<Map<String, Long>> activePrefetchedCards = new ThreadLocal<>();
+    private static final class PrefetchedPlannerData {
+        final Map<String, Long> cards;
+        final Map<String, Map<String, String>> estimates;
+        final Map<String, Map<String, String>> learned;
 
-    private Map<String, Long> prefetchChildCardinalities(List<QueryNode> children) {
-        if (!config.plannerStatisticsEnabled() || children.size() < 2) {
+        PrefetchedPlannerData(
+                Map<String, Long> cards,
+                Map<String, Map<String, String>> estimates,
+                Map<String, Map<String, String>> learned) {
+            this.cards = cards;
+            this.estimates = estimates;
+            this.learned = learned;
+        }
+    }
+
+    private final ThreadLocal<PrefetchedPlannerData> activePrefetchedPlanner = new ThreadLocal<>();
+    private static final long PLANNER_EPOCH_CACHE_TTL_MILLIS = 2_000L;
+    private volatile String cachedPlannerEpoch;
+    private volatile long cachedPlannerEpochAtMillis;
+
+    private PrefetchedPlannerData prefetchPlannerData(List<QueryNode> children) {
+        if (!config.plannerStatisticsEnabled() || children.isEmpty()) {
             return null;
         }
         AbstractPipeline pipe = null;
@@ -5068,20 +5182,42 @@ public final class RedisQueryIndexManager<T, ID> {
         String indexAllKey = keyStrategy.indexAllKey(ns);
         IndexQueryScope<T> scope = activeQueryScope.get();
         boolean needFullSet = scope == null || scope.fullSetCardinality == null;
+        boolean persisted = config.plannerStatisticsPersisted();
+        boolean learnedEnabled = config.learnedStatisticsEnabled();
+        String epoch = persisted ? currentPlannerEpoch() : null;
         LinkedHashMap<String, Response<Long>> scardResponses = new LinkedHashMap<>();
         LinkedHashMap<String, Response<Long>> zcountResponses = new LinkedHashMap<>();
+        LinkedHashMap<String, Response<Map<String, String>>> estimateResponses =
+                persisted ? new LinkedHashMap<>() : null;
+        LinkedHashMap<String, Response<Map<String, String>>> learnedResponses =
+                persisted && learnedEnabled ? new LinkedHashMap<>() : null;
         try (AbstractPipeline activePipe = pipe) {
-            if (needFullSet) {
-                scardResponses.put(indexAllKey, activePipe.scard(indexAllKey));
-            }
             for (int i = 0, n = children.size(); i < n; i++) {
                 if (!(children.get(i) instanceof QueryFilter filter) || filter.column().contains(".")) {
                     continue;
                 }
-                String cacheKey = ns + "|" + describeFilter(filter);
+                String expression = describeFilter(filter);
+                String cacheKey = ns + "|" + expression;
                 CachedEstimate cached = cardinalityCache.get(cacheKey);
                 if (cached != null && now - cached.createdAtEpochMillis() <= config.plannerStatisticsTtlMillis()) {
                     continue;
+                }
+                if (needFullSet) {
+                    scardResponses.computeIfAbsent(indexAllKey, activePipe::scard);
+                }
+                if (estimateResponses != null) {
+                    String estKey = keyStrategy.indexPlannerEstimateKey(ns, encodeKeyPart(epoch + "|" + expression));
+                    estimateResponses.computeIfAbsent(estKey, activePipe::hgetAll);
+                }
+                if (learnedResponses != null) {
+                    String learnedCacheKey = ns + "|learned|" + expression;
+                    CachedLearnedStats cachedLearned = learnedStatsCache.get(learnedCacheKey);
+                    if (cachedLearned == null
+                            || now - cachedLearned.createdAtEpochMillis() > config.plannerStatisticsTtlMillis()) {
+                        String learnedKey =
+                                keyStrategy.indexPlannerLearnedKey(ns, encodeKeyPart(epoch + "|" + expression));
+                        learnedResponses.computeIfAbsent(learnedKey, activePipe::hgetAll);
+                    }
                 }
                 switch (filter.operator()) {
                     case EQ, NE -> {
@@ -5091,6 +5227,13 @@ public final class RedisQueryIndexManager<T, ID> {
                                 encodeKeyPart(serializeValue(com.reactor.cachedb.core.crypto.EncryptedStorageChecks.indexLiteral(
                                         metadata, codec, filter.column(), filter.value()))));
                         scardResponses.computeIfAbsent(key, activePipe::scard);
+                    }
+                    case IN -> {
+                        for (Object val : filter.values()) {
+                            String key = keyStrategy.indexExactKey(
+                                    ns, filter.column(), encodeKeyPart(serializeValue(val)));
+                            scardResponses.computeIfAbsent(key, activePipe::scard);
+                        }
                     }
                     case STARTS_WITH -> {
                         if (filter.value() != null) {
@@ -5114,25 +5257,47 @@ public final class RedisQueryIndexManager<T, ID> {
                     default -> { }
                 }
             }
-            if (scardResponses.isEmpty() && zcountResponses.isEmpty()) {
+            if (scardResponses.isEmpty()
+                    && zcountResponses.isEmpty()
+                    && (estimateResponses == null || estimateResponses.isEmpty())
+                    && (learnedResponses == null || learnedResponses.isEmpty())) {
                 return null;
             }
             activePipe.sync();
+        } catch (RuntimeException ignored) {
+            return null;
         }
-        java.util.HashMap<String, Long> out = java.util.HashMap.newHashMap(scardResponses.size() + zcountResponses.size());
+        java.util.HashMap<String, Long> cards =
+                java.util.HashMap.newHashMap(scardResponses.size() + zcountResponses.size());
         scardResponses.forEach((k, resp) -> {
             Long v = resp.get();
             long card = v == null ? 0L : v;
-            out.put("S|" + k, card);
+            cards.put("S|" + k, card);
             if (needFullSet && indexAllKey.equals(k) && scope != null) {
                 scope.fullSetCardinality = Math.max(1L, card);
             }
         });
         zcountResponses.forEach((k, resp) -> {
             Long v = resp.get();
-            out.put(k, v == null ? 0L : v);
+            cards.put(k, v == null ? 0L : v);
         });
-        return out;
+        java.util.HashMap<String, Map<String, String>> estimates = null;
+        if (estimateResponses != null && !estimateResponses.isEmpty()) {
+            estimates = java.util.HashMap.newHashMap(estimateResponses.size());
+            for (var entry : estimateResponses.entrySet()) {
+                Map<String, String> v = entry.getValue().get();
+                estimates.put(entry.getKey(), v == null ? Map.of() : v);
+            }
+        }
+        java.util.HashMap<String, Map<String, String>> learned = null;
+        if (learnedResponses != null && !learnedResponses.isEmpty()) {
+            learned = java.util.HashMap.newHashMap(learnedResponses.size());
+            for (var entry : learnedResponses.entrySet()) {
+                Map<String, String> v = entry.getValue().get();
+                learned.put(entry.getKey(), v == null ? Map.of() : v);
+            }
+        }
+        return new PrefetchedPlannerData(cards, estimates, learned);
     }
 
     private long cardinalityOfRange(QueryFilter filter) {
@@ -5154,9 +5319,9 @@ public final class RedisQueryIndexManager<T, ID> {
                 return 0L;
             }
         }
-        Map<String, Long> prefetched = activePrefetchedCards.get();
-        if (prefetched != null) {
-            Long cached = prefetched.get("Z|" + sortKey + "|" + min + "|" + max);
+        PrefetchedPlannerData prefetched = activePrefetchedPlanner.get();
+        if (prefetched != null && prefetched.cards != null) {
+            Long cached = prefetched.cards.get("Z|" + sortKey + "|" + min + "|" + max);
             if (cached != null) {
                 return cached;
             }
@@ -5165,9 +5330,9 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private long cardinalityOfSet(String key) {
-        Map<String, Long> prefetched = activePrefetchedCards.get();
-        if (prefetched != null) {
-            Long cached = prefetched.get("S|" + key);
+        PrefetchedPlannerData prefetched = activePrefetchedPlanner.get();
+        if (prefetched != null && prefetched.cards != null) {
+            Long cached = prefetched.cards.get("S|" + key);
             if (cached != null) {
                 return cached;
             }
@@ -5494,6 +5659,8 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private void invalidatePlannerStatistics() {
         invalidateLocalPlannerStatistics();
+        cachedPlannerEpoch = null;
+        cachedPlannerEpochAtMillis = 0L;
         if (config.plannerStatisticsPersisted()) {
             try {
                 jedis.commands().incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
@@ -5504,7 +5671,14 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private QueryCardinalityEstimate loadEstimateFromRedis(QueryFilter filter, boolean includeHistogram) {
-        Map<String, String> fields = jedis.commands().hgetAll(plannerEstimateRedisKey(filter));
+        String estKey = plannerEstimateRedisKey(filter);
+        Map<String, String> fields;
+        PrefetchedPlannerData prefetched = activePrefetchedPlanner.get();
+        if (prefetched != null && prefetched.estimates != null && prefetched.estimates.containsKey(estKey)) {
+            fields = prefetched.estimates.get(estKey);
+        } else {
+            fields = jedis.commands().hgetAll(estKey);
+        }
         if (fields == null || fields.isEmpty()) {
             return null;
         }
@@ -5694,7 +5868,12 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private Map<String, String> loadLearnedStatsFieldsSafely(String expression) {
         try {
-            return jedis.commands().hgetAll(plannerLearnedRedisKey(expression));
+            String key = plannerLearnedRedisKey(expression);
+            PrefetchedPlannerData prefetched = activePrefetchedPlanner.get();
+            if (prefetched != null && prefetched.learned != null && prefetched.learned.containsKey(key)) {
+                return prefetched.learned.get(key);
+            }
+            return jedis.commands().hgetAll(key);
         } catch (RuntimeException exception) {
             markIndexFeaturesDegradedSafely();
             return Map.of();
@@ -5759,9 +5938,19 @@ public final class RedisQueryIndexManager<T, ID> {
         if (scope != null && scope.plannerEpoch != null) {
             return scope.plannerEpoch;
         }
+        long now = System.currentTimeMillis();
+        String cached = cachedPlannerEpoch;
+        if (cached != null && (now - cachedPlannerEpochAtMillis) <= PLANNER_EPOCH_CACHE_TTL_MILLIS) {
+            if (scope != null) {
+                scope.plannerEpoch = cached;
+            }
+            return cached;
+        }
         String epoch =
                 jedis.commands().get(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
         String resolved = epoch == null || epoch.isBlank() ? "0" : epoch;
+        cachedPlannerEpoch = resolved;
+        cachedPlannerEpochAtMillis = now;
         if (scope != null) {
             scope.plannerEpoch = resolved;
         }

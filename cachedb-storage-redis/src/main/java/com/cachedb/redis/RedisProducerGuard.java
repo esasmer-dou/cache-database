@@ -45,6 +45,7 @@ public final class RedisProducerGuard {
     private final AtomicReference<RedisRuntimeProfileSnapshot> runtimeProfileSnapshot =
             new AtomicReference<>(
                     new RedisRuntimeProfileSnapshot("STANDARD", "NORMAL", 0L, 0L, 0L, 0L, 0L));
+    private volatile RuntimeProfile activeProfileEnum = RuntimeProfile.STANDARD;
     private final AtomicReference<String> manualRuntimeProfileOverride = new AtomicReference<>();
     private final ArrayDeque<RedisRuntimeProfileEvent> recentRuntimeProfileEvents =
             new ArrayDeque<>();
@@ -135,12 +136,12 @@ public final class RedisProducerGuard {
 
     public CachePolicy effectiveCachePolicy(CachePolicy basePolicy) {
         sampleForForegroundPath();
-        return cachedPolicyFor(basePolicy, RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile()));
+        return cachedPolicyFor(basePolicy, activeProfileEnum);
     }
 
     /** Published profile only: capacity inspection must not initiate sampling I/O. */
     CachePolicy cachedEffectiveCachePolicy(CachePolicy basePolicy) {
-        return cachedPolicyFor(basePolicy, RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile()));
+        return cachedPolicyFor(basePolicy, activeProfileEnum);
     }
 
     private CachePolicy cachedPolicyFor(CachePolicy basePolicy, RuntimeProfile profile) {
@@ -323,7 +324,7 @@ public final class RedisProducerGuard {
         sampleSafely(); // Redis I/O must not run while holding the profile monitor.
         profileLock.lock();
         try {
-        RuntimeProfile profile = RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile());
+        RuntimeProfile profile = activeProfileEnum;
         LinkedHashMap<String, String> values = new LinkedHashMap<>();
         values.put("profile", profile.name());
         values.put("mode", manualRuntimeProfileOverride.get() == null ? "AUTO" : "MANUAL");
@@ -657,6 +658,7 @@ public final class RedisProducerGuard {
             appendRuntimeProfileEventLocked(switched);
         }
 
+        activeProfileEnum = activeProfile;
         runtimeProfileSnapshot.set(
                 new RedisRuntimeProfileSnapshot(
                         activeProfile.name(),
@@ -693,6 +695,7 @@ public final class RedisProducerGuard {
                             snapshot.compactionPendingCount());
             appendRuntimeProfileEventLocked(switched);
         }
+        activeProfileEnum = selectedProfile;
         runtimeProfileSnapshot.set(
                 new RedisRuntimeProfileSnapshot(
                         selectedProfile.name(),
@@ -707,7 +710,7 @@ public final class RedisProducerGuard {
 
     private RuntimeProfile activeRuntimeProfile() {
         sampleForForegroundPath();
-        return RuntimeProfile.parse(runtimeProfileSnapshot.get().activeProfile());
+        return activeProfileEnum;
     }
 
     private boolean isHardLimitActive() {

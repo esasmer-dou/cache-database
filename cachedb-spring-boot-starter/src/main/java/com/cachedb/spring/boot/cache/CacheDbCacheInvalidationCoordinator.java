@@ -122,10 +122,49 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             ScopeStamp old = scopes.remove(hash);
             if (old != null) {
                 old.live = false;
-                if (old.entriesByKey != null) old.entriesByKey.clear();
-                if (old.entriesByRawKey != null) old.entriesByRawKey.clear();
                 fastScopes.remove(hash, old);
                 scopeBudget.release();
+                if (old.entriesByKey != null) {
+                    if (!old.entriesByKey.isEmpty()) {
+                        purgeDeadScopeEntriesLocked(old);
+                    }
+                    old.entriesByKey.clear();
+                }
+                if (old.entriesByRawKey != null) old.entriesByRawKey.clear();
+            }
+        }
+        @SuppressWarnings("unchecked")
+        private void purgeDeadScopeEntriesLocked(ScopeStamp dead) {
+            java.util.ArrayList<String>[] byStripe = null;
+            for (String encoded : dead.entriesByKey.keySet()) {
+                int s = stripe(encoded);
+                if (byStripe == null) {
+                    byStripe = new java.util.ArrayList[16];
+                }
+                java.util.ArrayList<String> bucketKeys = byStripe[s];
+                if (bucketKeys == null) {
+                    bucketKeys = new java.util.ArrayList<>(4);
+                    byStripe[s] = bucketKeys;
+                }
+                bucketKeys.add(encoded);
+            }
+            if (byStripe == null) {
+                return;
+            }
+            for (int s = 0; s < 16; s++) {
+                java.util.ArrayList<String> bucketKeys = byStripe[s];
+                if (bucketKeys == null) {
+                    continue;
+                }
+                Stripe bucket = stripes[s];
+                bucket.lock.lock();
+                try {
+                    for (int i = 0, n = bucketKeys.size(); i < n; i++) {
+                        removeFromStripeLocked(bucket, new NearKey(dead, bucketKeys.get(i)));
+                    }
+                } finally {
+                    bucket.lock.unlock();
+                }
             }
         }
         private ScopeStamp newScope(String hash, long now) {
@@ -481,6 +520,8 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
                 }
             }
         }
+        int entryCount() { return totalEntries.get(); }
+        long byteCount() { return totalBytes.get(); }
         void reset() {
             lock.lock();
             try { resetLocked(); } finally { lock.unlock(); }

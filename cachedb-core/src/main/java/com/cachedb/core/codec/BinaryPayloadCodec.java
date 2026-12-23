@@ -52,10 +52,6 @@ public final class BinaryPayloadCodec {
             new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
     private static final java.util.concurrent.atomic.AtomicReferenceArray<char[]> VT_CHAR_POOL =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
-    private static final java.util.concurrent.atomic.AtomicLong VT_BYTE_SEEDED =
-            new java.util.concurrent.atomic.AtomicLong();
-    private static final java.util.concurrent.atomic.AtomicLong VT_CHAR_SEEDED =
-            new java.util.concurrent.atomic.AtomicLong();
 
     private static int vtStripe() {
         long tid = Thread.currentThread().threadId();
@@ -64,32 +60,6 @@ public final class BinaryPayloadCodec {
 
     private static int vtNextStripe(int slot) {
         return (((slot >>> VT_POOL_STRIDE_SHIFT) + 1) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
-    }
-
-    private static byte[] trySeedVtByteSlot(int slot) {
-        int rawIndex = slot >>> VT_POOL_STRIDE_SHIFT;
-        long bit = 1L << rawIndex;
-        long seen = VT_BYTE_SEEDED.get();
-        while ((seen & bit) == 0L) {
-            if (VT_BYTE_SEEDED.compareAndSet(seen, seen | bit)) {
-                return new byte[POOLED_BYTE_BUF_SIZE];
-            }
-            seen = VT_BYTE_SEEDED.get();
-        }
-        return null;
-    }
-
-    private static char[] trySeedVtCharSlot(int slot) {
-        int rawIndex = slot >>> VT_POOL_STRIDE_SHIFT;
-        long bit = 1L << rawIndex;
-        long seen = VT_CHAR_SEEDED.get();
-        while ((seen & bit) == 0L) {
-            if (VT_CHAR_SEEDED.compareAndSet(seen, seen | bit)) {
-                return new char[POOLED_CHAR_BUF_SIZE];
-            }
-            seen = VT_CHAR_SEEDED.get();
-        }
-        return null;
     }
 
     private static ScratchHolder tryClaimByteScratch(int minSize) {
@@ -220,7 +190,7 @@ public final class BinaryPayloadCodec {
         return new StringReader(encoded, 0, expectedFields, '3');
     }
 
-    public static final class Writer {
+    public static final class Writer implements AutoCloseable {
         private final int fieldCount;
         private final int bitsetOffset;
         private final int bitsetBytes;
@@ -247,18 +217,9 @@ public final class BinaryPayloadCodec {
                 int slot = vtStripe();
                 byte[] pooled = VT_BYTE_POOL.getOpaque(slot) != null ? VT_BYTE_POOL.getAndSet(slot, null) : null;
                 if (pooled == null) {
-                    pooled = trySeedVtByteSlot(slot);
-                }
-                if (pooled == null) {
                     int alt = vtNextStripe(slot);
                     if (VT_BYTE_POOL.getOpaque(alt) != null) {
                         pooled = VT_BYTE_POOL.getAndSet(alt, null);
-                        if (pooled != null) {
-                            slot = alt;
-                        }
-                    }
-                    if (pooled == null) {
-                        pooled = trySeedVtByteSlot(alt);
                         if (pooled != null) {
                             slot = alt;
                         }
@@ -268,9 +229,9 @@ public final class BinaryPayloadCodec {
                     this.vtPoolSlot = slot;
                     this.buf = pooled;
                 } else {
-                    // Sized allocation avoids wasting 4 KiB on virtual-thread stripe collision.
-                    this.vtPoolSlot = -1;
-                    this.buf = new byte[Math.max(64, initial)];
+                    // Fresh poolable buffer returned via CAS on close/finish; immune to permanent slot depletion.
+                    this.vtPoolSlot = slot;
+                    this.buf = new byte[POOLED_BYTE_BUF_SIZE];
                 }
             } else {
                 this.buf = new byte[Math.min(initial, 65_536)];
@@ -307,9 +268,16 @@ public final class BinaryPayloadCodec {
                 int slot = vtPoolSlot;
                 vtPoolSlot = -1;
                 if (previous.length == POOLED_BYTE_BUF_SIZE) {
-                    VT_BYTE_POOL.lazySet(slot, previous);
+                    if (!VT_BYTE_POOL.compareAndSet(slot, null, previous)) {
+                        VT_BYTE_POOL.compareAndSet(vtNextStripe(slot), null, previous);
+                    }
                 }
             }
+        }
+
+        @Override
+        public void close() {
+            releaseScratchOnly();
         }
 
         private void releaseScratchOnly() {
@@ -321,7 +289,9 @@ public final class BinaryPayloadCodec {
                 vtPoolSlot = -1;
                 byte[] pooled = this.buf;
                 if (pooled != null && pooled.length == POOLED_BYTE_BUF_SIZE) {
-                    VT_BYTE_POOL.lazySet(slot, pooled);
+                    if (!VT_BYTE_POOL.compareAndSet(slot, null, pooled)) {
+                        VT_BYTE_POOL.compareAndSet(vtNextStripe(slot), null, pooled);
+                    }
                 }
             }
         }
@@ -961,7 +931,7 @@ public final class BinaryPayloadCodec {
      * 6-bit printable ASCII ({@code '0'..'o'}, 1 byte per char in Java CompactStrings and UTF-8)
      * and writes length-prefixed {@code String} values directly with zero column-name repetition.
      */
-    public static final class StringWriter {
+    public static final class StringWriter implements AutoCloseable {
         private final int bitsetOffset;
         private ScratchHolder scratchOwner;
         private int vtPoolSlot = -1;
@@ -985,18 +955,9 @@ public final class BinaryPayloadCodec {
                 int slot = vtStripe();
                 char[] pooled = VT_CHAR_POOL.getOpaque(slot) != null ? VT_CHAR_POOL.getAndSet(slot, null) : null;
                 if (pooled == null) {
-                    pooled = trySeedVtCharSlot(slot);
-                }
-                if (pooled == null) {
                     int alt = vtNextStripe(slot);
                     if (VT_CHAR_POOL.getOpaque(alt) != null) {
                         pooled = VT_CHAR_POOL.getAndSet(alt, null);
-                        if (pooled != null) {
-                            slot = alt;
-                        }
-                    }
-                    if (pooled == null) {
-                        pooled = trySeedVtCharSlot(alt);
                         if (pooled != null) {
                             slot = alt;
                         }
@@ -1006,9 +967,8 @@ public final class BinaryPayloadCodec {
                     this.vtPoolSlot = slot;
                     this.buf = pooled;
                 } else {
-                    // Sized allocation avoids wasting 8 KiB on virtual-thread stripe collision.
-                    this.vtPoolSlot = -1;
-                    this.buf = new char[Math.max(64, initial)];
+                    this.vtPoolSlot = slot;
+                    this.buf = new char[POOLED_CHAR_BUF_SIZE];
                 }
             } else {
                 this.buf = new char[Math.min(initial, 65_536)];
@@ -1047,9 +1007,16 @@ public final class BinaryPayloadCodec {
                 int slot = vtPoolSlot;
                 vtPoolSlot = -1;
                 if (previous.length == POOLED_CHAR_BUF_SIZE) {
-                    VT_CHAR_POOL.lazySet(slot, previous);
+                    if (!VT_CHAR_POOL.compareAndSet(slot, null, previous)) {
+                        VT_CHAR_POOL.compareAndSet(vtNextStripe(slot), null, previous);
+                    }
                 }
             }
+        }
+
+        @Override
+        public void close() {
+            releaseCharScratchOnly();
         }
 
         private void releaseCharScratchOnly() {
@@ -1061,7 +1028,9 @@ public final class BinaryPayloadCodec {
                 vtPoolSlot = -1;
                 char[] pooled = this.buf;
                 if (pooled != null && pooled.length == POOLED_CHAR_BUF_SIZE) {
-                    VT_CHAR_POOL.lazySet(slot, pooled);
+                    if (!VT_CHAR_POOL.compareAndSet(slot, null, pooled)) {
+                        VT_CHAR_POOL.compareAndSet(vtNextStripe(slot), null, pooled);
+                    }
                 }
             }
         }
@@ -1273,6 +1242,7 @@ public final class BinaryPayloadCodec {
             markPresent(ordinal);
             int charLen = value.length();
             if (charLen > MAX_WIRE_BYTES / 3 && Utf8Length.of(value) > MAX_WIRE_BYTES) {
+                releaseCharScratchOnly();
                 throw new CacheCodecException("String field exceeds wire limit");
             }
             writeUnsignedVarInt(charLen);
@@ -1353,6 +1323,23 @@ public final class BinaryPayloadCodec {
                 v >>>= 5;
             }
             buf[pos++] = (char) ('0' + (int) v);
+        }
+
+        /** Returns {@code prefix + frame} in a single {@code String} allocation and releases scratch. */
+        public String toStringWithPrefix(String prefix) {
+            if (prefix == null || prefix.isEmpty()) {
+                return toString();
+            }
+            try {
+                int pLen = prefix.length();
+                int total = pLen + this.pos;
+                char[] combined = new char[total];
+                prefix.getChars(0, pLen, combined, 0);
+                System.arraycopy(this.buf, 0, combined, pLen, this.pos);
+                return new String(combined);
+            } finally {
+                releaseCharScratchOnly();
+            }
         }
 
         /**

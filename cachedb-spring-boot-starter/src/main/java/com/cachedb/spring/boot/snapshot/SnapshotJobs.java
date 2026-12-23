@@ -200,7 +200,19 @@ return 1
                     && now - job.lastDirtyFlushMillis >= job.settings.dirtyFlushInterval().toMillis();
             boolean threshold = job.settings.dirtyFlushThreshold() > 0
                     && job.dirtyRoots(redis).pendingCount() >= job.settings.dirtyFlushThreshold();
-            if (interval || threshold) { flushDirty(job.plan.name()); job.lastDirtyFlushMillis = now; }
+            if (interval || threshold) {
+                try {
+                    flushDirty(job.plan.name());
+                    job.lastDirtyFlushMillis = now;
+                } catch (IllegalStateException contention) {
+                    String msg = contention.getMessage();
+                    if ("Dirty-root claim BUSY".equals(msg) || "Dirty-root refresh BUSY".equals(msg)) {
+                        // Peer pod holds the lease; retry on next tick without triggering a full rebuild.
+                        return;
+                    }
+                    throw contention;
+                }
+            }
         } catch (RuntimeException failure) {
             job.forceFull.set(true);
             LOG.warn("Auto-dirty execution failed; reconciliation remains due: plan={}", job.plan.name());

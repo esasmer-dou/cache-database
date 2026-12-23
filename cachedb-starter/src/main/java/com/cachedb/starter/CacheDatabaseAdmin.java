@@ -427,9 +427,14 @@ public final class CacheDatabaseAdmin {
                 renderArchive(items, query, format));
     }
 
+    private static final long METRICS_CACHE_TTL_MILLIS = 1_000L;
+
     public ReconciliationMetrics metrics() {
         long now = System.currentTimeMillis();
         ReconciliationMetrics cached = lastMetricsSnapshot.get();
+        if (cached != null && (now - lastMetricsSampleAtEpochMillis.get()) < METRICS_CACHE_TTL_MILLIS) {
+            return cached;
+        }
         try {
             return refreshMetrics(now);
         } catch (RuntimeException exception) {

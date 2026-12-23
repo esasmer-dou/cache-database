@@ -26,6 +26,16 @@ public final class CacheMicrometerObservationContext extends Observation.Context
     private volatile KeyValue tierTag;
     private volatile KeyValue dbSystemTag;
     private volatile boolean hasExternalLowCardinality;
+    private volatile KeyValues cachedBuilt;
+
+    private static final int COMBO_CACHE_SLOTS = 256;
+    private static final int COMBO_CACHE_MASK = COMBO_CACHE_SLOTS - 1;
+
+    private record ComboEntry(
+            KeyValue e, KeyValue op, KeyValue out, KeyValue r, KeyValue t, KeyValue db, KeyValues built) {}
+
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<ComboEntry> COMBO_CACHE =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(COMBO_CACHE_SLOTS);
 
     CacheMicrometerObservationContext(CacheOperation operation) {
         this(operation, null, null, null);
@@ -53,21 +63,23 @@ public final class CacheMicrometerObservationContext extends Observation.Context
         }
     }
 
-    void setEntityTag(KeyValue tag) { this.entityTag = tag; }
-    void setRouteTag(KeyValue tag) { this.routeTag = tag; }
-    void setDbSystemTag(KeyValue tag) { this.dbSystemTag = tag; }
-    void setTierTag(KeyValue tag) { this.tierTag = tag; }
-    void setOutcomeTag(KeyValue tag) { this.outcomeTag = tag; }
+    void setEntityTag(KeyValue tag) { this.entityTag = tag; this.cachedBuilt = null; }
+    void setRouteTag(KeyValue tag) { this.routeTag = tag; this.cachedBuilt = null; }
+    void setDbSystemTag(KeyValue tag) { this.dbSystemTag = tag; this.cachedBuilt = null; }
+    void setTierTag(KeyValue tag) { this.tierTag = tag; this.cachedBuilt = null; }
+    void setOutcomeTag(KeyValue tag) { this.outcomeTag = tag; this.cachedBuilt = null; }
 
     @Override
     public Observation.Context addLowCardinalityKeyValue(KeyValue keyValue) {
         hasExternalLowCardinality = true;
+        cachedBuilt = null;
         return super.addLowCardinalityKeyValue(keyValue);
     }
 
     @Override
     public Observation.Context addLowCardinalityKeyValues(KeyValues keyValues) {
         hasExternalLowCardinality = true;
+        cachedBuilt = null;
         return super.addLowCardinalityKeyValues(keyValues);
     }
 
@@ -79,6 +91,7 @@ public final class CacheMicrometerObservationContext extends Observation.Context
         else if ("cachedb.tier".equals(key)) tierTag = null;
         else if ("db.system".equals(key)) dbSystemTag = null;
         hasExternalLowCardinality = true;
+        cachedBuilt = null;
         return super.removeLowCardinalityKeyValue(key);
     }
 
@@ -102,12 +115,43 @@ public final class CacheMicrometerObservationContext extends Observation.Context
 
     @Override
     public KeyValues getLowCardinalityKeyValues() {
+        KeyValues ready = cachedBuilt;
+        if (ready != null && !hasExternalLowCardinality) {
+            return ready;
+        }
         KeyValue e = entityTag;
         KeyValue op = operationTag;
         KeyValue out = outcomeTag;
         KeyValue r = routeTag;
         KeyValue t = tierTag;
         KeyValue db = dbSystemTag;
+        KeyValues built = resolveCachedCombo(e, op, out, r, t, db);
+        if (!hasExternalLowCardinality) {
+            cachedBuilt = built;
+            return built;
+        }
+        KeyValues external = super.getLowCardinalityKeyValues();
+        return built.and(external);
+    }
+
+    private static KeyValues resolveCachedCombo(
+            KeyValue e, KeyValue op, KeyValue out, KeyValue r, KeyValue t, KeyValue db) {
+        int h = System.identityHashCode(e) * 31
+                + System.identityHashCode(op) * 17
+                + System.identityHashCode(out) * 13
+                + System.identityHashCode(r) * 7
+                + System.identityHashCode(t) * 5
+                + System.identityHashCode(db);
+        int s1 = (h ^ (h >>> 16)) & COMBO_CACHE_MASK;
+        ComboEntry c1 = COMBO_CACHE.getOpaque(s1);
+        if (c1 != null && c1.e == e && c1.op == op && c1.out == out && c1.r == r && c1.t == t && c1.db == db) {
+            return c1.built;
+        }
+        int s2 = (s1 + 1) & COMBO_CACHE_MASK;
+        ComboEntry c2 = COMBO_CACHE.getOpaque(s2);
+        if (c2 != null && c2.e == e && c2.op == op && c2.out == out && c2.r == r && c2.t == t && c2.db == db) {
+            return c2.built;
+        }
         int n = (e != null ? 1 : 0) + (op != null ? 1 : 0) + (out != null ? 1 : 0)
                 + (r != null ? 1 : 0) + (t != null ? 1 : 0) + (db != null ? 1 : 0);
         KeyValue[] arr = new KeyValue[n];
@@ -119,11 +163,15 @@ public final class CacheMicrometerObservationContext extends Observation.Context
         if (t != null) arr[i++] = t;
         if (db != null) arr[i] = db;
         KeyValues built = KeyValues.of(arr);
-        if (!hasExternalLowCardinality) {
-            return built;
+        ComboEntry fresh = new ComboEntry(e, op, out, r, t, db, built);
+        if (c1 == null) {
+            COMBO_CACHE.setRelease(s1, fresh);
+        } else if (c2 == null) {
+            COMBO_CACHE.setRelease(s2, fresh);
+        } else {
+            COMBO_CACHE.setRelease(((h & 1) == 0) ? s1 : s2, fresh);
         }
-        KeyValues external = super.getLowCardinalityKeyValues();
-        return built.and(external);
+        return built;
     }
 
     @Override

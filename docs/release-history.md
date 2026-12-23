@@ -4,13 +4,14 @@ English | [Türkçe](../tr/docs/surum-gecmisi.md) · [Changelog](../CHANGELOG.md
 
 All published CacheDB artifacts are available without authentication from the public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) and on [GitHub Releases](https://github.com/esasmer-dou/cache-database/releases).
 
-- **Java 21+ applications:** Use the **`0.19.x`** line (latest: **[0.19.10](releases/v0.19.10.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
+- **Java 21+ applications:** Use the **`0.19.x`** line (latest: **[0.19.11](releases/v0.19.11.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
 - **Java 17 applications:** Use **[0.18.1](releases/v0.18.1.md)** on the `0.18.x` line.
 
 ## Releases
 
 | Version | Date | Java | Highlights |
 | --- | --- | --- | --- |
+| **[0.19.11](releases/v0.19.11.md)** | 2026-12-23 | 21+ | 0-RTT query/hot-set paths, 2-RTT projections, 64-bucket timing wheels, direct JSON (7.5× encode), -96% zlib alloc, -90% JDBC metadata |
 | **[0.19.10](releases/v0.19.10.md)** | 2026-12-21 | 21+ | 2-RTT writes/pages, 5.3× Cluster scans, 1-RTT SQL writes/patches, `~SC3:` streams (-73%), lock-free Reactor (3.5×) & Spring Cache L1 (13.4×) |
 | **[0.19.9](releases/v0.19.9.md)** | 2026-12-17 | 21+ | CLOCK off-heap L1, 1-RTT AND/OR & 44.7× top-K, zero-copy Lua batches, 1-RTT flush & Oracle/MSSQL, single-op Reactor |
 | **[0.19.8](releases/v0.19.8.md)** | 2026-12-16 | 21+ | Direct off-heap L1 (2.1×), 2-RTT batch upserts, default compact streams (-59% RAM), 1-RTT SQL flushes, lock-free Spring (-71% heap) |

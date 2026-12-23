@@ -89,6 +89,26 @@ public final class MssqlDatabaseDialect implements JdbcDatabaseDialect {
                 + " (" + insertColumns + ") VALUES (" + insertValues + ")";
     }
 
+    /** 1-RTT compound single-row version-guarded upsert (eliminates 3-RTT UPDATE+PROBE+INSERT). */
+    String singleRowCompoundUpsertSql(QueuedWriteOperation operation, List<Map.Entry<String, String>> entries) {
+        if (operation.versionColumn() == null) {
+            return null;
+        }
+        String update = updateSql(operation, entries);
+        StringJoiner insertColumns = new StringJoiner(", ");
+        StringJoiner insertValues = new StringJoiner(", ");
+        for (Map.Entry<String, String> entry : entries) {
+            insertColumns.add(entry.getKey());
+            insertValues.add("?");
+        }
+        return "SET NOCOUNT ON; " + update + "; "
+                + "IF @@ROWCOUNT = 0 "
+                + "INSERT INTO " + operation.tableName() + " (" + insertColumns + ") "
+                + "SELECT " + insertValues + " WHERE NOT EXISTS ("
+                + "SELECT 1 FROM " + operation.tableName() + " WITH (UPDLOCK, HOLDLOCK) "
+                + "WHERE " + operation.idColumn() + " = ?);";
+    }
+
     String currentVersionsSql(QueuedWriteOperation operation, int rowCount) {
         if (rowCount <= 0 || rowCount > MSSQL_PARAMETER_LIMIT / 2) {
             throw new IllegalArgumentException("MSSQL version probe row count must be between 1 and "

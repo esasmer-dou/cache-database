@@ -3,17 +3,28 @@ package com.reactor.cachedb.json;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Strict RFC-8259 zero-copy JSON token reader over an in-memory {@link String}.
  *
  * <p>Eliminates Gson {@code JsonReader}'s 2.6 KiB per-call buffer/path-stack allocations,
  * field-name {@code String} allocations (via {@link #readName()} + {@link #nameEquals(String)}),
- * and numeric token {@code String} allocations for integral primitives/boxed values.
+ * and intermediate {@code String} allocations for numbers, enums, UUIDs, and ISO-8601 temporals.
  */
 public final class JsonTokenReader {
     private static final int MAX_DECIMAL_LONG_DIGITS = 18;
+    private static final double[] POW10 = {
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+            1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+    };
     private final String source;
     private final int length;
     private final JsonCodecLimits limits;
@@ -21,10 +32,12 @@ public final class JsonTokenReader {
     private int depth;
     private boolean expectComma;
 
-    // Reusable zero-copy slice for the most recently parsed object property name.
+    // Reusable zero-copy slice for the most recently parsed object property name or string slice.
     private int nameStart;
     private int nameEnd;
     private String escapedName;
+    private int sliceStart;
+    private int sliceEnd;
     private StringBuilder scratch;
 
     public JsonTokenReader(String source, JsonCodecLimits limits) {
@@ -534,9 +547,41 @@ public final class JsonTokenReader {
         int start = pos;
         int packed = scanNumber(start);
         int end = packed >>> 1;
+        double fast = tryParseSimpleDouble(start, end);
+        if (!Double.isNaN(fast)) {
+            return fast;
+        }
         double value = Double.parseDouble(source.substring(start, end));
         if (!Double.isFinite(value)) throw new IOException("Non-finite JSON number");
         return value;
+    }
+
+    /** Zero-allocation IEEE-754 exact fast path for plain decimals with <= 15 digits and scale <= 15. */
+    private double tryParseSimpleDouble(int start, int end) {
+        if (end - start > 17) return Double.NaN;
+        String s = source;
+        int p = start;
+        boolean neg = s.charAt(p) == '-';
+        if (neg) p++;
+        long mantissa = 0L;
+        int digits = 0;
+        int scale = 0;
+        boolean seenDot = false;
+        while (p < end) {
+            char c = s.charAt(p++);
+            if (c >= '0' && c <= '9') {
+                if (++digits > 15) return Double.NaN;
+                mantissa = mantissa * 10L + (c - '0');
+                if (seenDot) scale++;
+            } else if (c == '.') {
+                seenDot = true;
+            } else {
+                return Double.NaN;
+            }
+        }
+        if (scale > 15) return Double.NaN;
+        double value = scale == 0 ? (double) mantissa : ((double) mantissa) / POW10[scale];
+        return neg ? -value : value;
     }
 
     public float nextFloatPrimitive() throws IOException {
@@ -554,9 +599,269 @@ public final class JsonTokenReader {
         int start = pos;
         int packed = scanNumber(start);
         int end = packed >>> 1;
+        // Exact float fast path when mantissa <= 7 digits and scale <= 7 (both mantissa and 10^scale exact in float).
+        if (end - start <= 9) {
+            float fast = tryParseSimpleFloat(start, end);
+            if (!Float.isNaN(fast)) {
+                return fast;
+            }
+        }
         float value = Float.parseFloat(source.substring(start, end));
         if (!Float.isFinite(value)) throw new IOException("Non-finite JSON number");
         return value;
+    }
+
+    private float tryParseSimpleFloat(int start, int end) {
+        String s = source;
+        int p = start;
+        boolean neg = s.charAt(p) == '-';
+        if (neg) p++;
+        int mantissa = 0;
+        int digits = 0;
+        int scale = 0;
+        boolean seenDot = false;
+        while (p < end) {
+            char c = s.charAt(p++);
+            if (c >= '0' && c <= '9') {
+                if (++digits > 7) return Float.NaN;
+                mantissa = mantissa * 10 + (c - '0');
+                if (seenDot) scale++;
+            } else if (c == '.') {
+                seenDot = true;
+            } else {
+                return Float.NaN;
+            }
+        }
+        if (scale > 7) return Float.NaN;
+        float value = scale == 0 ? (float) mantissa : ((float) mantissa) / (float) POW10[scale];
+        return neg ? -value : value;
+    }
+
+    /**
+     * Scans the next JSON string token into {@code [sliceStart, sliceEnd)} without allocating when
+     * no backslash escape is present. Returns {@code null} when unescaped (caller reads {@code source}
+     * slice) or the decoded {@link String} when escape sequences were present.
+     */
+    private String scanStringSliceOrEscaped() throws IOException {
+        skipWs();
+        if (pos >= length || source.charAt(pos) != '"') {
+            throw new IOException("Expected JSON string at position " + pos);
+        }
+        int start = pos + 1;
+        int p = start;
+        String s = source;
+        int len = length;
+        while (p < len) {
+            char c = s.charAt(p);
+            if (c == '"') {
+                if (p - start > limits.maxDocumentChars()) {
+                    throw new IOException("JSON string budget exceeded");
+                }
+                sliceStart = start;
+                sliceEnd = p;
+                pos = p + 1;
+                return null;
+            }
+            if (c == '\\') {
+                return readEscapedString(start, p);
+            }
+            if (c < 0x20) {
+                throw new IOException("Unescaped control character in JSON string");
+            }
+            if (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE) {
+                if (Character.isHighSurrogate(c)) {
+                    if (++p >= len || !Character.isLowSurrogate(s.charAt(p))) {
+                        throw new IOException("Unpaired JSON surrogate");
+                    }
+                } else {
+                    throw new IOException("Unpaired JSON surrogate");
+                }
+            }
+            p++;
+        }
+        throw new IOException("Unterminated JSON string");
+    }
+
+    public <E extends Enum<E>> E nextEnumOrNull(E[] values) throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) {
+            for (int i = 0; i < values.length; i++) {
+                if (values[i].name().equals(escaped)) return values[i];
+            }
+            throw new IllegalArgumentException("No enum constant " + escaped);
+        }
+        int len = sliceEnd - sliceStart;
+        for (int i = 0; i < values.length; i++) {
+            String name = values[i].name();
+            if (name.length() == len && source.regionMatches(sliceStart, name, 0, len)) {
+                return values[i];
+            }
+        }
+        throw new IllegalArgumentException("No enum constant " + source.substring(sliceStart, sliceEnd));
+    }
+
+    public UUID nextUuidOrNull() throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) return UUID.fromString(escaped);
+        int start = sliceStart;
+        int len = sliceEnd - start;
+        if (len == 36
+                && source.charAt(start + 8) == '-'
+                && source.charAt(start + 13) == '-'
+                && source.charAt(start + 18) == '-'
+                && source.charAt(start + 23) == '-') {
+            long msb = parseHexLong(start, 8);
+            long mid = parseHexLong(start + 9, 4);
+            long lo = parseHexLong(start + 14, 4);
+            long hi2 = parseHexLong(start + 19, 4);
+            long lo2 = parseHexLong(start + 24, 12);
+            if ((msb | mid | lo | hi2 | lo2) >= 0L) {
+                return new UUID((msb << 32) | (mid << 16) | lo, (hi2 << 48) | lo2);
+            }
+        }
+        return UUID.fromString(source.substring(start, sliceEnd));
+    }
+
+    public LocalDate nextLocalDateOrNull() throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) return LocalDate.parse(escaped);
+        LocalDate parsed = tryParseIsoDate(sliceStart, sliceEnd);
+        return parsed != null ? parsed : LocalDate.parse(source.substring(sliceStart, sliceEnd));
+    }
+
+    public LocalTime nextLocalTimeOrNull() throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) return LocalTime.parse(escaped);
+        LocalTime parsed = tryParseIsoTime(sliceStart, sliceEnd);
+        return parsed != null ? parsed : LocalTime.parse(source.substring(sliceStart, sliceEnd));
+    }
+
+    public LocalDateTime nextLocalDateTimeOrNull() throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) return LocalDateTime.parse(escaped);
+        int start = sliceStart;
+        int end = sliceEnd;
+        if (end - start >= 16 && source.charAt(start + 10) == 'T') {
+            LocalDate date = tryParseIsoDate(start, start + 10);
+            LocalTime time = date == null ? null : tryParseIsoTime(start + 11, end);
+            if (time != null) return LocalDateTime.of(date, time);
+        }
+        return LocalDateTime.parse(source.substring(start, end));
+    }
+
+    public Instant nextInstantOrNull() throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) return Instant.parse(escaped);
+        int start = sliceStart;
+        int end = sliceEnd;
+        if (end - start >= 20 && source.charAt(start + 10) == 'T' && source.charAt(end - 1) == 'Z') {
+            LocalDate date = tryParseIsoDate(start, start + 10);
+            LocalTime time = date == null ? null : tryParseIsoTime(start + 11, end - 1);
+            if (time != null && (end - 1) - (start + 11) >= 8) {
+                long epochSec = date.toEpochDay() * 86_400L + time.toSecondOfDay();
+                return Instant.ofEpochSecond(epochSec, time.getNano());
+            }
+        }
+        return Instant.parse(source.substring(start, end));
+    }
+
+    public OffsetDateTime nextOffsetDateTimeOrNull() throws IOException {
+        if (isNull()) return null;
+        String escaped = scanStringSliceOrEscaped();
+        if (escaped != null) return OffsetDateTime.parse(escaped);
+        int start = sliceStart;
+        int end = sliceEnd;
+        if (end - start >= 17 && source.charAt(start + 10) == 'T') {
+            LocalDate date = tryParseIsoDate(start, start + 10);
+            if (date != null) {
+                if (source.charAt(end - 1) == 'Z') {
+                    LocalTime time = tryParseIsoTime(start + 11, end - 1);
+                    if (time != null) return OffsetDateTime.of(date, time, ZoneOffset.UTC);
+                } else if (end - start >= 22) {
+                    char sign = source.charAt(end - 6);
+                    if ((sign == '+' || sign == '-') && source.charAt(end - 3) == ':') {
+                        int oh = parse2Digits(end - 5);
+                        int om = parse2Digits(end - 2);
+                        if (oh >= 0 && oh <= 18 && om >= 0 && om <= 59 && !(oh == 18 && om > 0)) {
+                            LocalTime time = tryParseIsoTime(start + 11, end - 6);
+                            if (time != null) {
+                                int totalSec = (oh * 3600 + om * 60) * (sign == '-' ? -1 : 1);
+                                return OffsetDateTime.of(date, time, ZoneOffset.ofTotalSeconds(totalSec));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return OffsetDateTime.parse(source.substring(start, end));
+    }
+
+    private long parseHexLong(int offset, int count) {
+        String s = source;
+        long v = 0L;
+        for (int i = 0; i < count; i++) {
+            char c = s.charAt(offset + i);
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return -1L;
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+
+    private int parse2Digits(int offset) {
+        int a = source.charAt(offset) - '0';
+        int b = source.charAt(offset + 1) - '0';
+        if (a < 0 || a > 9 || b < 0 || b > 9) return -1;
+        return a * 10 + b;
+    }
+
+    private LocalDate tryParseIsoDate(int start, int end) {
+        if (end - start != 10 || source.charAt(start + 4) != '-' || source.charAt(start + 7) != '-') {
+            return null;
+        }
+        int yHi = parse2Digits(start);
+        int yLo = parse2Digits(start + 2);
+        int month = parse2Digits(start + 5);
+        int day = parse2Digits(start + 8);
+        if (yHi < 0 || yLo < 0 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+        int year = yHi * 100 + yLo;
+        try {
+            return LocalDate.of(year, month, day);
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    private LocalTime tryParseIsoTime(int start, int end) {
+        int len = end - start;
+        if (len < 5 || source.charAt(start + 2) != ':') return null;
+        int hour = parse2Digits(start);
+        int min = parse2Digits(start + 3);
+        if (hour < 0 || hour > 23 || min < 0 || min > 59) return null;
+        if (len == 5) return LocalTime.of(hour, min);
+        if (len < 8 || source.charAt(start + 5) != ':') return null;
+        int sec = parse2Digits(start + 6);
+        if (sec < 0 || sec > 59) return null;
+        if (len == 8) return LocalTime.of(hour, min, sec);
+        if (source.charAt(start + 8) != '.' || len == 9 || len > 18) return null;
+        int nano = 0;
+        int mul = 100_000_000;
+        for (int i = start + 9; i < end; i++) {
+            int d = source.charAt(i) - '0';
+            if (d < 0 || d > 9) return null;
+            nano += d * mul;
+            mul /= 10;
+        }
+        return LocalTime.of(hour, min, sec, nano);
     }
 
     public BigDecimal nextBigDecimalOrNull() throws IOException {

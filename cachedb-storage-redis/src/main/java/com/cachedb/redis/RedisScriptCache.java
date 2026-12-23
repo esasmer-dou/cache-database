@@ -33,16 +33,41 @@ final class RedisScriptCache {
         }
     }
 
+    private static final int CLUSTER_SUPPORT_CACHE_SLOTS = 16;
+    private static final int CLUSTER_SUPPORT_CACHE_MASK = CLUSTER_SUPPORT_CACHE_SLOTS - 1;
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<java.lang.ref.WeakReference<JedisCluster>>
+            VERIFIED_CLUSTERS = new java.util.concurrent.atomic.AtomicReferenceArray<>(CLUSTER_SUPPORT_CACHE_SLOTS);
+
     static boolean supportsEvalsha(UnifiedJedis client) {
         if (client != null && client.getClass() == JedisPooled.class) {
             var pool = ((JedisPooled) client).getPool();
             return pool != null && pool.getClass() == redis.clients.jedis.ConnectionPool.class;
         }
         if (client != null && client.getClass() == JedisCluster.class) {
-            var nodes = ((JedisCluster) client).getClusterNodes();
-            return nodes != null && !nodes.isEmpty();
+            JedisCluster cluster = (JedisCluster) client;
+            int slot = System.identityHashCode(cluster) & CLUSTER_SUPPORT_CACHE_MASK;
+            var cached = VERIFIED_CLUSTERS.getOpaque(slot);
+            if (cached != null && cached.get() == cluster) {
+                return true;
+            }
+            var nodes = cluster.getClusterNodes();
+            if (nodes != null && !nodes.isEmpty()) {
+                VERIFIED_CLUSTERS.setRelease(slot, new java.lang.ref.WeakReference<>(cluster));
+                return true;
+            }
+            return false;
         }
         return false;
+    }
+
+    static String computeSha1Hex(String value) {
+        MessageDigest md;
+        try {
+            md = (MessageDigest) SHA1_PROTOTYPE.clone();
+        } catch (CloneNotSupportedException fallback) {
+            md = createSha1();
+        }
+        return HexFormat.of().formatHex(md.digest(value.getBytes(StandardCharsets.UTF_8)));
     }
 
     static String sha1Hex(String script) {
@@ -50,13 +75,7 @@ final class RedisScriptCache {
         if (cached != null) {
             return cached;
         }
-        MessageDigest md;
-        try {
-            md = (MessageDigest) SHA1_PROTOTYPE.clone();
-        } catch (CloneNotSupportedException fallback) {
-            md = createSha1();
-        }
-        String computed = HexFormat.of().formatHex(md.digest(script.getBytes(StandardCharsets.UTF_8)));
+        String computed = computeSha1Hex(script);
         if (SHA1_BY_SCRIPT.size() < MAX_CACHED_SCRIPTS) {
             SHA1_BY_SCRIPT.putIfAbsent(script, computed);
         }

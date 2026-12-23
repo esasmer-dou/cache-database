@@ -34,7 +34,7 @@ public final class PayloadCompressionCodec {
         }
         return lut;
     }
-    private static final int VT_POOL_SLOTS = 64;
+    private static final int VT_POOL_SLOTS = 128;
     private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
     private static final int VT_POOL_STRIDE_SHIFT = 4;
     private static final ThreadLocal<CodecHolder> PLATFORM_CODECS = ThreadLocal.withInitial(CodecHolder::new);
@@ -90,20 +90,21 @@ public final class PayloadCompressionCodec {
             }
         }
         int stripe = vtStripe();
-        DeflaterSlot slot = VT_DEFLATER_POOL.getOpaque(stripe) != null ? VT_DEFLATER_POOL.getAndSet(stripe, null) : null;
-        if (slot != null) {
-            slot.vtSlot = stripe;
-            return slot;
+        for (int probe = 0; probe < 4; probe++) {
+            int s = (probe == 0) ? stripe : vtNextStripe(stripe, probe);
+            DeflaterSlot slot = VT_DEFLATER_POOL.getOpaque(s) != null ? VT_DEFLATER_POOL.getAndSet(s, null) : null;
+            if (slot != null) {
+                slot.vtSlot = s;
+                return slot;
+            }
         }
-        int alt = vtNextStripe(stripe);
-        slot = VT_DEFLATER_POOL.getOpaque(alt) != null ? VT_DEFLATER_POOL.getAndSet(alt, null) : null;
-        if (slot != null) {
-            slot.vtSlot = alt;
-            return slot;
-        }
-        slot = new DeflaterSlot();
+        DeflaterSlot slot = new DeflaterSlot();
         slot.vtSlot = stripe;
         return slot;
+    }
+
+    private static int vtNextStripe(int slot, int step) {
+        return (((slot >>> VT_POOL_STRIDE_SHIFT) + step) & VT_POOL_MASK) << VT_POOL_STRIDE_SHIFT;
     }
 
     private static void releaseDeflater(DeflaterSlot slot) {
@@ -116,9 +117,11 @@ public final class PayloadCompressionCodec {
         int stripe = slot.vtSlot;
         slot.vtSlot = -1;
         if (stripe >= 0) {
-            if (VT_DEFLATER_POOL.compareAndSet(stripe, null, slot)
-                    || VT_DEFLATER_POOL.compareAndSet(vtNextStripe(stripe), null, slot)) {
-                return;
+            for (int probe = 0; probe < 4; probe++) {
+                int s = (probe == 0) ? stripe : vtNextStripe(stripe, probe);
+                if (VT_DEFLATER_POOL.compareAndSet(s, null, slot)) {
+                    return;
+                }
             }
         }
         slot.deflater.end();
@@ -139,18 +142,15 @@ public final class PayloadCompressionCodec {
             }
         }
         int stripe = vtStripe();
-        InflaterSlot slot = VT_INFLATER_POOL.getOpaque(stripe) != null ? VT_INFLATER_POOL.getAndSet(stripe, null) : null;
-        if (slot != null) {
-            slot.vtSlot = stripe;
-            return slot;
+        for (int probe = 0; probe < 4; probe++) {
+            int s = (probe == 0) ? stripe : vtNextStripe(stripe, probe);
+            InflaterSlot slot = VT_INFLATER_POOL.getOpaque(s) != null ? VT_INFLATER_POOL.getAndSet(s, null) : null;
+            if (slot != null) {
+                slot.vtSlot = s;
+                return slot;
+            }
         }
-        int alt = vtNextStripe(stripe);
-        slot = VT_INFLATER_POOL.getOpaque(alt) != null ? VT_INFLATER_POOL.getAndSet(alt, null) : null;
-        if (slot != null) {
-            slot.vtSlot = alt;
-            return slot;
-        }
-        slot = new InflaterSlot();
+        InflaterSlot slot = new InflaterSlot();
         slot.vtSlot = stripe;
         return slot;
     }
@@ -165,9 +165,11 @@ public final class PayloadCompressionCodec {
         int stripe = slot.vtSlot;
         slot.vtSlot = -1;
         if (stripe >= 0) {
-            if (VT_INFLATER_POOL.compareAndSet(stripe, null, slot)
-                    || VT_INFLATER_POOL.compareAndSet(vtNextStripe(stripe), null, slot)) {
-                return;
+            for (int probe = 0; probe < 4; probe++) {
+                int s = (probe == 0) ? stripe : vtNextStripe(stripe, probe);
+                if (VT_INFLATER_POOL.compareAndSet(s, null, slot)) {
+                    return;
+                }
             }
         }
         slot.inflater.end();
@@ -305,10 +307,66 @@ public final class PayloadCompressionCodec {
         return written;
     }
 
+    /**
+     * Compresses {@code [header || body]} directly in one DEFLATE pass without materializing an
+     * intermediate concatenated {@code byte[]} envelope when compression shrinks the wire size.
+     */
+    static byte[] compressVersionedBytesIfBeneficial(byte[] header, int headerLen, byte[] body, int thresholdBytes) {
+        int totalLen = headerLen + body.length;
+        if (totalLen > MAX_PAYLOAD_BYTES) throw new CacheCodecException("Payload exceeds byte budget");
+        if (thresholdBytes > 0 && totalLen >= thresholdBytes) {
+            DeflaterSlot slot = borrowDeflater();
+            Deflater deflater = slot.deflater;
+            try {
+                byte[] out = totalLen <= SCRATCH_BLOCK_SIZE ? slot.scratch : new byte[totalLen];
+                int pos = 2 + writeVarInt(out, 2, totalLen);
+                deflater.setInput(header, 0, headerLen);
+                while (!deflater.needsInput()) {
+                    if (pos >= totalLen - 1) {
+                        pos = totalLen;
+                        break;
+                    }
+                    int n = deflater.deflate(out, pos, totalLen - pos);
+                    if (n == 0) break;
+                    pos += n;
+                }
+                if (pos < totalLen - 1) {
+                    deflater.setInput(body, 0, body.length);
+                    deflater.finish();
+                    while (!deflater.finished()) {
+                        if (pos >= totalLen - 1) {
+                            pos = totalLen;
+                            break;
+                        }
+                        int n = deflater.deflate(out, pos, totalLen - pos);
+                        if (n == 0 && !deflater.finished()) {
+                            pos = totalLen;
+                            break;
+                        }
+                        pos += n;
+                    }
+                    if (deflater.finished() && pos < totalLen) {
+                        out[0] = BINARY_MAGIC_0;
+                        out[1] = BINARY_COMPRESSED_MAGIC_1;
+                        return Arrays.copyOf(out, pos);
+                    }
+                }
+            } finally {
+                releaseDeflater(slot);
+            }
+        }
+        byte[] framed = new byte[totalLen];
+        System.arraycopy(header, 0, framed, 0, headerLen);
+        System.arraycopy(body, 0, framed, headerLen, body.length);
+        return framed;
+    }
+
     public static String compressIfBeneficial(String payload, int thresholdBytes) {
         if (payload == null) throw new CacheCodecException("Null entity payload");
         if (thresholdBytes < 0 || thresholdBytes > MAX_PAYLOAD_BYTES) throw new IllegalArgumentException("Invalid compression threshold");
         if (thresholdBytes == 0) return payload;
+        // Fast O(1) mathematical short-circuit: max UTF-8 expansion is 3 bytes/char.
+        if ((long) payload.length() * 3L < thresholdBytes) return payload;
         long utf8Bytes = Utf8Length.of(payload);
         if (utf8Bytes > MAX_PAYLOAD_BYTES) throw new CacheCodecException("Payload exceeds byte budget");
         if (utf8Bytes < thresholdBytes) return payload;

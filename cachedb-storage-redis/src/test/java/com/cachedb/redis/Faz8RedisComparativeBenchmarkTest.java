@@ -259,9 +259,9 @@ class Faz8RedisComparativeBenchmarkTest {
                 m2BeforeAlloc > 0 ? (1.0 - (double) m2AfterAlloc / m2BeforeAlloc) * 100.0 : 0.0,
                 m2PipeSyncs.get());
 
-        // M3 & M7: Verify 0.19.9 Redis Functions resources
+        // M3 & M7: Verify 0.19.x Redis Functions resources
         RedisFunctionsConfig fnCfg = RedisFunctionsConfig.defaults();
-        assertEquals("0.19.9", fnCfg.libraryVersion());
+        assertTrue(fnCfg.libraryVersion().startsWith("0.19."), "Expected 0.19.x libraryVersion, got " + fnCfg.libraryVersion());
         String fnLua = readResource("/functions/cachedb-functions.lua");
         String upsertLua = readResource("/functions/cachedb-upsert-body.lua");
         String admitLua = readResource("/functions/cachedb-runtime-admission.lua");

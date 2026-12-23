@@ -22,6 +22,7 @@ final class RedisProjectionRuntime<P, ID> {
     private final CachePolicy cachePolicy;
     private final RedisQueryIndexManager<P, ID> queryIndexManager;
     private final EntityProjectionBinding<?, P, ID> binding;
+    private final RedisBinaryKeyPrefixes binaryKeys;
     private final ReentrantLock invalidatorLock = new ReentrantLock();
     private volatile Runnable queryCacheInvalidator;
     private volatile boolean purgeQueryCacheOwnershipAmbiguous;
@@ -76,6 +77,7 @@ final class RedisProjectionRuntime<P, ID> {
         this.cachePolicy = cachePolicy;
         this.queryIndexManager = queryIndexManager;
         this.binding = binding;
+        this.binaryKeys = RedisBinaryKeyPrefixes.forStandardLayout(keyStrategy, metadata.redisNamespace());
     }
 
     /** Caller must attest the complete schema and a same-source-ID, single-owner projection contract. */
@@ -130,6 +132,26 @@ final class RedisProjectionRuntime<P, ID> {
         return keyStrategy.tombstoneKey(metadata.redisNamespace(), rawId);
     }
 
+    String payloadKeyPrefix() {
+        return keyStrategy.entityKey(metadata.redisNamespace(), "");
+    }
+
+    String tombstoneKeyPrefix() {
+        return keyStrategy.tombstoneKey(metadata.redisNamespace(), "");
+    }
+
+    byte[] payloadKeyBytes(Object id) {
+        return binaryKeys != null
+                ? binaryKeys.entityKey(id)
+                : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(metadata.redisNamespace(), id));
+    }
+
+    byte[] tombstoneKeyBytes(Object id) {
+        return binaryKeys != null
+                ? binaryKeys.tombstoneKey(id)
+                : RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(metadata.redisNamespace(), id));
+    }
+
     boolean useBinaryWire() {
         return codec.binaryWireCodec() && jedis.supportsBinaryTransport();
     }
@@ -145,9 +167,9 @@ final class RedisProjectionRuntime<P, ID> {
         boolean prefetchMeta = queryIndexManager.canPrefetchPriorMeta() && jedis.supportsBatchUpsertPipeline();
         redis.clients.jedis.Response<java.util.Map<String, String>> metaResp = null;
         if (useBinaryWire()) {
-            byte[] keyBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(payloadKey);
+            byte[] keyBytes = payloadKeyBytes(id);
             byte[] wireBytes = codec.toWireBytes(projection);
-            byte[] tombstoneBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstoneKey);
+            byte[] tombstoneBytes = tombstoneKeyBytes(id);
             try (AbstractPipeline pipeline = jedis.pipeline()) {
                 if (effectiveTtlSeconds > 0) {
                     pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
@@ -223,14 +245,14 @@ final class RedisProjectionRuntime<P, ID> {
                 ID id = metadata.idAccessor().apply(projection);
                 String payloadKey = payloadKey(id);
                 if (binary) {
-                    byte[] keyBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(payloadKey);
+                    byte[] keyBytes = payloadKeyBytes(id);
                     byte[] wireBytes = codec.toWireBytes(projection);
                     if (effectiveTtlSeconds > 0) {
                         pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
                     } else {
                         pipeline.set(keyBytes, wireBytes);
                     }
-                    pipeline.del(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstoneKey(id)));
+                    pipeline.del(tombstoneKeyBytes(id));
                 } else {
                     String encoded = codec.toRedisValue(projection);
                     if (effectiveTtlSeconds > 0) {
@@ -290,14 +312,14 @@ final class RedisProjectionRuntime<P, ID> {
                 ID id = metadata.idAccessor().apply(projection);
                 String payloadKey = payloadKey(id);
                 if (binary) {
-                    byte[] keyBytes = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(payloadKey);
+                    byte[] keyBytes = payloadKeyBytes(id);
                     byte[] wireBytes = codec.toWireBytes(projection);
                     if (effectiveTtlSeconds > 0) {
                         pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
                     } else {
                         pipeline.set(keyBytes, wireBytes);
                     }
-                    pipeline.del(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstoneKey(id)));
+                    pipeline.del(tombstoneKeyBytes(id));
                 } else {
                     String encoded = codec.toRedisValue(projection);
                     if (effectiveTtlSeconds > 0) {
@@ -361,6 +383,78 @@ final class RedisProjectionRuntime<P, ID> {
             boolean applied=RedisProjectionMutationFence.commit(jedis,keyStrategy,parentMetadata,rawId,parent,commands);
             if (applied) { queryIndexManager.bulkDeleteObserved();invalidateQueryCache(); }
             return applied;
+        });
+    }
+
+    record ReconcileItem<P>(
+            String rawId,
+            RedisProjectionMutationFence.Parent parent,
+            java.util.Map<String, String> priorMeta,
+            P projection) {}
+
+    /**
+     * Batched reconciliation for async projection refresh bursts: builds commands for all items in
+     * a single composite mutation scope and commits them in 1 pipelined RTT.
+     */
+    java.util.List<RedisProjectionMutationFence.CommitOutcome> reconcileBatch(
+            EntityMetadata<?, ?> parentMetadata, java.util.List<ReconcileItem<P>> items) {
+        com.reactor.cachedb.core.protection.TenantProtectionGate.requireLegacy(parentMetadata);
+        int n = items.size();
+        if (n == 0) return java.util.List.of();
+        return queryIndexManager.withCompositeMutation(() -> {
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+            RedisProjectionMutationFence.CommitOutcome[] results = new RedisProjectionMutationFence.CommitOutcome[n];
+            ArrayList<Integer> commitIndices = new ArrayList<>(n);
+            ArrayList<RedisProjectionMutationFence.CommitItem> commitItems = new ArrayList<>(n);
+            long ttl = cachePolicy.entityTtlSeconds();
+            for (int i = 0; i < n; i++) {
+                ReconcileItem<P> item = items.get(i);
+                String rawId = item.rawId();
+                P projection = item.projection();
+                try {
+                    if (projection != null && !rawId.equals(String.valueOf(metadata.idAccessor().apply(projection)))) {
+                        throw new IllegalArgumentException("Async projection must preserve the parent identity");
+                    }
+                    java.util.Map<String, String> prior = item.priorMeta() == null ? java.util.Map.of() : item.priorMeta();
+                    var commands = new ArrayList<java.util.List<String>>();
+                    if (projection == null) {
+                        commands.addAll(queryIndexManager.bulkDeleteCommands(rawId, prior));
+                        commands.add(java.util.List.of("DEL", payloadKey(rawId)));
+                        commands.add(java.util.List.of("DEL", tombstoneKey(rawId)));
+                    } else {
+                        try (var buffer = new RedisProjectionCommandBuffer()) {
+                            String encoded = java.util.Objects.requireNonNull(codec.toRedisValue(projection), "projection payload");
+                            if (com.reactor.cachedb.core.codec.Utf8Length.of(encoded) > RedisProjectionCommandBuffer.MAX_BYTES) {
+                                throw new IllegalArgumentException("Projection payload exceeds 16 MiB before transport encoding");
+                            }
+                            if (ttl > 0) buffer.setex(payloadKey(rawId), Math.toIntExact(Math.min(Integer.MAX_VALUE, ttl)), encoded);
+                            else buffer.set(payloadKey(rawId), encoded);
+                            buffer.del(tombstoneKey(rawId));
+                            commands.addAll(buffer.commands());
+                        }
+                        commands.addAll(queryIndexManager.projectionUpsertCommands(projection, prior, item.parent().owner()));
+                    }
+                    commitIndices.add(i);
+                    commitItems.add(new RedisProjectionMutationFence.CommitItem(rawId, item.parent(), commands));
+                } catch (RuntimeException failure) {
+                    results[i] = new RedisProjectionMutationFence.CommitOutcome(false, failure);
+                }
+            }
+            RedisBulkDeleteExecutor.checkDeadline(deadline);
+            boolean anyApplied = false;
+            if (!commitItems.isEmpty()) {
+                var committed = RedisProjectionMutationFence.commitBatch(jedis, keyStrategy, parentMetadata, commitItems);
+                for (int k = 0; k < commitIndices.size(); k++) {
+                    var outcome = committed.get(k);
+                    results[commitIndices.get(k)] = outcome;
+                    if (outcome.applied()) anyApplied = true;
+                }
+            }
+            if (anyApplied) {
+                queryIndexManager.bulkDeleteObserved();
+                invalidateQueryCache();
+            }
+            return java.util.Arrays.asList(results);
         });
     }
 

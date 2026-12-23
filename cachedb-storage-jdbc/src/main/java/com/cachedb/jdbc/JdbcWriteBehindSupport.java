@@ -26,14 +26,28 @@ public final class JdbcWriteBehindSupport {
     private static final byte DRIVER_WRAPPER = 4;
     private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Byte> DRIVER_CLASS_CACHE =
             new java.util.concurrent.ConcurrentHashMap<>(16);
+    private static final int CONN_CACHE_SIZE = 64;
+    private static final int CONN_CACHE_MASK = CONN_CACHE_SIZE - 1;
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<CachedConnectionInfo> CONNECTION_INFO_RING =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(CONN_CACHE_SIZE);
+
+    private record CachedConnectionInfo(
+            java.lang.ref.WeakReference<java.sql.Connection> connRef,
+            java.lang.ref.WeakReference<java.sql.Connection> physicalRef,
+            byte driverKind) {}
+
+    private static int connSlot(java.sql.Connection connection) {
+        int h = System.identityHashCode(connection);
+        return (h ^ (h >>> 16)) & CONN_CACHE_MASK;
+    }
 
     private JdbcWriteBehindSupport() {
     }
 
     /**
-     * Lock-free driver-family classification keyed by concrete {@link Class}. Direct driver
-     * connections skip {@code connection.getMetaData()} completely; pooled wrappers unwrap once via
-     * metadata and classify the physical connection's class without any global lock.
+     * Lock-free driver-family classification keyed by concrete {@link Class} plus a per-connection
+     * 64-slot weak ring cache. Direct driver connections skip {@code getMetaData()} completely;
+     * pooled wrappers unwrap at most once per borrowed connection instance instead of 6-10x/flush.
      */
     public static boolean isRealPostgres(java.sql.Connection connection) {
         return classifyDriver(connection) == DRIVER_POSTGRES;
@@ -53,13 +67,9 @@ public final class JdbcWriteBehindSupport {
         if (direct != DRIVER_WRAPPER) {
             return connection;
         }
-        try {
-            var md = connection.getMetaData();
-            java.sql.Connection physical = md == null ? null : md.getConnection();
-            return physical != null ? physical : connection;
-        } catch (SQLException | RuntimeException ignored) {
-            return connection;
-        }
+        CachedConnectionInfo info = resolveWrapperInfo(connection);
+        java.sql.Connection physical = info.physicalRef().get();
+        return physical != null ? physical : connection;
     }
 
     private static byte classifyDriver(java.sql.Connection connection) {
@@ -68,35 +78,55 @@ public final class JdbcWriteBehindSupport {
         if (direct != DRIVER_WRAPPER) {
             return direct;
         }
+        return resolveWrapperInfo(connection).driverKind();
+    }
+
+    private static CachedConnectionInfo resolveWrapperInfo(java.sql.Connection connection) {
+        int slot = connSlot(connection);
+        CachedConnectionInfo cached = CONNECTION_INFO_RING.get(slot);
+        if (cached != null && cached.connRef().get() == connection) {
+            return cached;
+        }
+        java.sql.Connection physical = connection;
+        byte kind = DRIVER_OTHER;
         try {
             var md = connection.getMetaData();
-            if (md == null) return DRIVER_OTHER;
-            java.sql.Connection physical = md.getConnection();
-            if (physical != null && physical != connection) {
-                byte phys = classifyClass(physical.getClass());
-                if (phys != DRIVER_WRAPPER) {
-                    return phys;
+            if (md != null) {
+                java.sql.Connection unwrapped = md.getConnection();
+                if (unwrapped != null) {
+                    physical = unwrapped;
                 }
-            }
-            String product = md.getDatabaseProductName();
-            if (product != null) {
-                String lower = product.toLowerCase(java.util.Locale.ROOT);
-                String physName = physical != null ? physical.getClass().getName() : "";
-                String connName = connection.getClass().getName();
-                if (lower.contains("postgresql") && (physName.contains("postgresql") || connName.contains("postgresql"))) {
-                    return DRIVER_POSTGRES;
+                if (unwrapped != null && unwrapped != connection) {
+                    byte phys = classifyClass(unwrapped.getClass());
+                    if (phys != DRIVER_WRAPPER) {
+                        kind = phys;
+                    }
                 }
-                if (lower.contains("sql server") && (physName.contains("sqlserver") || connName.contains("sqlserver"))) {
-                    return DRIVER_MSSQL;
-                }
-                if (lower.contains("oracle") && (physName.contains("oracle") || connName.contains("oracle"))) {
-                    return DRIVER_ORACLE;
+                if (kind == DRIVER_OTHER) {
+                    String product = md.getDatabaseProductName();
+                    if (product != null) {
+                        String lower = product.toLowerCase(java.util.Locale.ROOT);
+                        String physName = unwrapped != null ? unwrapped.getClass().getName() : "";
+                        String connName = connection.getClass().getName();
+                        if (lower.contains("postgresql") && (physName.contains("postgresql") || connName.contains("postgresql"))) {
+                            kind = DRIVER_POSTGRES;
+                        } else if (lower.contains("sql server") && (physName.contains("sqlserver") || connName.contains("sqlserver"))) {
+                            kind = DRIVER_MSSQL;
+                        } else if (lower.contains("oracle") && (physName.contains("oracle") || connName.contains("oracle"))) {
+                            kind = DRIVER_ORACLE;
+                        }
+                    }
                 }
             }
         } catch (SQLException | RuntimeException ignored) {
             // Fall through to DRIVER_OTHER
         }
-        return DRIVER_OTHER;
+        CachedConnectionInfo created = new CachedConnectionInfo(
+                new java.lang.ref.WeakReference<>(connection),
+                new java.lang.ref.WeakReference<>(physical),
+                kind);
+        CONNECTION_INFO_RING.set(slot, created);
+        return created;
     }
 
     private static byte classifyClass(Class<?> cls) {

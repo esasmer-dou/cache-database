@@ -776,6 +776,27 @@ final class RedisStandaloneIndexSnapshot {
         return value;
     }
 
+    private record CachedScriptSha(byte[] script, byte[] shaAscii) {}
+
+    private static final int SCRIPT_SHA_SLOTS = 32;
+    private static final int SCRIPT_SHA_MASK = SCRIPT_SHA_SLOTS - 1;
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<CachedScriptSha> SCRIPT_SHA_CACHE =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(SCRIPT_SHA_SLOTS);
+
+    private static byte[] resolveScriptShaBytes(byte[] scriptRaw) {
+        int h = Arrays.hashCode(scriptRaw);
+        int slot = (h ^ (h >>> 16)) & SCRIPT_SHA_MASK;
+        CachedScriptSha entry = SCRIPT_SHA_CACHE.getOpaque(slot);
+        if (entry != null && (entry.script == scriptRaw || Arrays.equals(entry.script, scriptRaw))) {
+            return entry.shaAscii;
+        }
+        byte[] copy = scriptRaw.clone();
+        byte[] shaBytes = RedisScriptCache.sha1Hex(new String(copy, StandardCharsets.UTF_8))
+                .getBytes(StandardCharsets.US_ASCII);
+        SCRIPT_SHA_CACHE.setRelease(slot, new CachedScriptSha(copy, shaBytes));
+        return shaBytes;
+    }
+
     private static Phase toEvalshaPhase(Phase evalPhase) {
         Phase shaPhase = new Phase();
         byte[] lastScript = null;
@@ -796,9 +817,8 @@ final class RedisStandaloneIndexSnapshot {
             if (lastScript != null && (scriptRaw == lastScript || Arrays.equals(scriptRaw, lastScript))) {
                 shaBytes = lastSha;
             } else {
-                lastScript = scriptRaw.clone();
-                shaBytes = RedisScriptCache.sha1Hex(new String(lastScript, StandardCharsets.UTF_8))
-                        .getBytes(StandardCharsets.US_ASCII);
+                shaBytes = resolveScriptShaBytes(scriptRaw);
+                lastScript = scriptRaw;
                 lastSha = shaBytes;
             }
             shaPhase.commands.add(new EvalshaCommand(cmd, shaBytes));

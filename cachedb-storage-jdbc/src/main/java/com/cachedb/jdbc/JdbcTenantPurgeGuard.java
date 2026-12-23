@@ -76,6 +76,32 @@ public final class JdbcTenantPurgeGuard implements Store {
      */
     public void authorizeWrite(Connection connection, Generation generation) throws SQLException {
         if (connection.getAutoCommit()) throw new SQLException("Generation guard requires the business transaction", "CDBGP");
+        if (dialect == JdbcTenantPurgeDialect.ORACLE && useNativeSql(connection)) {
+            long currentGen;
+            String state;
+            try (var call = connection.prepareCall(JdbcTenantPurgeDialect.AUTHORIZE_WRITE_ORACLE_SHARED_PLSQL)) {
+                call.setQueryTimeout(timeout);
+                key(call, 1, generation.key());
+                call.registerOutParameter(3, Types.BIGINT);
+                call.registerOutParameter(4, Types.VARCHAR);
+                call.execute();
+                currentGen = call.getLong(3);
+                if (currentGen == -1L && !call.wasNull()) {
+                    throw new SQLException("Missing provisioned tenant generation guard", "CDBGM");
+                }
+                state = call.getString(4);
+            }
+            if (currentGen <= 0 || !isValidGateState(state)) {
+                throw new SQLException("Invalid tenant guard", "CDBGP");
+            }
+            if (currentGen != generation.value()) {
+                throw new SQLException("Tenant generation rejected", "CDBGG");
+            }
+            if (!"OPEN".equals(state)) {
+                throw new SQLException("Tenant admission closed", "CDBGC");
+            }
+            return;
+        }
         String sql = useNativeSql(connection) ? dialect.authorizeWriteSql() : dialect.authorizeWriteFallbackSql();
         try (var statement = prepare(connection, sql)) {
             key(statement, 1, generation.key());
@@ -175,21 +201,15 @@ public final class JdbcTenantPurgeGuard implements Store {
             }
             return;
         }
-        // Oracle: direct SQL VARCHAR2 bind <= 4 KB; PL/SQL REF_CURSOR bind <= 32 KB (all 128 keys <= 19 KB).
-        if (json.length() <= 4_000) {
-            try (var statement = prepare(connection, dialect.authorizeWritesFixedSql())) {
-                statement.setString(1, json);
-                readAuthorizedRows(statement, locked);
-            }
-        } else {
-            try (var call = connection.prepareCall(JdbcTenantPurgeDialect.AUTHORIZE_WRITES_ORACLE_PLSQL)) {
-                call.setQueryTimeout(timeout);
-                call.registerOutParameter(1, Types.REF_CURSOR);
-                call.setString(2, json);
-                call.execute();
-                try (var result = (ResultSet) call.getObject(1)) {
-                    readAuthorizedResultSet(result, locked);
-                }
+        // Oracle: 1-RTT shared-mode PL/SQL REF_CURSOR (LOCK TABLE IN SHARE MODE WAIT 5 + plain SELECT,
+        // avoiding exclusive FOR UPDATE serialization across concurrent writers on the same tenant).
+        try (var call = connection.prepareCall(JdbcTenantPurgeDialect.AUTHORIZE_WRITES_ORACLE_PLSQL)) {
+            call.setQueryTimeout(timeout);
+            call.registerOutParameter(1, Types.REF_CURSOR);
+            call.setString(2, json);
+            call.execute();
+            try (var result = (ResultSet) call.getObject(1)) {
+                readAuthorizedResultSet(result, locked);
             }
         }
     }

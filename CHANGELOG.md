@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.11] - 2026-12-23
+
+Zero-RTT hot-set & query warm-ups, 2-RTT projection bursts, 64-bucket timing wheels, faster JSON/compression/JDBC, and leak fixes. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.11.md) · [TR](tr/docs/releases/v0.19.11.md))
+
+- **Redis, Queries & Projections:** Zero-RTT warm-ups (**4–6 → 0 RTT**), in-Lua hot-set writes (**2 → 1 RTT**), batched projection refresh (**192 → 2 RTT**, binary keys **6.45× faster**, **-65% heap**), zero-alloc Cluster slot checks (**3.93× faster**, **-100% heap**), and zero-leak retention hashing.
+- **Core, Async & Spring:** Padded 16-stripe metrics (**1.57× faster**), 64-bucket coalescer timing wheels, compiled filters (**3.64× faster**), zero-alloc Micrometer tags (**2.90×**, **-100% heap**), and dead-scope Spring Cache purge (**-100% leak**).
+- **JSON, Compression & Crypto:** Direct JSON decode **2.79× faster** (**-93.4% heap**) & encode **7.53× faster** (**-87.4% heap**), single-pass framed compression (**-95.9% heap**), and `BatchSession` blind indexes (**1.44× faster**, **-75%** lookups).
+- **SQL & Reliability:** Weak JDBC metadata cache (**-90%** `getMetaData` calls), 1-RTT Postgres `UNNEST` & Oracle shared tenant guard, cached outbox SQL, 1s cached `admin.metrics()`, and contention-safe dirty snapshot ticks.
+
+---
+
 ## [0.19.10] - 2026-12-21
 
 Lower Redis round-trips, 1-RTT SQL writes/patches, compact `~SC3:` streams, and lock-free runtime paths. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.10.md) · [TR](tr/docs/releases/v0.19.10.md))

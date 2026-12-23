@@ -68,12 +68,25 @@ public enum JdbcTenantPurgeDialect {
                     + " ORDER BY g.scope_token, g.tenant_token FOR UPDATE WAIT 5";
         };
     }
+    /**
+     * 1-RTT Oracle shared-mode write authorization: acquires table-level {@code IN SHARE MODE WAIT 5}
+     * (compatible with concurrent writers on the same tenant, mutually exclusive with admin purge
+     * {@code FOR UPDATE} RX locks) and reads the guard row without taking an exclusive TX row lock.
+     */
+    static final String AUTHORIZE_WRITE_ORACLE_SHARED_PLSQL =
+            "DECLARE l_gen NUMBER(19) := -1; l_state VARCHAR2(32) := NULL; "
+                    + "BEGIN LOCK TABLE cachedb_tenant_guard IN SHARE MODE WAIT 5; "
+                    + "BEGIN SELECT generation, gate_state INTO l_gen, l_state FROM cachedb_tenant_guard "
+                    + "WHERE scope_token=? AND tenant_token=?; "
+                    + "EXCEPTION WHEN NO_DATA_FOUND THEN l_gen := -1; l_state := NULL; END; "
+                    + "? := l_gen; ? := l_state; END;";
     static final String AUTHORIZE_WRITES_ORACLE_PLSQL =
-            "BEGIN OPEN ? FOR SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
+            "BEGIN LOCK TABLE cachedb_tenant_guard IN SHARE MODE WAIT 5; "
+                    + "OPEN ? FOR SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
                     + " FROM cachedb_tenant_guard g"
                     + " WHERE (g.scope_token,g.tenant_token) IN ("
                     + "SELECT s,t FROM JSON_TABLE(?, '$[*]' COLUMNS (s VARCHAR2(64) PATH '$.s', t VARCHAR2(64) PATH '$.t')))"
-                    + " ORDER BY g.scope_token, g.tenant_token FOR UPDATE WAIT 5; END;";
+                    + " ORDER BY g.scope_token, g.tenant_token; END;";
     public String provisionSql() {
         String columns = " (scope_token,tenant_token,generation,gate_state,lease_epoch)";
         return switch (this) {

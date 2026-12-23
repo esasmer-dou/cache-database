@@ -62,6 +62,20 @@ public final class DirectEntityColumnMap<T> extends AbstractMap<String, Object> 
         return columns.contains(name);
     }
 
+    public boolean hasOrdinalAccess() {
+        return ordinalAccess;
+    }
+
+    public List<String> columnNames() {
+        return columns;
+    }
+
+    public Object valueAt(int ordinal) {
+        return ordinalAccess
+                ? codec.entityColumnValueAt(entity, ordinal)
+                : codec.entityColumnValue(entity, columns.get(ordinal));
+    }
+
     @Override
     public Object get(Object key) {
         if (!(key instanceof String name)) {

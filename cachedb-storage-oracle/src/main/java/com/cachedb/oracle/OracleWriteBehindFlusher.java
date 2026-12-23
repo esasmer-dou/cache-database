@@ -38,6 +38,38 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
             new java.util.concurrent.ConcurrentHashMap<>(16);
     private final java.util.concurrent.ConcurrentHashMap<PatchShapePlan, String> patchJsonTablePlsqlCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
+    private final ThreadLocal<CallableStatementCache> activeCallableCache = new ThreadLocal<>();
+
+    private final class CallableStatementCache implements AutoCloseable {
+        private final Connection connection;
+        private final LinkedHashMap<String, java.sql.CallableStatement> statements = new LinkedHashMap<>();
+
+        private CallableStatementCache(Connection connection) {
+            this.connection = connection;
+        }
+
+        private java.sql.CallableStatement get(String plsql) throws SQLException {
+            java.sql.CallableStatement cached = statements.get(plsql);
+            if (cached != null) return cached;
+            java.sql.CallableStatement call = connection.prepareCall(plsql);
+            call.setQueryTimeout(options.queryTimeoutSeconds());
+            statements.put(plsql, call);
+            return call;
+        }
+
+        @Override
+        public void close() throws SQLException {
+            SQLException failure = null;
+            for (var stmt : statements.values()) {
+                try { stmt.close(); }
+                catch (SQLException ex) {
+                    if (failure == null) failure = ex;
+                    else failure.addSuppressed(ex);
+                }
+            }
+            if (failure != null) throw failure;
+        }
+    }
 
     public OracleWriteBehindFlusher(DataSource dataSource, EntityRegistry entityRegistry) {
         this(
@@ -118,14 +150,22 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
                 int chunkSize = Math.max(1, Math.min(Math.max(targetBatchSize, transactionBatchSize), adaptiveBatchCeiling));
                 var prepared = prepareWrites(operations);
                 initializeWriteFence(prepared);
-                try (Connection connection = dataSource.getConnection()) {
-                    for (int start = 0; start < operations.size(); start += chunkSize) {
-                        int end = Math.min(operations.size(), start + chunkSize);
-                        executeChunkWithDuplicateRecovery(
-                                connection,
-                                operations.subList(start, end),
-                                options.duplicateRaceRetries(),
-                                prepared.slice(start, end));
+                try (Connection connection = dataSource.getConnection();
+                        CallableStatementCache hoistedCalls = new CallableStatementCache(connection)) {
+                    CallableStatementCache previous = activeCallableCache.get();
+                    activeCallableCache.set(hoistedCalls);
+                    try {
+                        for (int start = 0; start < operations.size(); start += chunkSize) {
+                            int end = Math.min(operations.size(), start + chunkSize);
+                            executeChunkWithDuplicateRecovery(
+                                    connection,
+                                    operations.subList(start, end),
+                                    options.duplicateRaceRetries(),
+                                    prepared.slice(start, end));
+                        }
+                    } finally {
+                        if (previous == null) activeCallableCache.remove();
+                        else activeCallableCache.set(previous);
                     }
                 }
             } finally {
@@ -460,49 +500,103 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         JdbcWriteBehindSupport.ColumnKind[] changeKinds = plan.changeKinds();
         int changeCount = changeCols.size();
         boolean numericId = plan.idKind() != JdbcWriteBehindSupport.ColumnKind.STRING;
-        StringBuilder json = new StringBuilder(run.size() * (changeCount * 16 + 32) + 2);
+        StringBuilder rowBuf = new StringBuilder(changeCount * 24 + 40);
+        StringBuilder json = new StringBuilder(Math.min(run.size() * (changeCount * 16 + 32) + 2, ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT + 64));
         json.append('[');
+        int chunkUtf8 = 2; // '[' + ']'
+        int chunkCount = 0;
+        int totalAffected = 0;
         for (int r = 0, n = run.size(); r < n; r++) {
-            if (r > 0) json.append(',');
             QueuedWriteOperation op = run.get(r);
-            json.append("{\"id\":");
-            if (numericId) json.append(op.id());
-            else appendJsonString(json, op.id());
-            json.append(",\"v\":").append(op.version());
+            rowBuf.setLength(0);
+            rowBuf.append("{\"id\":");
+            if (numericId) rowBuf.append(op.id());
+            else appendJsonString(rowBuf, op.id());
+            rowBuf.append(",\"v\":").append(op.version());
             Map<String, String> cols = op.columns();
             for (int c = 0; c < changeCount; c++) {
-                json.append(",\"c").append(c).append("\":");
+                rowBuf.append(",\"c").append(c).append("\":");
                 String val = cols.get(changeCols.get(c));
                 if (val == null || (changeKinds[c] == JdbcWriteBehindSupport.ColumnKind.STRING && val.isEmpty())) {
-                    json.append("null");
+                    rowBuf.append("null");
                 } else {
                     switch (changeKinds[c]) {
-                        case INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BIG_DECIMAL -> json.append(val);
-                        case BOOLEAN -> json.append(Boolean.parseBoolean(val) ? '1' : '0');
-                        case LOCAL_DATE_TIME -> appendJsonString(json, normalizeOracleTimestamp(val, false));
-                        case INSTANT, OFFSET_DATE_TIME -> appendJsonString(json, normalizeOracleTimestamp(val, true));
-                        default -> appendJsonString(json, val);
+                        case INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BIG_DECIMAL -> rowBuf.append(val);
+                        case BOOLEAN -> rowBuf.append(Boolean.parseBoolean(val) ? '1' : '0');
+                        case LOCAL_DATE_TIME -> appendJsonString(rowBuf, normalizeOracleTimestamp(val, false));
+                        case INSTANT, OFFSET_DATE_TIME -> appendJsonString(rowBuf, normalizeOracleTimestamp(val, true));
+                        default -> appendJsonString(rowBuf, val);
                     }
                 }
             }
-            json.append('}');
-        }
-        json.append(']');
-        String payload = json.toString();
-        int affected;
-        try (java.sql.CallableStatement statement = connection.prepareCall(patchPlsql)) {
-            statement.setQueryTimeout(options.queryTimeoutSeconds());
-            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
-                statement.setString(1, payload);
-            } else {
-                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            rowBuf.append('}');
+            int rowUtf8 = (int) com.reactor.cachedb.core.codec.Utf8Length.of(rowBuf);
+            if (chunkCount > 0 && chunkUtf8 + 1 + rowUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                json.append(']');
+                totalAffected += executeOracleJsonChunkWithOutCount(connection, patchPlsql, json.toString(), chunkUtf8);
+                json.setLength(0);
+                json.append('[');
+                chunkUtf8 = 2;
+                chunkCount = 0;
             }
-            statement.registerOutParameter(2, java.sql.Types.INTEGER);
-            statement.execute();
-            affected = statement.getInt(2);
+            if (chunkCount > 0) {
+                json.append(',');
+                chunkUtf8++;
+            }
+            json.append(rowBuf);
+            chunkUtf8 += rowUtf8;
+            chunkCount++;
+        }
+        if (chunkCount > 0) {
+            json.append(']');
+            totalAffected += executeOracleJsonChunkWithOutCount(connection, patchPlsql, json.toString(), chunkUtf8);
         }
         VersionGuardedWriteSupport.verifyAggregateOutcome(
-                connection, entityRegistry, run, affected, options.queryTimeoutSeconds());
+                connection, entityRegistry, run, totalAffected, options.queryTimeoutSeconds());
+    }
+
+    private void executeOracleJsonChunk(Connection connection, String plsql, String payload, int payloadUtf8)
+            throws SQLException {
+        CallableStatementCache cache = activeCallableCache.get();
+        if (cache != null) {
+            java.sql.CallableStatement statement = cache.get(plsql);
+            bindOracleJsonPayload(statement, 1, payload, payloadUtf8);
+            statement.execute();
+            return;
+        }
+        try (java.sql.CallableStatement statement = connection.prepareCall(plsql)) {
+            statement.setQueryTimeout(options.queryTimeoutSeconds());
+            bindOracleJsonPayload(statement, 1, payload, payloadUtf8);
+            statement.execute();
+        }
+    }
+
+    private int executeOracleJsonChunkWithOutCount(Connection connection, String plsql, String payload, int payloadUtf8)
+            throws SQLException {
+        CallableStatementCache cache = activeCallableCache.get();
+        if (cache != null) {
+            java.sql.CallableStatement statement = cache.get(plsql);
+            bindOracleJsonPayload(statement, 1, payload, payloadUtf8);
+            statement.registerOutParameter(2, java.sql.Types.INTEGER);
+            statement.execute();
+            return statement.getInt(2);
+        }
+        try (java.sql.CallableStatement statement = connection.prepareCall(plsql)) {
+            statement.setQueryTimeout(options.queryTimeoutSeconds());
+            bindOracleJsonPayload(statement, 1, payload, payloadUtf8);
+            statement.registerOutParameter(2, java.sql.Types.INTEGER);
+            statement.execute();
+            return statement.getInt(2);
+        }
+    }
+
+    private static void bindOracleJsonPayload(
+            java.sql.CallableStatement statement, int index, String payload, int payloadUtf8) throws SQLException {
+        if (payloadUtf8 <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+            statement.setString(index, payload);
+        } else {
+            statement.setCharacterStream(index, new java.io.StringReader(payload), payload.length());
+        }
     }
 
     private void bindUpsert(
@@ -676,75 +770,99 @@ public final class OracleWriteBehindFlusher extends AbstractJdbcWriteBehindFlush
         List<String> colNames = key.colNames();
         JdbcWriteBehindSupport.ColumnKind[] kinds = key.colKinds();
         int colCount = colNames.size();
-        StringBuilder json = new StringBuilder(operations.size() * (colCount * 16 + 8) + 2);
+        String plsql = key.upsertJsonTablePlsql();
+        StringBuilder rowBuf = new StringBuilder(colCount * 24 + 16);
+        StringBuilder json = new StringBuilder(Math.min(operations.size() * (colCount * 16 + 8) + 2, ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT + 64));
         json.append('[');
+        int chunkUtf8 = 2;
+        int chunkCount = 0;
         for (int r = 0, n = operations.size(); r < n; r++) {
-            if (r > 0) json.append(',');
-            json.append('{');
+            rowBuf.setLength(0);
+            rowBuf.append('{');
             Map<String, String> cols = operations.get(r).columns();
             com.reactor.cachedb.core.model.IndexedColumnMap idx =
                     cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap icm
                             && !icm.hasExtraColumns() && icm.columnNames().equals(colNames) ? icm : null;
             for (int c = 0; c < colCount; c++) {
-                if (c > 0) json.append(',');
-                json.append("\"c").append(c).append("\":");
+                if (c > 0) rowBuf.append(',');
+                rowBuf.append("\"c").append(c).append("\":");
                 String val = idx != null ? idx.valueAt(c) : cols.get(colNames.get(c));
                 if (val == null || (kinds[c] == JdbcWriteBehindSupport.ColumnKind.STRING && val.isEmpty())) {
-                    json.append("null");
+                    rowBuf.append("null");
                 } else {
                     switch (kinds[c]) {
-                        case INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BIG_DECIMAL -> json.append(val);
-                        case BOOLEAN -> json.append(Boolean.parseBoolean(val) ? '1' : '0');
-                        case LOCAL_DATE_TIME -> appendJsonString(json, normalizeOracleTimestamp(val, false));
-                        case INSTANT, OFFSET_DATE_TIME -> appendJsonString(json, normalizeOracleTimestamp(val, true));
-                        default -> appendJsonString(json, val);
+                        case INT, LONG, SHORT, BYTE, DOUBLE, FLOAT, BIG_DECIMAL -> rowBuf.append(val);
+                        case BOOLEAN -> rowBuf.append(Boolean.parseBoolean(val) ? '1' : '0');
+                        case LOCAL_DATE_TIME -> appendJsonString(rowBuf, normalizeOracleTimestamp(val, false));
+                        case INSTANT, OFFSET_DATE_TIME -> appendJsonString(rowBuf, normalizeOracleTimestamp(val, true));
+                        default -> appendJsonString(rowBuf, val);
                     }
                 }
             }
-            json.append('}');
-        }
-        json.append(']');
-        String payload = json.toString();
-        try (java.sql.CallableStatement statement = connection.prepareCall(key.upsertJsonTablePlsql())) {
-            statement.setQueryTimeout(options.queryTimeoutSeconds());
-            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
-                statement.setString(1, payload);
-            } else {
-                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            rowBuf.append('}');
+            int rowUtf8 = (int) com.reactor.cachedb.core.codec.Utf8Length.of(rowBuf);
+            if (chunkCount > 0 && chunkUtf8 + 1 + rowUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                json.append(']');
+                executeOracleJsonChunk(connection, plsql, json.toString(), chunkUtf8);
+                json.setLength(0);
+                json.append('[');
+                chunkUtf8 = 2;
+                chunkCount = 0;
             }
-            statement.execute();
+            if (chunkCount > 0) {
+                json.append(',');
+                chunkUtf8++;
+            }
+            json.append(rowBuf);
+            chunkUtf8 += rowUtf8;
+            chunkCount++;
+        }
+        if (chunkCount > 0) {
+            json.append(']');
+            executeOracleJsonChunk(connection, plsql, json.toString(), chunkUtf8);
         }
     }
 
     private void executeDeleteJsonTable(
             Connection connection, StatementKey key, List<QueuedWriteOperation> operations) throws SQLException {
         boolean numericId = key.idKind() != JdbcWriteBehindSupport.ColumnKind.STRING;
-        StringBuilder json = new StringBuilder(operations.size() * 40 + 2);
+        String plsql = key.deleteJsonTablePlsql();
+        StringBuilder rowBuf = new StringBuilder(64);
+        StringBuilder json = new StringBuilder(Math.min(operations.size() * 40 + 2, ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT + 64));
         json.append('[');
+        int chunkUtf8 = 2;
+        int chunkCount = 0;
+        int totalAffected = 0;
         for (int i = 0, n = operations.size(); i < n; i++) {
-            if (i > 0) json.append(',');
             QueuedWriteOperation op = operations.get(i);
-            json.append("{\"id\":");
-            if (numericId) json.append(op.id());
-            else appendJsonString(json, op.id());
-            json.append(",\"v\":").append(op.version()).append('}');
-        }
-        json.append(']');
-        String payload = json.toString();
-        int affected;
-        try (java.sql.CallableStatement statement = connection.prepareCall(key.deleteJsonTablePlsql())) {
-            statement.setQueryTimeout(options.queryTimeoutSeconds());
-            if (com.reactor.cachedb.core.codec.Utf8Length.of(payload) <= ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
-                statement.setString(1, payload);
-            } else {
-                statement.setCharacterStream(1, new java.io.StringReader(payload), payload.length());
+            rowBuf.setLength(0);
+            rowBuf.append("{\"id\":");
+            if (numericId) rowBuf.append(op.id());
+            else appendJsonString(rowBuf, op.id());
+            rowBuf.append(",\"v\":").append(op.version()).append('}');
+            int rowUtf8 = (int) com.reactor.cachedb.core.codec.Utf8Length.of(rowBuf);
+            if (chunkCount > 0 && chunkUtf8 + 1 + rowUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                json.append(']');
+                totalAffected += executeOracleJsonChunkWithOutCount(connection, plsql, json.toString(), chunkUtf8);
+                json.setLength(0);
+                json.append('[');
+                chunkUtf8 = 2;
+                chunkCount = 0;
             }
-            statement.registerOutParameter(2, java.sql.Types.INTEGER);
-            statement.execute();
-            affected = statement.getInt(2);
+            if (chunkCount > 0) {
+                json.append(',');
+                chunkUtf8++;
+            }
+            json.append(rowBuf);
+            chunkUtf8 += rowUtf8;
+            chunkCount++;
+        }
+        if (chunkCount > 0) {
+            json.append(']');
+            totalAffected += executeOracleJsonChunkWithOutCount(connection, plsql, json.toString(), chunkUtf8);
         }
         VersionGuardedWriteSupport.verifyAggregateOutcome(
-                connection, entityRegistry, operations, affected, options.queryTimeoutSeconds());
+                connection, entityRegistry, operations, totalAffected, options.queryTimeoutSeconds());
     }
 
     private static void appendJsonString(StringBuilder out, String value) {

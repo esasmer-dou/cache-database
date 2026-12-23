@@ -82,6 +82,15 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
             if batchCtx and batchCtx.gen then batchCtx.gen[gKey] = generation end
         end
     end
+    if argAt(trailerIndex + 7) == 'cachedb:tenant:v1' then
+        local tenant = argAt(trailerIndex + 8)
+        if tenant == nil or redis.call('GET', keys[kOff + kc]) ~= tenant then
+            if generation ~= nil then
+                return redis.error_reply('CDB_TENANT_OWNER_MIGRATION_REQUIRED')
+            end
+            return redis.error_reply('CacheDB tenant access denied')
+        end
+    end
     local currentVersion = 0
     if generation or (expectedVersion ~= nil and expectedVersion >= 0) then
         currentVersion = tonumber(redis.call('GET', versionKey) or '0')
@@ -105,10 +114,24 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
     if operationType == 'PATCH' and redis.call('EXISTS', tombstoneKey) == 1 then
         return redis.error_reply('PATCH cannot recreate a deleted entity')
     end
-    if argAt(trailerIndex + 7) == 'cachedb:tenant:v1' then
-        local tenant = argAt(trailerIndex + 8)
-        if tenant == nil or redis.call('GET', keys[kOff + kc]) ~= tenant then
-            return redis.error_reply('CacheDB tenant access denied')
+    local hotKeyIdx, hotNowMs, hotLimit, hotLruEvict
+    local hotMarkerIdx = nil
+    if genMarker == nil or genMarker == '' then
+        if argAt(trailerIndex + 7) == 'cachedb:tenant:v1' then
+            hotMarkerIdx = trailerIndex + 9
+        else
+            hotMarkerIdx = trailerIndex + 7
+        end
+    end
+    if hotMarkerIdx ~= nil and argAt(hotMarkerIdx) == 'cachedb:hotset:v1' then
+        local hki = tonumber(argAt(hotMarkerIdx + 1))
+        local hNow = tonumber(argAt(hotMarkerIdx + 2))
+        local hLim = tonumber(argAt(hotMarkerIdx + 3))
+        if hki and hki % 1 == 0 and hki >= 9 and hki <= kc and hNow and hLim then
+            hotKeyIdx = hki
+            hotNowMs = hNow
+            hotLimit = hLim
+            hotLruEvict = (argAt(hotMarkerIdx + 4) == '1')
         end
     end
     local versionText
@@ -272,6 +295,31 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
         redis.call('XADD', streamKey, '*', unpack(fields))
     end
     if invalidationChannel ~= '' then redis.call('PUBLISH', invalidationChannel, invalidationMessage) end
+    if cacheEntity and hotKeyIdx ~= nil then
+        local hotSetKey = keys[kOff + hotKeyIdx]
+        if batchCtx and batchCtx.hotAdds then
+            local entry = batchCtx.hotAdds[hotSetKey]
+            if not entry then
+                entry = {args = {}, limit = hotLimit, lru = hotLruEvict}
+                batchCtx.hotAdds[hotSetKey] = entry
+            end
+            local ha = entry.args
+            ha[#ha + 1] = hotNowMs
+            ha[#ha + 1] = id
+        else
+            redis.call('ZADD', hotSetKey, hotNowMs, id)
+            if hotLruEvict and hotLimit > 0 then
+                local card = redis.call('ZCARD', hotSetKey)
+                if card > hotLimit then
+                    local evicted = redis.call('ZRANGE', hotSetKey, 0, card - hotLimit - 1)
+                    if #evicted > 0 then
+                        redis.call('ZREM', hotSetKey, unpack(evicted))
+                        return {version, evicted}
+                    end
+                end
+            end
+        end
+    end
     return version
 end
 local function cachedb_upsert(keys, args)

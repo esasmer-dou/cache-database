@@ -53,6 +53,15 @@ local function cachedb_delete(keys, args, allocatorRunId, batchCtx)
             if batchCtx and batchCtx.gen then batchCtx.gen[generationKey] = generation end
         end
     end
+    if args[19] == 'cachedb:tenant:v1' then
+        local tenant = args[20]
+        if tenant == nil or redis.call('GET', keys[#keys]) ~= tenant then
+            if generation ~= nil then
+                return redis.error_reply('CDB_TENANT_OWNER_MIGRATION_REQUIRED')
+            end
+            return redis.error_reply('CacheDB tenant access denied')
+        end
+    end
     local currentVersion = 0
     if generation ~= nil or (expectedVersion ~= nil and expectedVersion >= 0) then
         currentVersion = tonumber(redis.call('GET', versionKey) or '0')
@@ -66,12 +75,6 @@ local function cachedb_delete(keys, args, allocatorRunId, batchCtx)
     end
     if expectedVersion ~= nil and expectedVersion >= 0 and currentVersion ~= expectedVersion then
         return -(currentVersion + 1)
-    end
-    if args[19] == 'cachedb:tenant:v1' then
-        local tenant = args[20]
-        if tenant == nil or redis.call('GET', keys[#keys]) ~= tenant then
-            return redis.error_reply('CacheDB tenant access denied')
-        end
     end
     if invalidationChannel ~= '' then
         local pubOk = batchCtx and batchCtx.pubAcl and batchCtx.pubAcl[invalidationChannel]

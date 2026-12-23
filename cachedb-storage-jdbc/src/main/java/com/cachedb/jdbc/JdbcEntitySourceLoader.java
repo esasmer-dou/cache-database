@@ -447,9 +447,12 @@ public final class JdbcEntitySourceLoader<T, ID>
                 statement.setQueryTimeout(queryTimeoutOverrideSeconds > 0
                         ? queryTimeoutOverrideSeconds
                         : queryTimeoutSeconds);
+                boolean capOracleFetch = oracleDialect || JdbcWriteBehindSupport.isRealOracle(connection);
                 statement.setFetchSize(streamPg
                         ? Math.min(1_024, boundedExpectedLimit)
-                        : Math.min(boundedExpectedLimit, maxRows));
+                        : (capOracleFetch
+                                ? Math.min(256, Math.min(boundedExpectedLimit, maxRows))
+                                : Math.min(boundedExpectedLimit, maxRows)));
                 statement.setMaxRows(boundedExpectedLimit);
                 for (int index = 0; index < parameters.size(); index++) {
                     Object param = parameters.get(index);

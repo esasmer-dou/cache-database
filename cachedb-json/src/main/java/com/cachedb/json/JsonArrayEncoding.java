@@ -316,7 +316,8 @@ final class JsonArrayEncoding {
                         GeneratedJsonWriter<V> generated = (GeneratedJsonWriter<V>) direct;
                         JsonTokenWriter writer = reusableTokenWriter;
                         if (writer == null) {
-                            writer = new JsonTokenWriter(bounded, limits);
+                            // Bypass anonymous Writer wrapper: JsonTokenWriter writes directly to JsonUtf8Writer.
+                            writer = new JsonTokenWriter(utf8, limits);
                             reusableTokenWriter = writer;
                         } else {
                             writer.reset();

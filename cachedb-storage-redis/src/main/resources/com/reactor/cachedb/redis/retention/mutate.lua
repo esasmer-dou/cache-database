@@ -96,19 +96,22 @@ for r=1,n do
   end
 end
 -- Check the entire batch before the first mutation. Redis script errors are not a rollback.
-local allocations={}; local verifiedAlloc={}
+local allocations={}; local verifiedAlloc={}; local aclMemo={}
+local function aclKey(cmd,key,...)
+  local mk=cmd..'\0'..key
+  if aclMemo[mk] then return end
+  if not redis.acl_check_cmd(cmd,key,...) then error('RETENTION_ACL') end
+  aclMemo[mk]=true
+end
 for _,x in ipairs(rows) do
   if x.ok then
-    local function acl(cmd,...)
-      if not redis.acl_check_cmd(cmd,...) then error('RETENTION_ACL') end
-    end
-    if x.channel~='' then acl('PUBLISH',x.channel,x.message) end
-    acl('DEL',KEYS[x.k[1]],KEYS[x.meta],KEYS[x.hotkey])
-    for _,k in ipairs(x.sets) do acl('SREM',KEYS[k],x.id) end
-    for _,k in ipairs(x.sorted) do acl('ZREM',KEYS[k],x.id) end
+    if x.channel~='' then aclKey('PUBLISH',x.channel,x.message) end
+    aclKey('DEL',KEYS[x.k[1]]); aclKey('DEL',KEYS[x.meta]); aclKey('DEL',KEYS[x.hotkey])
+    for _,k in ipairs(x.sets) do aclKey('SREM',KEYS[k],x.id) end
+    for _,k in ipairs(x.sorted) do aclKey('ZREM',KEYS[k],x.id) end
     if x.byteskey~=0 then
       if redis.call('EXISTS',KEYS[x.byteskey])==1 and not tonumber(str(x.byteskey)) then return redis.error_reply('RETENTION_LAYOUT') end
-      acl('DECRBY',KEYS[x.byteskey],tostring(x.bytes)); acl('DEL',KEYS[x.byteskey])
+      aclKey('DECRBY',KEYS[x.byteskey],tostring(x.bytes)); aclKey('DEL',KEYS[x.byteskey])
     end
     if mode=='DELETE' then
       if x.gkey~=0 then
@@ -127,19 +130,19 @@ for _,x in ipairs(rows) do
         end
         local needed=(allocations[x.counter] or 0)+1;allocations[x.counter]=needed
         if tonumber(current)+needed>tonumber(ceiling) then return redis.error_reply('CDB_VERSION_RANGE_EXHAUSTED') end
-        acl('INCR',KEYS[x.counter]);acl('SET',KEYS[x.k[2]],'1')
-      else acl('INCR',KEYS[x.k[2]]) end
-      acl('SET',KEYS[x.k[3]],'1'); acl('SETEX',KEYS[x.k[3]],'1','1')
+        aclKey('INCR',KEYS[x.counter]); aclKey('SET',KEYS[x.k[2]],'1')
+      else aclKey('INCR',KEYS[x.k[2]]) end
+      aclKey('SET',KEYS[x.k[3]],'1'); aclKey('SETEX',KEYS[x.k[3]],'1','1')
       if x.args[5]=='1' then
-        acl('HSET',KEYS[x.k[5]],'id',x.id); acl('HDEL',KEYS[x.k[5]],'traceMetadata','tenantGeneration','tenantToken','generationScope')
-        acl('HINCRBY',KEYS[x.k[8]],'payloadCount','1'); acl('SETNX',KEYS[x.k[6]],'1')
-        acl('SET',KEYS[x.k[6]],'1'); acl('XADD',KEYS[x.k[7]],'*','id',x.id)
-      else acl('XADD',KEYS[x.k[4]],'*','id',x.id) end
+        aclKey('HSET',KEYS[x.k[5]],'id',x.id); aclKey('HDEL',KEYS[x.k[5]],'traceMetadata','tenantGeneration','tenantToken','generationScope')
+        aclKey('HINCRBY',KEYS[x.k[8]],'payloadCount','1'); aclKey('SETNX',KEYS[x.k[6]],'1')
+        aclKey('SET',KEYS[x.k[6]],'1'); aclKey('XADD',KEYS[x.k[7]],'*','id',x.id)
+      else aclKey('XADD',KEYS[x.k[4]],'*','id',x.id) end
     end
   end
 end
 local result={}
-local batchCtx={gen={},pubAcl={},alloc={},runId=allocatorRunId}
+local batchCtx={gen={},pubAcl={},alloc={},runId=allocatorRunId,payloadDelta={},pendingDelta={}}
 local sremByKey={}; local zremByKey={}; local delKeys={}; local bytesDecrByKey={}
 for _,x in ipairs(rows) do
   if not x.ok then result[#result+1]={0,0}
@@ -185,5 +188,11 @@ for bk,total in pairs(bytesDecrByKey) do
     local remain=redis.call('DECRBY',KEYS[bk],total)
     if remain<=0 then redis.call('DEL',KEYS[bk]) end
   end
+end
+for statsKey,delta in pairs(batchCtx.payloadDelta) do
+  if delta>0 then redis.call('HINCRBY',statsKey,'payloadCount',delta) end
+end
+for statsKey,delta in pairs(batchCtx.pendingDelta) do
+  if delta>0 then redis.call('HINCRBY',statsKey,'pendingCount',delta) end
 end
 return result

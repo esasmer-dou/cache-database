@@ -140,6 +140,15 @@ class Faz5Proposal3AsyncBulkAndHotReadTest {
         assertTrue(page.isPresent());
         assertEquals(50, page.get().size());
         assertEquals(1, mgetCalls.get(), "getCachedPage must fuse entity+tombstone into 1 single MGET RTT");
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+        while (hotSetEvalCalls.get() == 0 && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(2);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
         assertEquals(1, hotSetEvalCalls.get(), "getCachedPage must batch all 50 hot-set touches into 1 RTT (not 50)");
     }
 }

@@ -37,8 +37,11 @@ public final class RedisProjectionRefreshQueue {
         if (requiredVersion <= 0) throw new IllegalArgumentException("Positive source refresh version required");
         var fields = newEventFields("SOURCE_UPSERT", entityName, projectionName, id, 1, "", "");
         fields.put("requiredVersion", Long.toString(requiredVersion));
-        jedis.commands().xadd(config.streamKey(), XAddParams.xAddParams(), fields);
-        if (config.maxStreamLength() > 0) jedis.commands().xtrim(config.streamKey(), config.maxStreamLength(), true);
+        XAddParams params = XAddParams.xAddParams();
+        if (config.maxStreamLength() > 0) {
+            params.maxLen(config.maxStreamLength()).approximateTrimming();
+        }
+        jedis.commands().xadd(config.streamKey(), params, fields);
     }
 
     String enqueueSourceRetry(java.util.Map<String, String> original, int attempt, String originalId) {

@@ -137,8 +137,8 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             observationTier(Tier.REDIS);
             if (readRuntime.useBinaryWire()) {
                 List<byte[]> values = readRuntime.jedis().mgetBytes(
-                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(readRuntime.payloadKey(id)),
-                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(readRuntime.tombstoneKey(id)));
+                        readRuntime.payloadKeyBytes(id),
+                        readRuntime.tombstoneKeyBytes(id));
                 if (values.get(1) != null) {
                     observationOutcome(Outcome.TOMBSTONE);
                     return Optional.empty();
@@ -354,14 +354,49 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
         }
         var owners = tenantOwners.apply(candidates);
         var ids = candidates.stream().filter(id -> tenant.equals(owners.get(id))).toList();
-        var rows = new ArrayList<P>();
         boolean directAccess = readRuntime.codec().directColumnAccess();
-        Map<P, Map<String, Object>> columnsByRow = directAccess ? null : new IdentityHashMap<>();
-        int unsortedStop = spec.sorts().isEmpty()
-                ? (int) Math.min((long) ids.size(), (long) spec.offset() + spec.limit())
+        var compiledFilter = queryEvaluator.compile(readRuntime.metadata(), readRuntime.codec(), spec.rootGroup());
+        boolean hasSort = !spec.sorts().isEmpty();
+        long requestedTopK = (long) spec.offset() + spec.limit();
+        boolean useTopKHeap = hasSort && requestedTopK > 0 && requestedTopK < ids.size() && requestedTopK <= 8192;
+        int topKLimit = useTopKHeap ? (int) requestedTopK : Integer.MAX_VALUE;
+        int unsortedStop = !hasSort
+                ? (int) Math.min((long) ids.size(), requestedTopK)
                 : Integer.MAX_VALUE;
+        java.util.Comparator<P> directComparator = null;
+        java.util.Comparator<Map<String, Object>>[] mapComparators = null;
+        java.util.PriorityQueue<P> directHeap = null;
+        java.util.PriorityQueue<Map.Entry<P, Map<String, Object>>> mapHeap = null;
+        ArrayList<P> rows = useTopKHeap ? null : new ArrayList<>();
+        Map<P, Map<String, Object>> columnsByRow = (directAccess || useTopKHeap) ? null : new IdentityHashMap<>();
+        if (hasSort) {
+            if (directAccess) {
+                java.util.Comparator<P>[] comparators = buildDirectComparators(spec.sorts());
+                directComparator = (left, right) -> {
+                    int compared = compareWithComparators(left, right, comparators);
+                    if (compared != 0) return compared;
+                    return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
+                            .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
+                };
+                if (useTopKHeap) {
+                    directHeap = new java.util.PriorityQueue<>(topKLimit + 1, directComparator.reversed());
+                }
+            } else {
+                mapComparators = buildMapComparators(spec.sorts());
+                if (useTopKHeap) {
+                    final java.util.Comparator<Map<String, Object>>[] comps = mapComparators;
+                    java.util.Comparator<Map.Entry<P, Map<String, Object>>> entryCmp = (left, right) -> {
+                        int compared = compareWithComparators(left.getValue(), right.getValue(), comps);
+                        if (compared != 0) return compared;
+                        return String.valueOf(readRuntime.metadata().idAccessor().apply(left.getKey()))
+                                .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right.getKey())));
+                    };
+                    mapHeap = new java.util.PriorityQueue<>(topKLimit + 1, entryCmp.reversed());
+                }
+            }
+        }
         long bytes = 0;
-        for (int start = 0; start < ids.size() && rows.size() < unsortedStop; start += 128) {
+        for (int start = 0; start < ids.size() && (rows == null || rows.size() < unsortedStop); start += 128) {
             var batch = ids.subList(start, Math.min(ids.size(), start + 128));
             var keys = new ArrayList<String>(batch.size() * 2);
             for (String id : batch) keys.add(readRuntime.payloadKey(id));
@@ -375,34 +410,59 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
                 if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Tenant projection byte budget exceeded");
                 P row = readRuntime.codec().fromRedisValue(raw);
                 if (directAccess) {
-                    if (queryEvaluator.matches(row, readRuntime.codec(), spec.rootGroup())) {
-                        rows.add(row);
+                    if (compiledFilter.test(row)) {
+                        if (useTopKHeap) {
+                            if (directHeap.size() < topKLimit) {
+                                directHeap.offer(row);
+                            } else if (directComparator.compare(row, directHeap.peek()) < 0) {
+                                directHeap.poll();
+                                directHeap.offer(row);
+                            }
+                        } else {
+                            rows.add(row);
+                        }
                     }
                 } else {
                     Map<String, Object> columns = readRuntime.codec().toColumns(row);
                     if (queryEvaluator.matches(columns, spec.rootGroup())) {
-                        rows.add(row);
-                        columnsByRow.put(row, columns);
+                        if (useTopKHeap) {
+                            Map.Entry<P, Map<String, Object>> pair = Map.entry(row, columns);
+                            if (mapHeap.size() < topKLimit) {
+                                mapHeap.offer(pair);
+                            } else if (mapHeap.comparator().compare(pair, mapHeap.peek()) > 0) {
+                                mapHeap.poll();
+                                mapHeap.offer(pair);
+                            }
+                        } else {
+                            rows.add(row);
+                            columnsByRow.put(row, columns);
+                        }
                     }
                 }
             }
         }
-        if (directAccess) {
-            java.util.Comparator<P>[] comparators = buildDirectComparators(spec.sorts());
-            rows.sort((left, right) -> {
-                int compared = compareWithComparators(left, right, comparators);
-                if (compared != 0) return compared;
-                return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
-                        .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
-            });
-        } else {
-            java.util.Comparator<Map<String, Object>>[] comparators = buildMapComparators(spec.sorts());
-            rows.sort((left, right) -> {
-                int compared = compareWithComparators(columnsByRow.get(left), columnsByRow.get(right), comparators);
-                if (compared != 0) return compared;
-                return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
-                        .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
-            });
+        if (useTopKHeap) {
+            if (directAccess) {
+                rows = new ArrayList<>(directHeap);
+                rows.sort(directComparator);
+            } else {
+                var sortedEntries = new ArrayList<>(mapHeap);
+                sortedEntries.sort(mapHeap.comparator().reversed());
+                rows = new ArrayList<>(sortedEntries.size());
+                for (var entry : sortedEntries) rows.add(entry.getKey());
+            }
+        } else if (hasSort) {
+            if (directAccess) {
+                rows.sort(directComparator);
+            } else {
+                final java.util.Comparator<Map<String, Object>>[] comps = mapComparators;
+                rows.sort((left, right) -> {
+                    int compared = compareWithComparators(columnsByRow.get(left), columnsByRow.get(right), comps);
+                    if (compared != 0) return compared;
+                    return String.valueOf(readRuntime.metadata().idAccessor().apply(left))
+                            .compareTo(String.valueOf(readRuntime.metadata().idAccessor().apply(right)));
+                });
+            }
         }
         int from = Math.min(spec.offset(), rows.size()), end = (int) Math.min(rows.size(), (long) from + spec.limit());
         return List.copyOf(rows.subList(from, end));
@@ -435,22 +495,61 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             return Optional.of(List.of());
         }
 
+        boolean desc = plan.sort().direction() == QuerySortDirection.DESC;
+        ScoreRange range = plan.scoreRange();
+        // 1-RTT Lua fast path for unfiltered ranked windows when a full page of live payloads exists.
+        if (querySpec.rootGroup().nodes().isEmpty()
+                && range == null
+                && querySpec.offset() <= 10_000
+                && querySpec.limit() >= 1
+                && querySpec.limit() <= 1000) {
+            String tombPrefix = readRuntime.tombstoneKeyPrefix();
+            String entityPrefix = readRuntime.payloadKeyPrefix();
+            try {
+                if (readRuntime.useBinaryWire()) {
+                    var fast = readRuntime.jedis().orderedBinaryPayloadWindow(
+                            plan.sortKey(), tombPrefix, entityPrefix, desc, querySpec.offset(), querySpec.limit(), false);
+                    if (fast.isPresent() && fast.get().size() == querySpec.limit()) {
+                        ArrayList<P> decoded = new ArrayList<>(fast.get().size());
+                        for (var item : fast.get()) {
+                            decoded.add(readRuntime.codec().fromWireBytes(item.payload()));
+                        }
+                        return Optional.of(List.copyOf(decoded));
+                    }
+                } else {
+                    var fast = readRuntime.jedis().orderedPayloadWindow(
+                            plan.sortKey(), tombPrefix, entityPrefix, desc, querySpec.offset(), querySpec.limit(), false);
+                    if (fast.isPresent() && fast.get().size() == querySpec.limit()) {
+                        ArrayList<P> decoded = new ArrayList<>(fast.get().size());
+                        for (var item : fast.get()) {
+                            decoded.add(readRuntime.codec().fromRedisValue(item.payload()));
+                        }
+                        return Optional.of(List.copyOf(decoded));
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to standard chunked ranked scan on script/budget/ACL decline.
+            }
+        }
+
         ArrayList<P> matched = new ArrayList<>(Math.max(querySpec.limit(), 16));
         int offset = 0;
         int chunkSize = Math.max(Math.max(querySpec.limit(), 1) * 4, 64);
         boolean stopScanning = false;
-        boolean desc = plan.sort().direction() == QuerySortDirection.DESC;
-        ScoreRange range = plan.scoreRange();
-        String minBound = range == null ? null : range.minBound();
-        String maxBound = range == null ? null : range.maxBound();
+        String curMinBound = range == null ? null : range.minBound();
+        String curMaxBound = range == null ? null : range.maxBound();
+        double lastCursorScore = Double.NaN;
+        int scoreOffset = 0;
+        var compiledFilter = queryEvaluator.compile(readRuntime.metadata(), readRuntime.codec(), querySpec.rootGroup());
+        boolean directAccess = readRuntime.codec().directColumnAccess();
         while (!stopScanning && matched.size() < targetCount) {
             List<Tuple> batch;
             if (range != null) {
                 batch = desc
                         ? readRuntime.jedis().commands().zrevrangeByScoreWithScores(
-                                plan.sortKey(), maxBound, minBound, offset, chunkSize)
+                                plan.sortKey(), curMaxBound, curMinBound, scoreOffset, chunkSize)
                         : readRuntime.jedis().commands().zrangeByScoreWithScores(
-                                plan.sortKey(), minBound, maxBound, offset, chunkSize);
+                                plan.sortKey(), curMinBound, curMaxBound, scoreOffset, chunkSize);
             } else {
                 batch = desc
                         ? readRuntime.jedis().commands().zrevrangeWithScores(
@@ -478,14 +577,13 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
 
             if (!rawIds.isEmpty()) {
                 LinkedHashMap<String, P> resolved = loadProjectionMap(rawIds);
-                boolean directAccess = readRuntime.codec().directColumnAccess();
                 for (String rawId : rawIds) {
                     P projection = resolved.get(rawId);
                     if (projection == null) {
                         continue;
                     }
                     boolean matches = directAccess
-                            ? queryEvaluator.matches(projection, readRuntime.codec(), querySpec.rootGroup())
+                            ? compiledFilter.test(projection)
                             : queryEvaluator.matches(plan.projection().columnExtractor().apply(projection), querySpec.rootGroup());
                     if (matches) {
                         matched.add(projection);
@@ -499,7 +597,29 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             if (batch.size() < chunkSize) {
                 break;
             }
-            offset += chunkSize;
+            if (range != null) {
+                // Narrow score bound on each chunk instead of O(offset) linear skiplist walks.
+                double tailScore = batch.get(batch.size() - 1).getScore();
+                int trailingSame = 0;
+                for (int i = batch.size() - 1; i >= 0; i--) {
+                    if (Double.compare(batch.get(i).getScore(), tailScore) == 0) {
+                        trailingSame++;
+                    } else {
+                        break;
+                    }
+                }
+                if (Double.compare(tailScore, lastCursorScore) == 0 && trailingSame == batch.size()) {
+                    scoreOffset += batch.size();
+                } else {
+                    lastCursorScore = tailScore;
+                    if (desc) curMaxBound = Double.toString(tailScore);
+                    else curMinBound = Double.toString(tailScore);
+                    scoreOffset = trailingSame;
+                }
+            } else {
+                offset += chunkSize;
+            }
+            chunkSize = Math.min(1024, chunkSize * 2);
         }
 
         if (matched.isEmpty()) {
@@ -684,8 +804,8 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             byte[][] lookupKeys = new byte[count * 2][];
             for (int index = 0; index < count; index++) {
                 String rawId = rawIds.get(index);
-                lookupKeys[index] = projectionPayloadKey(rawId).getBytes(StandardCharsets.UTF_8);
-                lookupKeys[count + index] = projectionTombstoneKey(rawId).getBytes(StandardCharsets.UTF_8);
+                lookupKeys[index] = readRuntime.payloadKeyBytes(rawId);
+                lookupKeys[count + index] = readRuntime.tombstoneKeyBytes(rawId);
             }
             observationTier(Tier.REDIS);
             List<byte[]> values = readRuntime.jedis().mgetBytes(lookupKeys);

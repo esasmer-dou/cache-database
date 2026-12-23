@@ -387,7 +387,6 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
         // Coalesce duplicate (entity, projection, id) events within the polled batch so bursts
         // reconcile once while acknowledging all superseded stream entries together.
         record CoalesceKey(String entity, String projection, String id) {}
-        record CoalescedEntry(StreamEntry latest, long maxRequiredVersion, List<StreamEntryID> allIds) {}
         ArrayList<StreamEntry> uncoalesced = new ArrayList<>();
         LinkedHashMap<CoalesceKey, CoalescedEntry> coalesced = LinkedHashMap.newLinkedHashMap(entries.size());
         for (StreamEntry entry : entries) {
@@ -420,10 +419,63 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
                 ackIds.add(entry.getID());
             }
         }
+        // Group coalesced UPSERT/DELETE entries by (entity, projection) so refresh bursts
+        // reconcile in 2 pipelined RTTs per chunk (1 readBatchWithPriorMeta + 1 commitBatch)
+        // instead of 3 sequential RTTs per ID.
+        record HandlerGroupKey(String entity, String projection) {}
+        LinkedHashMap<HandlerGroupKey, ArrayList<CoalescedEntry>> grouped =
+                LinkedHashMap.newLinkedHashMap(Math.min(coalesced.size(), 16));
+        ArrayList<CoalescedEntry> sequentialItems = null;
         for (CoalescedEntry item : coalesced.values()) {
-            if (processEntry(item.latest())) {
-                ackIds.addAll(item.allIds());
+            Map<String, String> f = item.latest().getFields();
+            String op = f.get("operation");
+            if ("UPSERT".equalsIgnoreCase(op) || "DELETE".equalsIgnoreCase(op)) {
+                HandlerGroupKey gk = new HandlerGroupKey(f.get("entity"), f.get("projection"));
+                grouped.computeIfAbsent(gk, ignored -> new ArrayList<>()).add(item);
+            } else {
+                if (sequentialItems == null) sequentialItems = new ArrayList<>();
+                sequentialItems.add(item);
             }
+        }
+        if (sequentialItems != null) {
+            for (CoalescedEntry item : sequentialItems) {
+                if (processEntry(item.latest())) {
+                    ackIds.addAll(item.allIds());
+                }
+            }
+        }
+        for (var groupEntry : grouped.entrySet()) {
+            ArrayList<CoalescedEntry> groupItems = groupEntry.getValue();
+            if (groupItems.size() <= 1) {
+                CoalescedEntry single = groupItems.get(0);
+                if (processEntry(single.latest())) {
+                    ackIds.addAll(single.allIds());
+                }
+                continue;
+            }
+            HandlerGroupKey gk = groupEntry.getKey();
+            ProjectionHandler<?, ?> rawHandler;
+            try {
+                rawHandler = handler(gk.entity(), gk.projection());
+            } catch (RuntimeException failure) {
+                for (CoalescedEntry item : groupItems) {
+                    if (handleProcessingFailure(item.latest(), failure)) {
+                        ackIds.addAll(item.allIds());
+                    }
+                }
+                continue;
+            }
+            if (rawHandler == null) {
+                IllegalStateException missing = new IllegalStateException(
+                        "Projection refresh handler not found for " + gk.entity() + "#" + gk.projection());
+                for (CoalescedEntry item : groupItems) {
+                    if (handleProcessingFailure(item.latest(), missing)) {
+                        ackIds.addAll(item.allIds());
+                    }
+                }
+                continue;
+            }
+            processGroupBatch(rawHandler, groupItems, ackIds);
         }
         if (!ackIds.isEmpty()) {
             StreamEntryID[] idArray = ackIds.toArray(StreamEntryID[]::new);
@@ -442,6 +494,105 @@ public final class RedisProjectionRefreshWorker implements AutoCloseable {
             } else {
                 jedis.commands().xack(config.streamKey(), config.consumerGroup(), idArray);
                 jedis.commands().xdel(config.streamKey(), idArray);
+            }
+        }
+    }
+
+    private record CoalescedEntry(StreamEntry latest, long maxRequiredVersion, List<StreamEntryID> allIds) {}
+
+    @SuppressWarnings("unchecked")
+    private <T, ID> void processGroupBatch(
+            ProjectionHandler<?, ?> rawHandler,
+            ArrayList<CoalescedEntry> groupItems,
+            ArrayList<StreamEntryID> ackIds) {
+        ProjectionHandler<T, ID> handler = (ProjectionHandler<T, ID>) rawHandler;
+        try {
+            com.reactor.cachedb.core.protection.TenantProtectionGate.requireLegacy(handler.baseMetadata());
+        } catch (RuntimeException failure) {
+            for (CoalescedEntry item : groupItems) {
+                if (handleProcessingFailure(item.latest(), failure)) {
+                    ackIds.addAll(item.allIds());
+                }
+            }
+            return;
+        }
+        String projNamespace = handler.runtime().metadata().redisNamespace();
+        final int chunkSize = 64;
+        for (int start = 0; start < groupItems.size(); start += chunkSize) {
+            int end = Math.min(groupItems.size(), start + chunkSize);
+            List<CoalescedEntry> chunk = groupItems.subList(start, end);
+            ArrayList<String> chunkIds = new ArrayList<>(chunk.size());
+            for (int i = 0; i < chunk.size(); i++) {
+                chunkIds.add(chunk.get(i).latest().getFields().get("id"));
+            }
+            List<RedisProjectionMutationFence.ReadWithMeta> reads;
+            try {
+                reads = RedisProjectionMutationFence.readBatchWithPriorMeta(
+                        jedis, keyStrategy, handler.baseMetadata(), projNamespace, chunkIds);
+            } catch (RuntimeException batchReadFailure) {
+                for (CoalescedEntry item : chunk) {
+                    if (processEntry(item.latest())) {
+                        ackIds.addAll(item.allIds());
+                    }
+                }
+                continue;
+            }
+            ArrayList<Integer> readyChunkPositions = new ArrayList<>(chunk.size());
+            ArrayList<RedisProjectionRuntime.ReconcileItem<Object>> reconcileItems = new ArrayList<>(chunk.size());
+            boolean tenanted = handler.baseMetadata().tenantFieldName() != null;
+            for (int i = 0; i < chunk.size(); i++) {
+                CoalescedEntry item = chunk.get(i);
+                RedisProjectionMutationFence.ReadWithMeta read = reads.get(i);
+                if (read.error() != null) {
+                    if (handleProcessingFailure(item.latest(), read.error())) {
+                        ackIds.addAll(item.allIds());
+                    }
+                    continue;
+                }
+                RedisProjectionMutationFence.Parent parent = read.parent();
+                try (var scope = tenanted
+                        ? com.reactor.cachedb.core.tenant.CacheTenantContext.withTenant(parent.owner())
+                        : null) {
+                    Object projection = null;
+                    if (parent.tombstone() == null && parent.payload() != null) {
+                        T entity = handler.codec().fromRedisValue(parent.payload());
+                        com.reactor.cachedb.core.tenant.TenantAccess.verify(handler.baseMetadata(), entity);
+                        projection = handler.binding().projection().projector().apply(entity);
+                    }
+                    readyChunkPositions.add(i);
+                    reconcileItems.add(new RedisProjectionRuntime.ReconcileItem<>(
+                            chunkIds.get(i), parent, read.priorMeta(), projection));
+                } catch (RuntimeException decodeFailure) {
+                    if (handleProcessingFailure(item.latest(), decodeFailure)) {
+                        ackIds.addAll(item.allIds());
+                    }
+                }
+            }
+            if (reconcileItems.isEmpty()) continue;
+            List<RedisProjectionMutationFence.CommitOutcome> outcomes;
+            try {
+                outcomes = ((RedisProjectionRuntime<Object, ID>) handler.runtime())
+                        .reconcileBatch(handler.baseMetadata(), reconcileItems);
+            } catch (RuntimeException commitFailure) {
+                for (int pos : readyChunkPositions) {
+                    CoalescedEntry item = chunk.get(pos);
+                    if (handleProcessingFailure(item.latest(), commitFailure)) {
+                        ackIds.addAll(item.allIds());
+                    }
+                }
+                continue;
+            }
+            for (int k = 0; k < readyChunkPositions.size(); k++) {
+                CoalescedEntry item = chunk.get(readyChunkPositions.get(k));
+                RedisProjectionMutationFence.CommitOutcome outcome = outcomes.get(k);
+                if (outcome.error() != null) {
+                    if (handleProcessingFailure(item.latest(), outcome.error())) {
+                        ackIds.addAll(item.allIds());
+                    }
+                } else if (outcome.applied()) {
+                    markProcessed();
+                    ackIds.addAll(item.allIds());
+                }
             }
         }
     }

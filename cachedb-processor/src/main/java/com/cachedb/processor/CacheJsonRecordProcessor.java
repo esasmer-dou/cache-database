@@ -143,13 +143,21 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
         Map<String, String> enumQuotedConstants = new LinkedHashMap<>();
         collectEnumTypes(fields, enumQuotedConstants);
         for (Map.Entry<String, String> entry : enumQuotedConstants.entrySet()) {
-            code.append(" private static final String[] ")
+            String suffix = entry.getValue().substring("ENUM_QUOTED_".length());
+            code.append(" private static final ")
+                    .append(entry.getKey())
+                    .append("[] ENUM_VALUES_")
+                    .append(suffix)
+                    .append(" = ")
+                    .append(entry.getKey())
+                    .append(".values();\n")
+                    .append(" private static final String[] ")
                     .append(entry.getValue())
                     .append(" = ")
                     .append(VALUES)
-                    .append(".preQuoteEnumConstants(")
-                    .append(entry.getKey())
-                    .append(".values());\n");
+                    .append(".preQuoteEnumConstants(ENUM_VALUES_")
+                    .append(suffix)
+                    .append(");\n");
         }
         code.append(" public ")
                 .append(name)
@@ -211,7 +219,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
         }
         code.append(");\n }\n");
         if (supportsTokenReader) {
-            appendTokenReader(code, record, type, fields);
+            appendTokenReader(code, record, type, fields, enumQuotedConstants);
         }
         appendWriter(code, type, fields, "com.google.gson.stream.JsonWriter", enumQuotedConstants);
         appendWriter(code, type, fields, "com.reactor.cachedb.json.JsonTokenWriter", enumQuotedConstants);
@@ -326,7 +334,8 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
             StringBuilder code,
             TypeElement record,
             String type,
-            List<? extends RecordComponentElement> fields) {
+            List<? extends RecordComponentElement> fields,
+            Map<String, String> enumQuotedConstants) {
         boolean ignoreUnknown = record.getAnnotation(CacheJsonRecord.class).ignoreUnknown();
         code.append(" public ")
                 .append(type)
@@ -374,7 +383,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                     if (field.asType().getKind().isPrimitive()) {
                         code.append(readPrimitive(field.asType(), "reader", "limits"));
                     } else {
-                        code.append(read(field.asType(), "reader", "limits", 0));
+                        code.append(read(field.asType(), "reader", "limits", 0, true, enumQuotedConstants));
                     }
                     code.append("; }\n");
                 }
@@ -449,11 +458,35 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
     }
 
     private String read(TypeMirror type, String reader, String limits, int level) {
+        return read(type, reader, limits, level, false, Map.of());
+    }
+
+    private String read(
+            TypeMirror type,
+            String reader,
+            String limits,
+            int level,
+            boolean tokenReader,
+            Map<String, String> enumQuotedConstants) {
         String boxed = boxed(type);
         if (boxed.equals("java.lang.String"))
             return STRINGS + ".read(" + reader + ", " + limits + ")";
         if (READERS.containsKey(boxed))
             return VALUES + "." + READERS.get(boxed) + "(" + reader + ", " + limits + ")";
+        if (tokenReader) {
+            String directTokenMethod = switch (boxed) {
+                case "java.util.UUID" -> "uuid";
+                case "java.time.Instant" -> "instant";
+                case "java.time.LocalDate" -> "localDate";
+                case "java.time.LocalTime" -> "localTime";
+                case "java.time.LocalDateTime" -> "localDateTime";
+                case "java.time.OffsetDateTime" -> "offsetDateTime";
+                default -> null;
+            };
+            if (directTokenMethod != null) {
+                return VALUES + "." + directTokenMethod + "(" + reader + ", " + limits + ")";
+            }
+        }
         if (PARSERS.containsKey(boxed))
             return VALUES
                     + ".mappedString("
@@ -466,8 +499,16 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                     + PARSERS.get(boxed)
                     + ")";
         Element element = processingEnv.getTypeUtils().asElement(type);
-        if (element != null && element.getKind() == ElementKind.ENUM)
+        if (element != null && element.getKind() == ElementKind.ENUM) {
+            if (tokenReader) {
+                String quoted = enumQuotedConstants.get(type.toString());
+                if (quoted != null) {
+                    String suffix = quoted.substring("ENUM_QUOTED_".length());
+                    return VALUES + ".enumValue(" + reader + ", " + limits + ", ENUM_VALUES_" + suffix + ")";
+                }
+            }
             return VALUES + ".mappedString(" + reader + ", " + limits + ", " + type + "::valueOf)";
+        }
         if (type instanceof DeclaredType declared) {
             String raw = ((TypeElement) declared.asElement()).getQualifiedName().toString();
             List<? extends TypeMirror> args = declared.getTypeArguments();
@@ -487,7 +528,7 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
                         + ", "
                         + l
                         + ") -> "
-                        + read(member, r, l, level + 1)
+                        + read(member, r, l, level + 1, tokenReader, enumQuotedConstants)
                         + ")";
             }
             if (element != null && element.getKind() == ElementKind.RECORD) {
@@ -532,6 +573,18 @@ public final class CacheJsonRecordProcessor extends AbstractProcessor {
             }
         }
         if (tokenWriter && PARSERS.containsKey(boxed)) {
+            String directTokenMethod = switch (boxed) {
+                case "java.util.UUID" -> "uuid";
+                case "java.time.Instant" -> "instant";
+                case "java.time.LocalDate" -> "localDate";
+                case "java.time.LocalTime" -> "localTime";
+                case "java.time.LocalDateTime" -> "localDateTime";
+                case "java.time.OffsetDateTime" -> "offsetDateTime";
+                default -> null;
+            };
+            if (directTokenMethod != null) {
+                return VALUES + "." + directTokenMethod + "(" + writer + ", " + value + ", " + limits + ")";
+            }
             return VALUES
                     + ".trustedAsciiString("
                     + writer

@@ -33,7 +33,7 @@ final class RedisBoundedPointRead {
             end
             return {values,ttls}
             """;
-    private static final byte[] SCRIPT_BYTES = SCRIPT.getBytes(StandardCharsets.UTF_8);
+    static final byte[] SCRIPT_BYTES = SCRIPT.getBytes(StandardCharsets.UTF_8);
     static final byte[] SCRIPT_SHA = sha1Ascii(SCRIPT_BYTES);
     private static final byte[] ONE_BYTES = {'1'};
     private static final byte[] ZERO_BYTES = {'0'};
@@ -233,8 +233,11 @@ final class RedisBoundedPointRead {
         } catch (RuntimeException fallback) {
             return null;
         }
-        // RTT 2: pipeline per-slot EVALSHA with exact observed quota (total sum of quotas <= maxBytes).
+        // RTT 2: pipeline per-slot EVALSHA distributing remaining budget slack across all slots.
         long slack = maxBytes - totalProbed;
+        int groupCount = groupList.size();
+        long perSlotSlack = groupCount > 0 ? slack / groupCount : 0L;
+        long remSlack = groupCount > 0 ? slack % groupCount : 0L;
         redis.clients.jedis.ClusterPipeline readPipe = clusterOps.commands().pipelined();
         if (readPipe == null) return null;
         var payloads = new byte[requestCount][];
@@ -242,25 +245,53 @@ final class RedisBoundedPointRead {
         var ttls = new long[requestCount];
         Arrays.fill(ttls, RedisPointRead.TTL_NOT_REQUESTED);
         long totalBytes = 0L;
+        ArrayList<List<byte[]>> allArgs = new ArrayList<>(groupCount);
+        ArrayList<redis.clients.jedis.Response<Object>> responses = new ArrayList<>(groupCount);
         try (readPipe) {
-            var responses = new ArrayList<redis.clients.jedis.Response<Object>>(groupList.size());
-            for (int gIdx = 0; gIdx < groupList.size(); gIdx++) {
+            for (int gIdx = 0; gIdx < groupCount; gIdx++) {
                 Group group = groupList.get(gIdx);
-                long slotQuota = slotBytes[gIdx] + (gIdx == 0 ? slack : 0L);
+                long slotQuota = slotBytes[gIdx] + perSlotSlack + (gIdx == 0 ? remSlack : 0L);
                 var arguments = new ArrayList<byte[]>(group.keys.size() + 1);
                 arguments.add(Long.toString(slotQuota).getBytes(StandardCharsets.US_ASCII));
                 for (Position position : group.positions) {
                     arguments.add(position.needTtl() ? ONE_BYTES : ZERO_BYTES);
                 }
+                allArgs.add(arguments);
                 responses.add(readPipe.evalsha(SCRIPT_SHA, group.keys, arguments));
             }
             readPipe.sync();
-            for (int gIdx = 0; gIdx < groupList.size(); gIdx++) {
-                Object raw = responses.get(gIdx).get();
-                totalBytes = applyGroupReply(raw, groupList.get(gIdx), payloads, tombstones, ttls, totalBytes, maxBytes);
-            }
         } catch (RuntimeException fallback) {
             return null;
+        }
+        ArrayList<Integer> noscriptSlots = null;
+        for (int gIdx = 0; gIdx < groupCount; gIdx++) {
+            try {
+                Object raw = responses.get(gIdx).get();
+                totalBytes = applyGroupReply(raw, groupList.get(gIdx), payloads, tombstones, ttls, totalBytes, maxBytes);
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                if (noscriptSlots == null) noscriptSlots = new ArrayList<>();
+                noscriptSlots.add(gIdx);
+            } catch (RuntimeException fallback) {
+                return null;
+            }
+        }
+        if (noscriptSlots != null) {
+            redis.clients.jedis.ClusterPipeline retryPipe = clusterOps.commands().pipelined();
+            if (retryPipe == null) return null;
+            ArrayList<redis.clients.jedis.Response<Object>> retryResps = new ArrayList<>(noscriptSlots.size());
+            try (retryPipe) {
+                for (int gIdx : noscriptSlots) {
+                    retryResps.add(retryPipe.eval(SCRIPT_BYTES, groupList.get(gIdx).keys, allArgs.get(gIdx)));
+                }
+                retryPipe.sync();
+                for (int j = 0; j < noscriptSlots.size(); j++) {
+                    int gIdx = noscriptSlots.get(j);
+                    totalBytes = applyGroupReply(
+                            retryResps.get(j).get(), groupList.get(gIdx), payloads, tombstones, ttls, totalBytes, maxBytes);
+                }
+            } catch (RuntimeException fallback) {
+                return null;
+            }
         }
         var results = new RawRead[requestCount];
         for (int i = 0; i < results.length; i++) {

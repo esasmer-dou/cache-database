@@ -465,6 +465,49 @@ public final class RedisPageCacheManager<T, ID> {
         }
     }
 
+    void recordEntityAccessBatchAsync(java.util.Collection<ID> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) return;
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        CachePolicy policy = effectiveCachePolicy();
+        if (policy.hotEntityLimit() == CachePolicy.DISABLED) return;
+        boolean canDecouple = (contract == null || !contract.tenantQuota().bounded())
+                && policy.accessDebounceMillis() > 0L;
+        if (!canDecouple) {
+            recordEntityAccessBatch(ids);
+            return;
+        }
+        long windowMillis = policy.accessDebounceMillis();
+        boolean enqueued = false;
+        for (ID id : ids) {
+            if (!recentTouches.acquire(id, windowMillis)) {
+                continue;
+            }
+            int count = pendingAsyncTouchCount.incrementAndGet();
+            if (count > MAX_PENDING_ASYNC_TOUCHES) {
+                pendingAsyncTouchCount.decrementAndGet();
+                recentTouches.forget(id);
+                break;
+            }
+            pendingAsyncTouches.add(id);
+            enqueued = true;
+        }
+        if (enqueued) {
+            scheduleAsyncTouchDrain(policy);
+        }
+    }
+
+    void completeInLuaHotSet(
+            java.util.Collection<ID> ids,
+            List<String> evicted,
+            CachePolicy policy) {
+        if (evicted != null && !evicted.isEmpty()) {
+            recordEviction(evicted.size());
+            removeEvictedEntitiesBatch(evicted);
+        }
+        markRecentTouches(ids, policy);
+    }
+
     public void recordEntityAccessBatch(java.util.Collection<ID> ids) {
         if (ids.isEmpty()) return;
         if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) return;
@@ -905,9 +948,7 @@ public final class RedisPageCacheManager<T, ID> {
             writePipeline.sync();
         }
         if (activeTenantOwners != null) {
-            for (int i = 0; i < activeTenantOwners.size(); i++) {
-                removeTenantMembership(activeTenantOwners.get(i));
-            }
+            removeTenantMembershipsBatch(activeTenantOwners, idStrings, ownerResponses);
         }
     }
 
@@ -1079,9 +1120,7 @@ public final class RedisPageCacheManager<T, ID> {
             writePipeline.sync();
         }
         if (activeTenantOwners != null) {
-            for (int i = 0; i < activeTenantOwners.size(); i++) {
-                removeTenantMembership((ID) activeTenantOwners.get(i));
-            }
+            removeTenantMembershipsBatchByIdStrings(activeTenantOwners, evictedIds, ownerResponses);
         }
     }
 
@@ -1097,7 +1136,7 @@ public final class RedisPageCacheManager<T, ID> {
                 for (String payload : fetched.get()) {
                     T entity = codec.fromRedisValue(payload); entities.add(entity); ids.add(metadata.idAccessor().apply(entity));
                 }
-                recordEntityAccessBatch(ids);
+                recordEntityAccessBatchAsync(ids);
                 return Optional.of(List.copyOf(entities));
             }
         }
@@ -1147,7 +1186,7 @@ public final class RedisPageCacheManager<T, ID> {
             queryIndexManager.removeBatch(staleIndexIds);
         }
         if (!accessed.isEmpty()) {
-            recordEntityAccessBatch(accessed);
+            recordEntityAccessBatchAsync(accessed);
         }
         if (!complete || entities.size() != ids.size()) {
             jedis.commands()
@@ -1354,7 +1393,10 @@ public final class RedisPageCacheManager<T, ID> {
     }
 
     public boolean shouldServeCachedEntity(T entity) {
-        CachePolicy policy = effectiveCachePolicy();
+        return shouldServeCachedEntity(entity, effectiveCachePolicy());
+    }
+
+    boolean shouldServeCachedEntity(T entity, CachePolicy policy) {
         if (policy.hotPolicy().mode() == com.reactor.cachedb.core.cache.EntityHotPolicyMode.COUNT_WINDOW)
             return policy.admissionEnabled();
         return policy.shouldAdmit(entity, codec, CacheAdmissionSource.SERVE);
@@ -1751,8 +1793,168 @@ public final class RedisPageCacheManager<T, ID> {
                         TenantOwnerRecord.encode(tenantSetKey, payloadBytesKey, payloadBytes));
     }
 
+    /**
+     * Lock-free 1-RTT batch tenant membership removal: verifies the tenant admission lock is absent,
+     * reads current owner records via MGET, validates matching {@code tenantSetKey}, and removes all
+     * matching entries via 1 variadic ZREM, 1 clamped DECRBY/DEL on {@code payloadBytesKey}, and 1
+     * variadic DEL on owner keys. Returns {@code -2} when a concurrent admission lock requires the
+     * locked fallback path.
+     *
+     * <p>KEYS: {@code [lockKey, tenantSetKey, payloadBytesKey, ownerKey1, ..., ownerKeyN]}<br>
+     * ARGV: {@code [expectedTenantSetKey, id1, ..., idN]}
+     */
+    private static final String ATOMIC_TENANT_REMOVE_BATCH_SCRIPT = """
+            if redis.call('EXISTS', KEYS[1]) == 1 then return -2 end
+            local n = #KEYS - 3
+            if n <= 0 then return 0 end
+            local tenantSetKey = KEYS[2]
+            local payloadBytesKey = KEYS[3]
+            local expectedSet = ARGV[1]
+            local ownerKeys = {}
+            for i = 1, n do ownerKeys[i] = KEYS[3 + i] end
+            local owners = redis.call('MGET', unpack(ownerKeys))
+            local zremIds = {}
+            local delOwners = {}
+            local decrTotal = 0
+            local mismatch = 0
+            for i = 1, n do
+              local raw = owners[i]
+              if raw then
+                local p1 = string.find(raw, '\\n', 1, true)
+                local p2 = p1 and string.find(raw, '\\n', p1 + 1, true) or nil
+                if p1 and p2 then
+                  local tSet = string.sub(raw, 1, p1 - 1)
+                  local bytes = tonumber(string.sub(raw, p2 + 1)) or 0
+                  if tSet == expectedSet then
+                    zremIds[#zremIds + 1] = ARGV[1 + i]
+                    delOwners[#delOwners + 1] = ownerKeys[i]
+                    if bytes > 0 then decrTotal = decrTotal + bytes end
+                  else
+                    mismatch = mismatch + 1
+                  end
+                else
+                  delOwners[#delOwners + 1] = ownerKeys[i]
+                end
+              end
+            end
+            if #zremIds > 0 then
+              for s = 1, #zremIds, 500 do
+                redis.call('ZREM', tenantSetKey, unpack(zremIds, s, math.min(#zremIds, s + 499)))
+              end
+            end
+            if decrTotal > 0 and payloadBytesKey ~= '' then
+              local remaining = redis.call('DECRBY', payloadBytesKey, decrTotal)
+              if remaining <= 0 then redis.call('DEL', payloadBytesKey) end
+            end
+            if #delOwners > 0 then
+              for s = 1, #delOwners, 500 do
+                redis.call('DEL', unpack(delOwners, s, math.min(#delOwners, s + 499)))
+              end
+            end
+            return mismatch
+            """;
+
+    private void removeTenantMembershipsBatch(
+            List<ID> activeOwners,
+            List<String> allIdStrings,
+            List<redis.clients.jedis.Response<String>> ownerResponses) {
+        if (activeOwners.size() == 1) {
+            removeTenantMembership(activeOwners.get(0));
+            return;
+        }
+        String namespace = metadata.redisNamespace();
+        LinkedHashMap<String, List<String>> idsBySet = new LinkedHashMap<>(4);
+        LinkedHashMap<String, String> bytesKeyBySet = new LinkedHashMap<>(4);
+        for (int i = 0; i < allIdStrings.size(); i++) {
+            String rawOwner = ownerResponses.get(i).get();
+            if (rawOwner == null) continue;
+            TenantOwnerRecord rec = TenantOwnerRecord.decode(rawOwner);
+            if (rec.tenantSetKey() == null) continue;
+            idsBySet.computeIfAbsent(rec.tenantSetKey(), ignored -> new ArrayList<>()).add(allIdStrings.get(i));
+            if (rec.payloadBytesKey() != null) {
+                bytesKeyBySet.putIfAbsent(rec.tenantSetKey(), rec.payloadBytesKey());
+            }
+        }
+        executeBatchedTenantRemovals(namespace, idsBySet, bytesKeyBySet);
+    }
+
+    private void removeTenantMembershipsBatchByIdStrings(
+            List<String> activeOwners,
+            List<String> allIdStrings,
+            List<redis.clients.jedis.Response<String>> ownerResponses) {
+        if (activeOwners.size() == 1) {
+            @SuppressWarnings("unchecked")
+            ID singleId = (ID) activeOwners.get(0);
+            removeTenantMembership(singleId);
+            return;
+        }
+        String namespace = metadata.redisNamespace();
+        LinkedHashMap<String, List<String>> idsBySet = new LinkedHashMap<>(4);
+        LinkedHashMap<String, String> bytesKeyBySet = new LinkedHashMap<>(4);
+        for (int i = 0; i < allIdStrings.size(); i++) {
+            String rawOwner = ownerResponses.get(i).get();
+            if (rawOwner == null) continue;
+            TenantOwnerRecord rec = TenantOwnerRecord.decode(rawOwner);
+            if (rec.tenantSetKey() == null) continue;
+            idsBySet.computeIfAbsent(rec.tenantSetKey(), ignored -> new ArrayList<>()).add(allIdStrings.get(i));
+            if (rec.payloadBytesKey() != null) {
+                bytesKeyBySet.putIfAbsent(rec.tenantSetKey(), rec.payloadBytesKey());
+            }
+        }
+        executeBatchedTenantRemovals(namespace, idsBySet, bytesKeyBySet);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void executeBatchedTenantRemovals(
+            String namespace,
+            LinkedHashMap<String, List<String>> idsBySet,
+            LinkedHashMap<String, String> bytesKeyBySet) {
+        for (var entry : idsBySet.entrySet()) {
+            String tenantSetKey = entry.getKey();
+            String payloadBytesKey = bytesKeyBySet.getOrDefault(tenantSetKey, "");
+            String lockKey = tenantAdmissionLockKey(tenantSetKey);
+            List<String> groupIds = entry.getValue();
+            for (int start = 0; start < groupIds.size(); start += 256) {
+                List<String> slice = groupIds.subList(start, Math.min(groupIds.size(), start + 256));
+                if (!tryAtomicTenantRemoveBatch(namespace, lockKey, tenantSetKey, payloadBytesKey, slice)) {
+                    for (int j = 0; j < slice.size(); j++) {
+                        removeTenantMembership((ID) slice.get(j));
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean tryAtomicTenantRemoveBatch(
+            String namespace,
+            String lockKey,
+            String tenantSetKey,
+            String payloadBytesKey,
+            List<String> idStrings) {
+        ArrayList<String> keys = new ArrayList<>(3 + idStrings.size());
+        keys.add(lockKey);
+        keys.add(tenantSetKey);
+        keys.add(payloadBytesKey);
+        ArrayList<String> args = new ArrayList<>(1 + idStrings.size());
+        args.add(tenantSetKey);
+        for (int i = 0; i < idStrings.size(); i++) {
+            String idVal = idStrings.get(i);
+            keys.add(keyStrategy.tenantHotOwnerKey(namespace, idVal));
+            args.add(idVal);
+        }
+        try {
+            jedis.requireSameSlot(keys);
+            Object raw = jedis.eval(ATOMIC_TENANT_REMOVE_BATCH_SCRIPT, keys, args);
+            return raw instanceof Number num && num.longValue() == 0L;
+        } catch (RuntimeException fallback) {
+            return false;
+        }
+    }
+
     private void removeTenantMembership(ID id) {
-        String ownerKey = keyStrategy.tenantHotOwnerKey(metadata.redisNamespace(), id);
+        String namespace = metadata.redisNamespace();
+        String idValue = String.valueOf(id);
+        String ownerKey = keyStrategy.tenantHotOwnerKey(namespace, idValue);
         String rawOwner = jedis.commands().get(ownerKey);
         if (rawOwner == null) {
             return;
@@ -1762,13 +1964,22 @@ public final class RedisPageCacheManager<T, ID> {
             jedis.commands().del(ownerKey);
             return;
         }
+        String payloadBytesKey = ownerRecord.payloadBytesKey() == null ? "" : ownerRecord.payloadBytesKey();
+        if (tryAtomicTenantRemoveBatch(
+                namespace,
+                tenantAdmissionLockKey(ownerRecord.tenantSetKey()),
+                ownerRecord.tenantSetKey(),
+                payloadBytesKey,
+                List.of(idValue))) {
+            return;
+        }
         withTenantAdmissionLock(
                 ownerRecord.tenantSetKey(),
                 () -> {
                     TenantOwnerRecord currentOwner =
                             TenantOwnerRecord.decode(jedis.commands().get(ownerKey));
                     if (currentOwner.tenantSetKey() != null) {
-                        jedis.commands().zrem(currentOwner.tenantSetKey(), String.valueOf(id));
+                        jedis.commands().zrem(currentOwner.tenantSetKey(), idValue);
                         decrementPayloadBytes(
                                 currentOwner.payloadBytesKey(), currentOwner.payloadBytes());
                     }

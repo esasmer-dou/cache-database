@@ -102,52 +102,13 @@ public final class ReactiveEntityRepository<T, ID> {
                 deliverCompleted(actual, future);
                 return;
             }
-            FutureMonoSubscription<R> subscription = new FutureMonoSubscription<>(actual, future);
+            FutureMonoSubscription<V, R> subscription =
+                    new FutureMonoSubscription<>(actual, future, mapper, unwrapOptional);
             actual.onSubscribe(subscription);
             if (subscription.isCancelled()) {
                 return;
             }
-            future.whenComplete((value, error) -> {
-                if (subscription.isCancelled()) {
-                    return;
-                }
-                if (error != null) {
-                    Throwable cause = (error instanceof CompletionException && error.getCause() != null)
-                            ? error.getCause()
-                            : error;
-                    subscription.onError(cause);
-                    return;
-                }
-                if (value == null) {
-                    subscription.onComplete();
-                    return;
-                }
-                if (unwrapOptional) {
-                    Optional<R> optional = (Optional<R>) value;
-                    if (optional.isPresent()) {
-                        subscription.complete(optional.get());
-                    } else {
-                        subscription.onComplete();
-                    }
-                    return;
-                }
-                if (mapper != null) {
-                    R mapped;
-                    try {
-                        mapped = mapper.apply(value);
-                    } catch (Throwable failure) {
-                        subscription.onError(failure);
-                        return;
-                    }
-                    if (mapped == null) {
-                        subscription.onComplete();
-                    } else {
-                        subscription.complete(mapped);
-                    }
-                    return;
-                }
-                subscription.complete((R) value);
-            });
+            future.whenComplete(subscription);
         }
 
         @SuppressWarnings("unchecked")
@@ -192,12 +153,65 @@ public final class ReactiveEntityRepository<T, ID> {
         }
     }
 
-    private static final class FutureMonoSubscription<R> extends Operators.MonoSubscriber<R, R> {
+    private static final class FutureMonoSubscription<V, R> extends Operators.MonoSubscriber<R, R>
+            implements java.util.function.BiConsumer<V, Throwable> {
         private final CompletableFuture<?> future;
+        private final Function<V, R> mapper;
+        private final boolean unwrapOptional;
 
-        FutureMonoSubscription(CoreSubscriber<? super R> actual, CompletableFuture<?> future) {
+        FutureMonoSubscription(
+                CoreSubscriber<? super R> actual,
+                CompletableFuture<?> future,
+                Function<V, R> mapper,
+                boolean unwrapOptional) {
             super(actual);
             this.future = future;
+            this.mapper = mapper;
+            this.unwrapOptional = unwrapOptional;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void accept(V value, Throwable error) {
+            if (isCancelled()) {
+                return;
+            }
+            if (error != null) {
+                Throwable cause = (error instanceof CompletionException && error.getCause() != null)
+                        ? error.getCause()
+                        : error;
+                onError(cause);
+                return;
+            }
+            if (value == null) {
+                onComplete();
+                return;
+            }
+            if (unwrapOptional) {
+                Optional<R> optional = (Optional<R>) value;
+                if (optional.isPresent()) {
+                    complete(optional.get());
+                } else {
+                    onComplete();
+                }
+                return;
+            }
+            if (mapper != null) {
+                R mapped;
+                try {
+                    mapped = mapper.apply(value);
+                } catch (Throwable failure) {
+                    onError(failure);
+                    return;
+                }
+                if (mapped == null) {
+                    onComplete();
+                } else {
+                    complete(mapped);
+                }
+                return;
+            }
+            complete((R) value);
         }
 
         @Override
@@ -232,17 +246,104 @@ public final class ReactiveEntityRepository<T, ID> {
                 Operators.error(actual, failure);
                 return;
             }
+            if (future.isDone()) {
+                deliverCompleted(actual, future);
+                return;
+            }
             ListFutureSubscription<T> subscription =
                     new ListFutureSubscription<>(actual, future, maxRows, limitExceededMessage);
             actual.onSubscribe(subscription);
             if (subscription.cancelled) {
                 return;
             }
-            future.whenComplete(subscription::onFutureComplete);
+            future.whenComplete(subscription);
+        }
+
+        private void deliverCompleted(CoreSubscriber<? super T> actual, CompletableFuture<List<T>> future) {
+            List<T> result;
+            try {
+                result = future.join();
+            } catch (Throwable failure) {
+                Throwable cause = (failure instanceof CompletionException && failure.getCause() != null)
+                        ? failure.getCause()
+                        : failure;
+                Operators.error(actual, cause);
+                return;
+            }
+            if (result == null || result.isEmpty()) {
+                Operators.complete(actual);
+                return;
+            }
+            if (result.size() > maxRows) {
+                Operators.error(actual, new IllegalStateException(limitExceededMessage));
+                return;
+            }
+            if (result.size() == 1) {
+                actual.onSubscribe(Operators.scalarSubscription(actual, result.get(0)));
+                return;
+            }
+            actual.onSubscribe(new ReadyListSubscription<>(actual, result));
         }
     }
 
-    private static final class ListFutureSubscription<T> implements Subscription {
+    private static final class ReadyListSubscription<T> implements Subscription {
+        private final CoreSubscriber<? super T> actual;
+        private final List<T> rows;
+        private int index;
+        private boolean cancelled;
+        private long requested;
+        private boolean emitting;
+
+        ReadyListSubscription(CoreSubscriber<? super T> actual, List<T> rows) {
+            this.actual = actual;
+            this.rows = rows;
+        }
+
+        @Override
+        public void request(long n) {
+            if (!Operators.validate(n) || cancelled) {
+                return;
+            }
+            requested = Operators.addCap(requested, n);
+            if (emitting) {
+                return;
+            }
+            emitting = true;
+            try {
+                int size = rows.size();
+                while (!cancelled) {
+                    long r = requested;
+                    long emitted = 0L;
+                    int idx = index;
+                    while (emitted != r && idx < size) {
+                        if (cancelled) return;
+                        actual.onNext(rows.get(idx++));
+                        emitted++;
+                    }
+                    index = idx;
+                    if (cancelled) return;
+                    if (idx == size) {
+                        actual.onComplete();
+                        return;
+                    }
+                    if (r != Long.MAX_VALUE) {
+                        requested -= emitted;
+                        if (requested == 0L) return;
+                    }
+                }
+            } finally {
+                emitting = false;
+            }
+        }
+
+        @Override
+        public void cancel() {
+            cancelled = true;
+        }
+    }
+
+    private static final class ListFutureSubscription<T>
+            implements Subscription, java.util.function.BiConsumer<List<T>, Throwable> {
         private static final VarHandle REQUESTED_VH;
         private static final VarHandle WIP_VH;
         static {
@@ -275,6 +376,11 @@ public final class ReactiveEntityRepository<T, ID> {
             this.future = future;
             this.maxRows = maxRows;
             this.limitExceededMessage = limitExceededMessage;
+        }
+
+        @Override
+        public void accept(List<T> result, Throwable failure) {
+            onFutureComplete(result, failure);
         }
 
         void onFutureComplete(List<T> result, Throwable failure) {

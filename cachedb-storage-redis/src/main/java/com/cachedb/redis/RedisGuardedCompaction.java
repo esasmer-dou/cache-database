@@ -180,13 +180,13 @@ final class RedisGuardedCompaction {
             String stream = keys.compactionStreamKey(config.compactionStreamKey(), ns, op.id(), config.compactionShardCount());
             groups.computeIfAbsent(new GroupKey(ns, stamp, stream), ignored -> new ArrayList<>()).add(item);
         }
+        // Pipeline all (namespace, stamp, stream) shard batches in 1 pipelined RTT instead of S sequential EVAL RTTs.
+        ArrayList<List<String>> allKeys = new ArrayList<>(groups.size());
+        ArrayList<List<String>> allArgs = new ArrayList<>(groups.size());
+        ArrayList<Boolean> singleMode = new ArrayList<>(groups.size());
         for (Map.Entry<GroupKey, ArrayList<GuardedItem>> entry : groups.entrySet()) {
             GroupKey gk = entry.getKey();
             ArrayList<GuardedItem> groupItems = entry.getValue();
-            if (groupItems.size() == 1) {
-                complete(redis, keys, config, groupItems.get(0).operation(), gk.stamp());
-                continue;
-            }
             var barrier = new RedisGenerationBarrier(redis, keys, gk.namespace());
             var allocator = new RedisTenantVersionAllocator(redis, keys, barrier, gk.namespace());
             var mirror = new RedisQueueGenerationFence(redis, gk.stream());
@@ -195,6 +195,21 @@ final class RedisGuardedCompaction {
             String counterKey = allocator.counterKey(gk.stamp().key());
             String statsKey = keys.compactionStatsKey(gk.namespace());
             String guardKey = mirror.guardKey(gk.stamp().key());
+            if (groupItems.size() == 1) {
+                QueuedWriteOperation op = groupItems.get(0).operation();
+                var k = List.of(genKey, allocKey, counterKey,
+                        keys.compactionPendingKey(gk.namespace(), op.id()),
+                        keys.compactionPayloadKey(gk.namespace(), op.id()),
+                        gk.stream(), statsKey, guardKey);
+                var a = List.of(Long.toString(gk.stamp().value()), gk.stamp().key().tenantToken(),
+                        gk.stamp().key().scopeToken(), gk.namespace(), op.id(), Long.toString(op.version()));
+                RedisProtectionArguments.validate(SCRIPT, k, a);
+                redis.requireSameSlot(k);
+                allKeys.add(k);
+                allArgs.add(a);
+                singleMode.add(Boolean.TRUE);
+                continue;
+            }
             for (int start = 0; start < groupItems.size(); start += 128) {
                 int end = Math.min(groupItems.size(), start + 128);
                 List<GuardedItem> chunk = groupItems.subList(start, end);
@@ -216,7 +231,69 @@ final class RedisGuardedCompaction {
                 }
                 RedisProtectionArguments.validate(BATCH_SCRIPT, k, a);
                 redis.requireSameSlot(k);
-                redis.eval(BATCH_SCRIPT, k, a);
+                allKeys.add(k);
+                allArgs.add(a);
+                singleMode.add(Boolean.FALSE);
+            }
+        }
+        int totalChunks = allKeys.size();
+        if (totalChunks == 1) {
+            redis.eval(singleMode.get(0) ? SCRIPT : BATCH_SCRIPT, allKeys.get(0), allArgs.get(0));
+            return;
+        }
+        redis.clients.jedis.AbstractPipeline pipe = null;
+        try {
+            pipe = redis.pipeline();
+        } catch (RuntimeException unsupported) {
+            pipe = null;
+        }
+        if (pipe == null) {
+            for (int i = 0; i < totalChunks; i++) {
+                redis.eval(singleMode.get(i) ? SCRIPT : BATCH_SCRIPT, allKeys.get(i), allArgs.get(i));
+            }
+            return;
+        }
+        boolean useSha = RedisScriptCache.supportsEvalsha(redis.commands());
+        String singleSha = useSha ? RedisScriptCache.sha1Hex(SCRIPT) : null;
+        String batchSha = useSha ? RedisScriptCache.sha1Hex(BATCH_SCRIPT) : null;
+        ArrayList<redis.clients.jedis.Response<Object>> responses = new ArrayList<>(totalChunks);
+        try (var activePipe = pipe) {
+            for (int i = 0; i < totalChunks; i++) {
+                boolean single = singleMode.get(i);
+                responses.add(useSha
+                        ? activePipe.evalsha(single ? singleSha : batchSha, allKeys.get(i), allArgs.get(i))
+                        : activePipe.eval(single ? SCRIPT : BATCH_SCRIPT, allKeys.get(i), allArgs.get(i)));
+            }
+            activePipe.sync();
+        }
+        ArrayList<Integer> retryIndices = null;
+        for (int i = 0; i < totalChunks; i++) {
+            try {
+                responses.get(i).get();
+            } catch (redis.clients.jedis.exceptions.JedisNoScriptException missing) {
+                if (retryIndices == null) retryIndices = new ArrayList<>();
+                retryIndices.add(i);
+            } catch (redis.clients.jedis.exceptions.JedisAccessControlException denied) {
+                String msg = denied.getMessage();
+                if (msg != null && msg.toLowerCase(java.util.Locale.ROOT).contains("evalsha")) {
+                    if (retryIndices == null) retryIndices = new ArrayList<>();
+                    retryIndices.add(i);
+                } else {
+                    throw denied;
+                }
+            }
+        }
+        if (retryIndices != null) {
+            ArrayList<redis.clients.jedis.Response<Object>> retryResps = new ArrayList<>(retryIndices.size());
+            try (var retryPipe = redis.pipeline()) {
+                for (int idx : retryIndices) {
+                    retryResps.add(retryPipe.eval(
+                            singleMode.get(idx) ? SCRIPT : BATCH_SCRIPT, allKeys.get(idx), allArgs.get(idx)));
+                }
+                retryPipe.sync();
+            }
+            for (int j = 0; j < retryResps.size(); j++) {
+                retryResps.get(j).get();
             }
         }
     }

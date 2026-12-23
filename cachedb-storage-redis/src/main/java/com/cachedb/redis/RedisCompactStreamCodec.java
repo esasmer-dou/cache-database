@@ -332,20 +332,17 @@ final class RedisCompactStreamCodec {
             BinaryPayloadCodec.StringWriter sc3 =
                     tryBuildTypedOrdinalWriter(operation, encodedTrace, skipLuaInjectedColumns);
             if (sc3 != null) {
-                return PREFIX_TYPED_ORDINAL + sc3.toString();
+                return sc3.toStringWithPrefix(PREFIX_TYPED_ORDINAL);
             }
         }
         BinaryPayloadCodec.StringWriter w = buildWriter(operation, encodedTrace, useOrdinal, skipLuaInjectedColumns);
-        return (useOrdinal ? PREFIX_ORDINAL : PREFIX_NAMED) + w.toString();
+        return w.toStringWithPrefix(useOrdinal ? PREFIX_ORDINAL : PREFIX_NAMED);
     }
 
     /**
-     * Compact typed ordinal encoder ({@code ~SC3:}): omits the 5 invariant metadata header strings
-     * ({@code table}, {@code namespace}, {@code idColumn}, {@code versionColumn}, {@code deletedColumn})
-     * and encodes typed primitive/temporal/UUID/BigDecimal columns directly via
-     * {@link BinaryPayloadCodec.StringWriter} without {@code String.valueOf} boxing.
-     * Returns {@code null} (falling back cleanly to {@code ~SC2:}) if any value does not match its
-     * declared schema type.
+     * Compact typed ordinal encoder ({@code ~SC3:}): single-pass ordinal lookup via
+     * {@link com.reactor.cachedb.core.model.DirectEntityColumnMap#valueAt(int)} (eliminating double
+     * name-keyed switches and double primitive boxing) and pooled writer release on type mismatch.
      */
     private static <T, ID> BinaryPayloadCodec.StringWriter tryBuildTypedOrdinalWriter(
             WriteOperation<T, ID> operation,
@@ -357,74 +354,80 @@ final class RedisCompactStreamCodec {
         ColKind[] kinds = layout.kinds;
         int n = names.length;
         Map<String, Object> cols = operation.columns();
+        com.reactor.cachedb.core.model.DirectEntityColumnMap<?> directCols =
+                (cols instanceof com.reactor.cachedb.core.model.DirectEntityColumnMap<?> d
+                        && d.hasOrdinalAccess()
+                        && d.size() == n)
+                        ? d : null;
         String versionCol = skipLuaInjectedColumns ? meta.versionColumn() : null;
         String deletedCol = skipLuaInjectedColumns ? meta.deletedColumn() : null;
 
-        // Zero-allocation pre-validation before borrowing pooled StringWriter.
-        for (int i = 0; i < n; i++) {
-            ColKind kind = kinds[i];
-            if (kind == ColKind.STRING) continue;
-            String colName = names[i];
-            if (skipLuaInjectedColumns
-                    && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
-                continue;
-            }
-            Object v = cols.get(colName);
-            if (v == null) continue;
-            boolean ok = switch (kind) {
-                case STRING -> true;
-                case LONG -> v instanceof Long;
-                case INT -> v instanceof Integer;
-                case DOUBLE -> v instanceof Double;
-                case BOOLEAN -> v instanceof Boolean;
-                case INSTANT -> v instanceof Instant;
-                case UUID -> v instanceof java.util.UUID;
-            };
-            if (!ok) {
-                return null;
-            }
-        }
-
         int totalFields = SC3_HEADER_FIELDS + n;
         BinaryPayloadCodec.StringWriter w = BinaryPayloadCodec.stringWriter(totalFields, 144);
-        w.writeInt(0, operation.type().ordinal());
-        w.writeString(1, meta.entityName());
-        String obsTag = PerformanceObservationContext.currentTag();
-        if (obsTag != null && !obsTag.isEmpty()) w.writeString(2, obsTag);
-        Object rawId = operation.id();
-        w.writeString(3, rawId instanceof String s ? s : String.valueOf(rawId));
-        w.writeLong(4, operation.version());
-        w.writeInstant(5, operation.createdAt());
-        if (encodedTrace != null && !encodedTrace.isEmpty()) w.writeString(6, encodedTrace);
-        if (operation.dependency() != null) {
-            String depNs = operation.dependency().redisNamespace();
-            String depId = operation.dependency().id();
-            long depVer = operation.dependency().version();
-            String packed = (depNs == null ? "" : depNs) + '\0'
-                    + (depId == null ? "" : depId) + '\0'
-                    + (depVer > 0 ? Long.toString(depVer) : "") + '\0';
-            w.writeString(7, packed);
-        }
-        for (int i = 0; i < n; i++) {
-            String colName = names[i];
-            if (skipLuaInjectedColumns
-                    && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
-                continue;
+        boolean success = false;
+        try {
+            w.writeInt(0, operation.type().ordinal());
+            w.writeString(1, meta.entityName());
+            String obsTag = PerformanceObservationContext.currentTag();
+            if (obsTag != null && !obsTag.isEmpty()) w.writeString(2, obsTag);
+            Object rawId = operation.id();
+            w.writeString(3, rawId instanceof String s ? s : String.valueOf(rawId));
+            w.writeLong(4, operation.version());
+            w.writeInstant(5, operation.createdAt());
+            if (encodedTrace != null && !encodedTrace.isEmpty()) w.writeString(6, encodedTrace);
+            if (operation.dependency() != null) {
+                String depNs = operation.dependency().redisNamespace();
+                String depId = operation.dependency().id();
+                long depVer = operation.dependency().version();
+                String packed = (depNs == null ? "" : depNs) + '\0'
+                        + (depId == null ? "" : depId) + '\0'
+                        + (depVer > 0 ? Long.toString(depVer) : "") + '\0';
+                w.writeString(7, packed);
             }
-            Object v = cols.get(colName);
-            if (v == null) continue;
-            int ord = SC3_HEADER_FIELDS + i;
-            switch (kinds[i]) {
-                case LONG -> w.writeLong(ord, ((Long) v).longValue());
-                case INT -> w.writeInt(ord, ((Integer) v).intValue());
-                case DOUBLE -> w.writeDouble(ord, ((Double) v).doubleValue());
-                case BOOLEAN -> w.writeBoolean(ord, ((Boolean) v).booleanValue());
-                case INSTANT -> w.writeInstant(ord, (Instant) v);
-                case UUID -> w.writeUuid(ord, (java.util.UUID) v);
-                case STRING -> w.writeString(ord, v instanceof String s ? s : String.valueOf(v));
+            for (int i = 0; i < n; i++) {
+                String colName = names[i];
+                if (skipLuaInjectedColumns
+                        && (colName.equals(versionCol) || (deletedCol != null && colName.equals(deletedCol)))) {
+                    continue;
+                }
+                Object v = directCols != null ? directCols.valueAt(i) : cols.get(colName);
+                if (v == null) continue;
+                int ord = SC3_HEADER_FIELDS + i;
+                switch (kinds[i]) {
+                    case LONG -> {
+                        if (!(v instanceof Long l)) return null;
+                        w.writeLong(ord, l.longValue());
+                    }
+                    case INT -> {
+                        if (!(v instanceof Integer iv)) return null;
+                        w.writeInt(ord, iv.intValue());
+                    }
+                    case DOUBLE -> {
+                        if (!(v instanceof Double dv)) return null;
+                        w.writeDouble(ord, dv.doubleValue());
+                    }
+                    case BOOLEAN -> {
+                        if (!(v instanceof Boolean bv)) return null;
+                        w.writeBoolean(ord, bv.booleanValue());
+                    }
+                    case INSTANT -> {
+                        if (!(v instanceof Instant inst)) return null;
+                        w.writeInstant(ord, inst);
+                    }
+                    case UUID -> {
+                        if (!(v instanceof java.util.UUID uuid)) return null;
+                        w.writeUuid(ord, uuid);
+                    }
+                    case STRING -> w.writeString(ord, v instanceof String s ? s : String.valueOf(v));
+                }
+            }
+            success = true;
+            return w;
+        } finally {
+            if (!success) {
+                w.close();
             }
         }
-        return w;
     }
 
     private static <T, ID> BinaryPayloadCodec.StringWriter buildWriter(

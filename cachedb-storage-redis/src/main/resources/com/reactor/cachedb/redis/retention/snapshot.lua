@@ -1,37 +1,16 @@
 if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('PTTL',KEYS[1])<=0 then return redis.error_reply('RETENTION_LEASE_LOST') end
-local n=tonumber(ARGV[2]); local nf=tonumber(ARGV[3]); local guarded=ARGV[4]=='1'; local bytes=0
+local n=tonumber(ARGV[2]); local nf=tonumber(ARGV[3]); local mode=ARGV[4]; local guarded=(mode=='1'); local acceptAnyOwner=(mode=='2'); local bytes=0
 if n<1 or n>128 or nf<1 or nf>160 or #KEYS~=1+6*n or #ARGV~=4+nf+n then return redis.error_reply('RETENTION_INPUT_LIMIT') end
 local fieldNames={}
 for j=1,nf do fieldNames[j]=ARGV[4+j] end
-local metaHlens={}
 local ownerKeys={}
 for i=1,n do
   local k=2+(i-1)*6
-  local hlen=redis.call('HLEN',KEYS[k+4])
-  if hlen>nf then return redis.error_reply('RETENTION_LAYOUT') end
-  metaHlens[i]=hlen
-  ownerKeys[i]=KEYS[k+2]
-  for j=0,3 do
-    local len=redis.call('STRLEN',KEYS[k+j])
-    if (j==0 and len>262144) or (j==1 and len>20) or (j==2 and len>1024) or (j==3 and len>8192) then return redis.error_reply('RETENTION_INPUT_LIMIT') end
-    bytes=bytes+len
-  end
-  if hlen > 0 then
-    if hlen * 2 < nf then
-      local present=redis.call('HKEYS',KEYS[k+4])
-      for j=1,#present do
-        local len=redis.call('HSTRLEN',KEYS[k+4],present[j])
-        if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
-        bytes=bytes+len
-      end
-    else
-      for j=1,nf do
-        local len=redis.call('HSTRLEN',KEYS[k+4],fieldNames[j])
-        if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
-        bytes=bytes+len
-      end
-    end
-  end
+  local ownerKey=KEYS[k+2]
+  ownerKeys[i]=ownerKey
+  local olen=redis.call('STRLEN',ownerKey)
+  if olen>1024 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+  bytes=bytes+olen
   if guarded and (redis.call('HSTRLEN',KEYS[k+5],'generation')>19 or redis.call('HSTRLEN',KEYS[k+5],'state')>16) then
     return redis.error_reply('RETENTION_INPUT_LIMIT')
   end
@@ -39,6 +18,7 @@ for i=1,n do
 end
 local ownerVals=redis.call('MGET',unpack(ownerKeys))
 local genCache={}
+local metaHlens={}
 local eligIdx={}
 local eligGen={}
 local batchKeys={}
@@ -48,7 +28,12 @@ for i=1,n do
   local k=2+(i-1)*6
   local generation=''
   local owner=ownerVals[i] or ''
-  local eligible=owner==ARGV[4+nf+i]
+  local eligible
+  if acceptAnyOwner then
+    eligible=(owner~='')
+  else
+    eligible=(owner==ARGV[4+nf+i])
+  end
   if eligible and guarded then
     local gKey=KEYS[k+5]
     local gEntry=genCache[gKey]
@@ -66,6 +51,31 @@ for i=1,n do
   end
   if not eligible then result[i]=false
   else
+    local hlen=redis.call('HLEN',KEYS[k+4])
+    if hlen>nf then return redis.error_reply('RETENTION_LAYOUT') end
+    metaHlens[i]=hlen
+    local elen=redis.call('STRLEN',KEYS[k])
+    local vlen=redis.call('STRLEN',KEYS[k+1])
+    local hotlen=redis.call('STRLEN',KEYS[k+3])
+    if elen>262144 or vlen>20 or hotlen>8192 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+    bytes=bytes+elen+vlen+hotlen
+    if hlen > 0 then
+      if hlen * 2 < nf then
+        local present=redis.call('HKEYS',KEYS[k+4])
+        for j=1,#present do
+          local len=redis.call('HSTRLEN',KEYS[k+4],present[j])
+          if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+          bytes=bytes+len
+        end
+      else
+        for j=1,nf do
+          local len=redis.call('HSTRLEN',KEYS[k+4],fieldNames[j])
+          if len>4096 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
+          bytes=bytes+len
+        end
+      end
+    end
+    if bytes>4194304 then return redis.error_reply('RETENTION_INPUT_LIMIT') end
     eligIdx[#eligIdx+1]=i
     eligGen[#eligGen+1]=generation
     bk=bk+1; batchKeys[bk]=KEYS[k]

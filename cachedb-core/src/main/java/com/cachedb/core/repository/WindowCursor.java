@@ -25,7 +25,8 @@ public final class WindowCursor {
     private static final String CONTRACT_VERSION = "2";
     private static final String REDIS_LEXICAL_VERSION = "3-redis-score-lex-id";
     private static final String REDIS_LONG_LEXICAL_VERSION = "4-redis-long-lex-id";
-    private static final int FINGERPRINT_CACHE_MAX = 1_024;
+    private static final int FINGERPRINT_CACHE_SLOTS = 4_096;
+    private static final int FINGERPRINT_CACHE_MASK = FINGERPRINT_CACHE_SLOTS - 1;
     private static final int VT_POOL_SLOTS = 64;
     private static final int VT_POOL_MASK = VT_POOL_SLOTS - 1;
     private static final int VT_POOL_STRIDE_SHIFT = 4;
@@ -34,11 +35,17 @@ public final class WindowCursor {
     private static final ThreadLocal<DigestHolder> PLATFORM_DIGEST = ThreadLocal.withInitial(DigestHolder::new);
     private static final java.util.concurrent.atomic.AtomicReferenceArray<DigestSlot> VT_DIGEST_POOL =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(VT_POOL_SLOTS << VT_POOL_STRIDE_SHIFT);
-    private static final java.util.concurrent.ConcurrentHashMap<String, String> CONTRACT_FINGERPRINT_CACHE =
-            new java.util.concurrent.ConcurrentHashMap<>(64);
+
+    private record FingerprintEntry(String contract, String fingerprint) {}
+
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<FingerprintEntry> CONTRACT_FINGERPRINT_RING =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(FINGERPRINT_CACHE_SLOTS);
 
     private static final class DigestSlot {
         final MessageDigest digest = initSha256Prototype();
+        final byte[] inScratch = new byte[512];
+        final byte[] out32 = new byte[32];
+        final byte[] b64 = new byte[44];
         DigestHolder owner;
         int vtSlot = -1;
     }
@@ -239,6 +246,16 @@ public final class WindowCursor {
             }
             if (decoded.isEmpty() || decoded.size() > MAX_SORT_VALUES) {
                 throw new IllegalArgumentException("cursor has an invalid number of values");
+            }
+            if (decoded.size() == 1) {
+                var e = decoded.entrySet().iterator().next();
+                return Map.of(e.getKey(), e.getValue());
+            }
+            if (decoded.size() == 2) {
+                var it = decoded.entrySet().iterator();
+                var e1 = it.next();
+                var e2 = it.next();
+                return Map.of(e1.getKey(), e1.getValue(), e2.getKey(), e2.getValue());
             }
             return Map.copyOf(decoded);
         } catch (CursorContractMismatchException failure) {
@@ -481,32 +498,77 @@ public final class WindowCursor {
         }
         DigestSlot slot = borrowDigest();
         try {
-            return URL_ENCODER.encodeToString(
-                    slot.digest.digest(contract.getBytes(StandardCharsets.UTF_8))
-            );
+            MessageDigest md = slot.digest;
+            byte[] buf = slot.inScratch;
+            int len = contract.length();
+            int pos = 0;
+            for (int i = 0; i < len; i++) {
+                char c = contract.charAt(i);
+                if (pos > buf.length - 4) {
+                    md.update(buf, 0, pos);
+                    pos = 0;
+                }
+                if (c < 0x80) {
+                    buf[pos++] = (byte) c;
+                } else if (c < 0x800) {
+                    buf[pos++] = (byte) (0xC0 | (c >> 6));
+                    buf[pos++] = (byte) (0x80 | (c & 0x3F));
+                } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(contract.charAt(i + 1))) {
+                    int cp = Character.toCodePoint(c, contract.charAt(++i));
+                    buf[pos++] = (byte) (0xF0 | (cp >> 18));
+                    buf[pos++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
+                    buf[pos++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
+                    buf[pos++] = (byte) (0x80 | (cp & 0x3F));
+                } else {
+                    buf[pos++] = (byte) (0xE0 | (c >> 12));
+                    buf[pos++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                    buf[pos++] = (byte) (0x80 | (c & 0x3F));
+                }
+            }
+            if (pos > 0) {
+                md.update(buf, 0, pos);
+            }
+            try {
+                md.digest(slot.out32, 0, 32);
+            } catch (java.security.DigestException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+            int encodedLen = URL_ENCODER.encode(slot.out32, slot.b64);
+            return new String(slot.b64, 0, encodedLen, StandardCharsets.US_ASCII);
         } finally {
             releaseDigest(slot);
         }
+    }
+
+    private static int mixSlot(String key) {
+        int h = key.hashCode();
+        h ^= (h >>> 16);
+        return h & FINGERPRINT_CACHE_MASK;
     }
 
     private static String fingerprint(String contract) {
         if (contract == null || contract.isBlank() || contract.length() > 4_096) {
             throw new IllegalArgumentException("cursor contract must contain between 1 and 4096 characters");
         }
-        String cached = CONTRACT_FINGERPRINT_CACHE.get(contract);
-        if (cached != null) {
-            return cached;
+        int s1 = mixSlot(contract);
+        FingerprintEntry e1 = CONTRACT_FINGERPRINT_RING.getOpaque(s1);
+        if (e1 != null && contract.equals(e1.contract)) {
+            return e1.fingerprint;
+        }
+        int s2 = (s1 + 1) & FINGERPRINT_CACHE_MASK;
+        FingerprintEntry e2 = CONTRACT_FINGERPRINT_RING.getOpaque(s2);
+        if (e2 != null && contract.equals(e2.contract)) {
+            return e2.fingerprint;
         }
         String computed = computeFingerprint(contract);
-        if (CONTRACT_FINGERPRINT_CACHE.size() >= FINGERPRINT_CACHE_MAX) {
-            int evict = FINGERPRINT_CACHE_MAX >>> 2;
-            var it = CONTRACT_FINGERPRINT_CACHE.keySet().iterator();
-            while (evict-- > 0 && it.hasNext()) {
-                it.next();
-                it.remove();
-            }
+        FingerprintEntry fresh = new FingerprintEntry(contract, computed);
+        if (e1 == null) {
+            CONTRACT_FINGERPRINT_RING.setRelease(s1, fresh);
+        } else if (e2 == null) {
+            CONTRACT_FINGERPRINT_RING.setRelease(s2, fresh);
+        } else {
+            CONTRACT_FINGERPRINT_RING.setRelease((((s1 ^ computed.hashCode()) & 1) == 0 ? s1 : s2), fresh);
         }
-        CONTRACT_FINGERPRINT_CACHE.putIfAbsent(contract, computed);
         return computed;
     }
 

@@ -64,14 +64,15 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
             return directCodec.toWireBytes(projection);
         }
         int count = columns.size();
-        BinaryPayloadCodec.Writer writer = BinaryPayloadCodec.writer(count, count * 16);
-        for (int i = 0; i < count; i++) {
-            String value = columns.get(i).encodedValue(projection);
-            if (value != null) {
-                writer.writeString(i, value);
+        try (BinaryPayloadCodec.Writer writer = BinaryPayloadCodec.writer(count, count * 16)) {
+            for (int i = 0; i < count; i++) {
+                String value = columns.get(i).encodedValue(projection);
+                if (value != null) {
+                    writer.writeString(i, value);
+                }
             }
+            return writer.toByteArray();
         }
-        return writer.toByteArray();
     }
 
     @Override
@@ -109,14 +110,15 @@ public final class ProjectionSchema<P> implements ProjectionCodec<P> {
             return directCodec.toBinaryRedisValue(projection);
         }
         int count = columns.size();
-        BinaryPayloadCodec.StringWriter writer = BinaryPayloadCodec.stringWriter(count, count * 16);
-        for (int i = 0; i < count; i++) {
-            String value = columns.get(i).encodedValue(projection);
-            if (value != null) {
-                writer.writeString(i, value);
+        try (BinaryPayloadCodec.StringWriter writer = BinaryPayloadCodec.stringWriter(count, count * 16)) {
+            for (int i = 0; i < count; i++) {
+                String value = columns.get(i).encodedValue(projection);
+                if (value != null) {
+                    writer.writeString(i, value);
+                }
             }
+            return writer.toString();
         }
-        return writer.toString();
     }
 
     @Override
