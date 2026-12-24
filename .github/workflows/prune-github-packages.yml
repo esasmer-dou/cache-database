@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       keepVersion:
-        description: Exact Maven package version to retain across all CacheDB packages
+        description: Exact Maven package version to retain across public CacheDB packages
         required: true
         default: "1.0.0"
 
@@ -18,18 +18,19 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: Delete obsolete Maven package versions (keep only keepVersion)
+      - name: Delete obsolete Maven packages and old versions (keep only public keepVersion)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
           KEEP_VERSION: ${{ inputs.keepVersion }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:KEEP_VERSION -notmatch '^\d+\.\d+\.\d+$') {
             throw "keepVersion must be a stable semantic version: $($env:KEEP_VERSION)"
           }
-          $packages = @(
+          $publicPackages = @(
             'com.reactor.cachedb.cache-database',
             'com.reactor.cachedb.cachedb-bom',
             'com.reactor.cachedb.cachedb-annotations',
@@ -54,23 +55,66 @@ jobs:
             'com.reactor.cachedb.cachedb-migration-recipes',
             'com.reactor.cachedb.cachedb-examples'
           )
-          $deleted = 0
-          $kept = 0
-          $missing = 0
-          foreach ($pkg in $packages) {
+          $obsoleteCandidates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+          foreach ($candidate in @(
+            'com.reactor.cachedb.cachedb-integration-tests',
+            'com.reactor.cachedb.cachedb-production-tests',
+            'com.reactor.cachedb.cachedb-benchmarks-inmemory',
+            'com.reactor.cachedb.cachedb-benchmarks-observation-otel',
+            'com.reactor.cachedb.cachedb-benchmarks-redis',
+            'com.reactor.cachedb.cachedb-resource-guard',
+            'com.reactor.cachedb.cachedb-test',
+            'com.example.cachedb.sample-cache-database-postgresql',
+            'com.example.cachedb.sample-cache-database-mssql',
+            'com.example.cachedb.sample-cache-database-oracle'
+          )) {
+            $null = $obsoleteCandidates.Add($candidate)
+          }
+
+          # Also dynamically discover any Maven package linked to this repository
+          $allJson = gh api --paginate "/users/$($env:OWNER)/packages?package_type=maven&per_page=100" 2>&1
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($allJson)) {
+            $allPkgs = @($allJson | ConvertFrom-Json)
+            foreach ($p in $allPkgs) {
+              if ($p.repository -and $p.repository.full_name -eq $env:REPO -and ($publicPackages -notcontains $p.name)) {
+                $null = $obsoleteCandidates.Add($p.name)
+              }
+            }
+          } else {
+            Write-Host "Note: user-level package listing unavailable under GITHUB_TOKEN; using explicit legacy probe list."
+          }
+
+          $deletedPackages = 0
+          foreach ($obsPkg in ($obsoleteCandidates | Sort-Object)) {
+            $probe = gh api "/users/$($env:OWNER)/packages/maven/$obsPkg" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              if ($probe -match '404') { continue }
+              Write-Host "Skipping $obsPkg (probe returned error): $probe"
+              continue
+            }
+            Write-Host "Deleting obsolete internal package entirely: $obsPkg"
+            $delPkg = gh api -X DELETE "/users/$($env:OWNER)/packages/maven/$obsPkg" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed deleting obsolete package $obsPkg : $delPkg"
+            }
+            $deletedPackages++
+          }
+
+          $deletedVersions = 0
+          $keptVersions = 0
+          foreach ($pkg in $publicPackages) {
             $versionsJson = gh api --paginate "/users/$($env:OWNER)/packages/maven/$pkg/versions?per_page=100" 2>&1
             if ($LASTEXITCODE -ne 0) {
               if ($versionsJson -match '404') {
                 Write-Host "Package not found (skipping): $pkg"
-                $missing++
                 continue
               }
               throw "Failed listing versions for $pkg : $versionsJson"
             }
-            $versions = $versionsJson | ConvertFrom-Json
-            foreach ($v in @($versions)) {
+            $versions = @($versionsJson | ConvertFrom-Json)
+            foreach ($v in $versions) {
               if ($v.name -eq $env:KEEP_VERSION) {
-                $kept++
+                $keptVersions++
                 continue
               }
               Write-Host "Deleting $pkg version $($v.name) (id=$($v.id))..."
@@ -78,7 +122,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) {
                 throw "Failed deleting $pkg version $($v.name)"
               }
-              $deleted++
+              $deletedVersions++
             }
           }
-          Write-Host "Package prune complete: kept=$kept (version=$($env:KEEP_VERSION)), deleted=$deleted, missing=$missing"
+          Write-Host "Package prune complete: keptPublicVersions=$keptVersions (version=$($env:KEEP_VERSION)), deletedVersions=$deletedVersions, deletedObsoletePackages=$deletedPackages"
