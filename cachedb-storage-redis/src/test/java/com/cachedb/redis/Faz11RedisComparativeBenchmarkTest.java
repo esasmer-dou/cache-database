@@ -104,10 +104,13 @@ class Faz11RedisComparativeBenchmarkTest {
         assertEquals("cachedb:hotset:v1", aligned.get(27), "Hot-set marker must land at Lua trailerIndex+7 (0-indexed 27)");
         assertEquals("9", aligned.get(28));
 
-        // 2. Verify cachedb-upsert-body.lua only degrades on patch when not cacheEntity
+        // 2. Verify cachedb-upsert-body.lua skips patch degrade when hot AND excludes hotset trailer from genMarker check
         String upsertBody = loadResource("/functions/cachedb-upsert-body.lua");
         assertTrue(upsertBody.contains("operationType == 'PATCH' and (not cacheEntity)"),
                 "PATCH must skip index degradation key SET when cacheEntity is true");
+        assertTrue(upsertBody.contains("local isHotSetAt7 = (argAt(trailerIndex + 7) == 'cachedb:hotset:v1')")
+                        && upsertBody.contains("local genMarker = (isHotSetAt7 or isHotSetAt9) and nil or argAt(trailerIndex + 9)"),
+                "Hot-set trailer must never be misparsed as a malformed generation marker");
 
         // 3. VerifiedOwners zero-leak test across 50,000 inserts/evictions (ENTRY_OVERHEAD_BYTES = 128L symmetric!)
         Class<?> ownersClass = Class.forName("com.reactor.cachedb.redis.RedisEntityRepository$VerifiedOwners");

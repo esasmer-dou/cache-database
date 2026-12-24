@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.13] - 2026-12-24
+
+Fixes Redis Lua hot-set trailer parsing so fused hot-set writes never trigger false `CacheDB generation protocol invalid` errors on live Redis. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.13.md) · [TR](tr/docs/releases/v0.19.13.md))
+
+- **Redis Lua Hot-Set Fix:** Excluded `cachedb:hotset:v1` trailer positions (`trailerIndex + 7` for standard writes and `trailerIndex + 9` for tenant writes) from the generation-marker check in `cachedb-upsert-body.lua`, restoring live Redis compatibility for all in-Lua hot-set fused writes.
+
+---
+
 ## [0.19.12] - 2026-12-24
 
 Lower Redis/SQL round-trips, 1024-stripe near-cache, zero-RTT query short-circuits, striped crypto & transport pools, and 1-RTT SQL fences/flushes. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.12.md) · [TR](tr/docs/releases/v0.19.12.md))
