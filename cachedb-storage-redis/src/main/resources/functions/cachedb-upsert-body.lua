@@ -54,7 +54,10 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
     local gi, ai, ci
     local isHotSetAt7 = (argAt(trailerIndex + 7) == 'cachedb:hotset:v1')
     local isHotSetAt9 = (argAt(trailerIndex + 7) == 'cachedb:tenant:v1' and argAt(trailerIndex + 9) == 'cachedb:hotset:v1')
-    local genMarker = (isHotSetAt7 or isHotSetAt9) and nil or argAt(trailerIndex + 9)
+    local genMarker = nil
+    if not (isHotSetAt7 or isHotSetAt9) then
+        genMarker = argAt(trailerIndex + 9)
+    end
     if genMarker ~= nil and genMarker ~= '' then
         gi = tonumber(argAt(trailerIndex + 10))
         generation = argAt(trailerIndex + 11)

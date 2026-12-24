@@ -100,7 +100,7 @@ uygulamanın sorumluluğundadır.
 <dependency>
   <groupId>com.reactor.cachedb</groupId>
   <artifactId>cachedb-storage-mssql</artifactId>
-  <version>0.19.13</version>
+  <version>0.19.14</version>
 </dependency>
 
 <dependency>

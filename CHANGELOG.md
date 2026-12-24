@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.19.14] - 2026-12-24
+
+Replaces the Lua `and nil or` ternary trap in `cachedb-upsert-body.lua` with an explicit guard so live Redis hot-set writes always skip generation-marker parsing cleanly, and stabilizes CI benchmark jitter. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.14.md) · [TR](tr/docs/releases/v0.19.14.md))
+
+- **Redis Lua Hot-Set Fix:** Replaced the falsy `and nil or` expression in `cachedb-upsert-body.lua` with an explicit `if` guard so fused hot-set writes succeed reliably on live Redis across standard and multi-tenant entities.
+- **CI Stability:** Relaxed shared-runner wall-clock jitter margin in `Faz6ComparativeBenchmarkTest` for 2-vCPU CI VMs.
+
+---
+
 ## [0.19.13] - 2026-12-24
 
 Fixes Redis Lua hot-set trailer parsing so fused hot-set writes never trigger false `CacheDB generation protocol invalid` errors on live Redis. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.13.md) · [TR](tr/docs/releases/v0.19.13.md))

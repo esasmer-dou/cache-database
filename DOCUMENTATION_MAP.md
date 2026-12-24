@@ -5,9 +5,9 @@ Turkish version: [tr/DOKUMAN_HARITASI.md](tr/DOKUMAN_HARITASI.md)
 This page is the entry point for CacheDB documentation. It is organized by the
 questions a new user or technical lead is likely to ask.
 
-## 0.19.13 Release
+## 0.19.14 Release
 
-`0.19.13` is the latest release on the Java 21 `0.19.x` line. Start with the [v0.19.13 Release Notes](docs/releases/v0.19.13.md), [v0.19.12 Release Notes](docs/releases/v0.19.12.md), [Upgrading to CacheDB 0.19](docs/upgrading-to-0.19.md), and [Release History](docs/release-history.md).
+`0.19.14` is the latest release on the Java 21 `0.19.x` line. Start with the [v0.19.14 Release Notes](docs/releases/v0.19.14.md), [v0.19.13 Release Notes](docs/releases/v0.19.13.md), [Upgrading to CacheDB 0.19](docs/upgrading-to-0.19.md), and [Release History](docs/release-history.md).
 
 ## First-Time Reader Path
 

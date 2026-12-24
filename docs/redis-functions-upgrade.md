@@ -7,13 +7,13 @@
 CacheDB 0.19.0 loads a side-by-side Redis Function library rather than replacing the legacy default.
 The entity, version, tombstone, stream and index key layout is unchanged by this naming change.
 
-| Setting | 0.18.1 default | 0.19.0 / 0.19.1 default | 0.19.2 / 0.19.3 default | 0.19.4 / 0.19.5 default | 0.19.6 / 0.19.7 default | 0.19.8 default | 0.19.9 default | 0.19.10 default | 0.19.11 default | 0.19.12 default | 0.19.13 default |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| libraryName | cachedb | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 |
-| libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 | 0.19.4 | 0.19.6 | 0.19.8 | 0.19.9 | 0.19.10 | 0.19.11 | 0.19.12 | 0.19.13 |
-| upsertFunctionName | entity_upsert | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 |
-| deleteFunctionName | entity_delete | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 |
-| compactionCompleteFunctionName | compaction_complete | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 |
+| Setting | 0.18.1 default | 0.19.0 / 0.19.1 default | 0.19.2 / 0.19.3 default | 0.19.4 / 0.19.5 default | 0.19.6 / 0.19.7 default | 0.19.8 default | 0.19.9 default | 0.19.10 default | 0.19.11 default | 0.19.12 default | 0.19.13 default | 0.19.14 default |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| libraryName | cachedb | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 | cachedb_v019 |
+| libraryVersion | 0.18.0 | 0.19.0 | 0.19.2 | 0.19.4 | 0.19.6 | 0.19.8 | 0.19.9 | 0.19.10 | 0.19.11 | 0.19.12 | 0.19.13 | 0.19.14 |
+| upsertFunctionName | entity_upsert | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 | entity_upsert_v019 |
+| deleteFunctionName | entity_delete | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 | entity_delete_v019 |
+| compactionCompleteFunctionName | compaction_complete | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 | compaction_complete_v019 |
 
 The batched upsert entry point is derived from upsertFunctionName (`entity_upsert_v019_batch`), the bounded delete entry point is derived from deleteFunctionName (`entity_delete_v019_bulk`), and the batched compaction completion and fused flush-finalize entry points are derived from compactionCompleteFunctionName (`compaction_complete_v019_batch`, `compaction_complete_v019_finalize`).
 Keep that derived name disjoint too. Redis function names must be unique across libraries, not merely

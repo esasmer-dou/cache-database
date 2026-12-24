@@ -109,8 +109,9 @@ class Faz11RedisComparativeBenchmarkTest {
         assertTrue(upsertBody.contains("operationType == 'PATCH' and (not cacheEntity)"),
                 "PATCH must skip index degradation key SET when cacheEntity is true");
         assertTrue(upsertBody.contains("local isHotSetAt7 = (argAt(trailerIndex + 7) == 'cachedb:hotset:v1')")
-                        && upsertBody.contains("local genMarker = (isHotSetAt7 or isHotSetAt9) and nil or argAt(trailerIndex + 9)"),
-                "Hot-set trailer must never be misparsed as a malformed generation marker");
+                        && upsertBody.contains("if not (isHotSetAt7 or isHotSetAt9) then")
+                        && !upsertBody.contains("and nil or"),
+                "Hot-set trailer must never be misparsed as a malformed generation marker (no Lua nil-ternary trap)");
 
         // 3. VerifiedOwners zero-leak test across 50,000 inserts/evictions (ENTRY_OVERHEAD_BYTES = 128L symmetric!)
         Class<?> ownersClass = Class.forName("com.reactor.cachedb.redis.RedisEntityRepository$VerifiedOwners");
