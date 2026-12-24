@@ -26,8 +26,19 @@ class Faz11SpringCacheBenchmarkTest {
         try (var transport = new CacheDbCacheTestSubscription();
              var coord = new CacheDbCacheInvalidationCoordinator(transport.operations, "k13-bench")) {
             var partition = coord.register("items", config);
-            // Do NOT start/connect tracking session (!session.ready): beforeFetch must STILL retain scope generation hints!
-            assertFalse(coord.connected());
+            coord.freezeAndStartIfNearEnabled();
+            // Deterministically disconnect after initial connect while transport.allowReconnect stays blocked.
+            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (!coord.connected() && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertTrue(coord.connected(), "Initial test subscription must connect");
+            transport.disconnect.countDown();
+            deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (coord.connected() && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertFalse(coord.connected(), "Coordinator must remain disconnected while allowReconnect is held");
             var t1 = coord.beforeFetch(partition, scope, "k1");
             assertNull(t1.hint(), "Initial hint is null before any observation");
             // observeAndAdmit while disconnected fails closed (returns null) AND records routing generation hint
