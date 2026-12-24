@@ -104,13 +104,25 @@ public final class RedisProtectedPointReads<T, ID> {
     public Optional<T> findById(String tenant, ID id, long minimumVersion) {
         try (var ticket = fence.begin(key(tenant))) {
             Budget budget = new Budget();
-            return ticket.complete(resolve(ticket, tenant, id, minimumVersion, true, budget).optional());
+            var result = resolve(ticket, tenant, id, minimumVersion, true, budget, null, true).optional();
+            try {
+                return ticket.complete(result);
+            } catch (RuntimeException rejected) {
+                if (l1 != null && id != null) l1.invalidate(String.valueOf(id));
+                throw rejected;
+            }
         }
     }
 
     public HotLookup<T> findHotById(String tenant, ID id, long minimumVersion) {
         try (var ticket = fence.begin(key(tenant))) {
-            return ticket.complete(resolve(ticket, tenant, id, minimumVersion, false, new Budget()));
+            var result = resolve(ticket, tenant, id, minimumVersion, false, new Budget(), null, true);
+            try {
+                return ticket.complete(result);
+            } catch (RuntimeException rejected) {
+                if (l1 != null && id != null) l1.invalidate(String.valueOf(id));
+                throw rejected;
+            }
         }
     }
 
@@ -215,6 +227,7 @@ public final class RedisProtectedPointReads<T, ID> {
             T[] decodedEntities = (T[]) new Object[missCount];
             boolean[] decodedEvaluated = new boolean[missCount];
             boolean[] policyAccepted = new boolean[missCount];
+            ArrayList<RedisTenantReadFence.PendingCacheEntry> pendingL1 = l1 == null ? null : new ArrayList<>(missCount);
             for (int i = 0; i < count; i++) {
                 if (resolved[i] != null) {
                     if (resolved[i].isHit()) rows.add(resolved[i].value());
@@ -249,15 +262,19 @@ public final class RedisProtectedPointReads<T, ID> {
                     decodedEntities[m] = row;
                     policyAccepted[m] = allowed;
                     decodedEvaluated[m] = true;
-                    if (allowed && l1 != null) {
+                    if (allowed && pendingL1 != null) {
                         long ttl = missTtls[m];
                         if (ttl > 0) ttl = Math.max(0, ttl - (System.nanoTime() - startedAt + 999999L) / 1000000L);
-                        fence.cache(ticket, l1, missIdentities.get(m), payload, ttl, observed, missStamps.get(m));
+                        pendingL1.add(new RedisTenantReadFence.PendingCacheEntry(
+                                missIdentities.get(m), payload, ttl, observed, missStamps.get(m)));
                     }
                 }
                 if (policyAccepted[m]) {
                     rows.add(decodedEntities[m]);
                 }
+            }
+            if (pendingL1 != null && !pendingL1.isEmpty()) {
+                fence.cacheBatch(ticket, l1, pendingL1);
             }
             return;
         }
@@ -271,18 +288,29 @@ public final class RedisProtectedPointReads<T, ID> {
     public Optional<VersionedEntity<T>> findVersionedById(String tenant, ID id, long minimumVersion) {
         try (var ticket = fence.begin(key(tenant))) {
             long[] version = new long[1];
-            var row = resolve(ticket, tenant, id, minimumVersion, false, new Budget(), version);
-            return ticket.complete(row.optional().map(entity -> new VersionedEntity<>(entity, version[0])));
+            var row = resolve(ticket, tenant, id, minimumVersion, false, new Budget(), version, true);
+            try {
+                return ticket.complete(row.optional().map(entity -> new VersionedEntity<>(entity, version[0])));
+            } catch (RuntimeException rejected) {
+                if (l1 != null && id != null) l1.invalidate(String.valueOf(id));
+                throw rejected;
+            }
         }
     }
 
     private HotLookup<T> resolve(RedisTenantReadFence.Ticket ticket, String tenant, ID id,
             long minimumVersion, boolean allowSource, Budget budget) {
-        return resolve(ticket, tenant, id, minimumVersion, allowSource, budget, null);
+        return resolve(ticket, tenant, id, minimumVersion, allowSource, budget, null, false);
     }
 
     private HotLookup<T> resolve(RedisTenantReadFence.Ticket ticket, String tenant, ID id,
             long minimumVersion, boolean allowSource, Budget budget, long[] resultVersion) {
+        return resolve(ticket, tenant, id, minimumVersion, allowSource, budget, resultVersion, false);
+    }
+
+    private HotLookup<T> resolve(RedisTenantReadFence.Ticket ticket, String tenant, ID id,
+            long minimumVersion, boolean allowSource, Budget budget, long[] resultVersion,
+            boolean deferPostCheckToComplete) {
         if (id == null || minimumVersion < 0) throw rejected(ProtectionException.Code.INVALID_REQUEST);
         String identity = String.valueOf(id);
         if (identity.length() > 1024) throw rejected(ProtectionException.Code.INVALID_REQUEST);
@@ -349,7 +377,13 @@ public final class RedisProtectedPointReads<T, ID> {
         if (!ticket.compute(() -> policy.test(row))) return HotLookup.outsidePolicy();
         long ttl = signed(text(values.get(3)));
         if (ttl > 0) ttl = Math.max(0, ttl - (System.nanoTime() - startedAt + 999999L) / 1000000L);
-        if (l1 != null) fence.cache(ticket, l1, identity, payload, ttl, observed, localStamp);
+        if (l1 != null) {
+            if (deferPostCheckToComplete) {
+                fence.cacheAfterPublish(ticket, l1, identity, payload, ttl, observed, localStamp);
+            } else {
+                fence.cache(ticket, l1, identity, payload, ttl, observed, localStamp);
+            }
+        }
         if (resultVersion != null) resultVersion[0] = observed;
         return HotLookup.hit(row);
     }
@@ -364,9 +398,14 @@ public final class RedisProtectedPointReads<T, ID> {
             public Optional<P> findById(ID id) {
                 projectionReadAllowed();
                 try (var ticket = fence.begin(key(tenant))) {
-                    var row = resolve(ticket, tenant, id, 0, true, new Budget()).optional();
+                    var row = resolve(ticket, tenant, id, 0, true, new Budget(), null, true).optional();
                     var result = row.map(entity -> project(ticket, projection, entity));
-                    return ticket.complete(result);
+                    try {
+                        return ticket.complete(result);
+                    } catch (RuntimeException rejected) {
+                        if (l1 != null && id != null) l1.invalidate(String.valueOf(id));
+                        throw rejected;
+                    }
                 }
             }
             public List<P> findAll(Collection<ID> input) {
@@ -375,6 +414,14 @@ public final class RedisProtectedPointReads<T, ID> {
                 try (var ticket = fence.begin(key(tenant))) {
                     var result = new ArrayList<P>(ids.size());
                     Budget budget = new Budget();
+                    if (fence.supportsBatchPointRead() && ids.size() > 1) {
+                        var baseRows = new ArrayList<T>(ids.size());
+                        resolveBatchedFindAll(ticket, tenant, ids, ignored -> 0L, budget, baseRows);
+                        for (int i = 0; i < baseRows.size(); i++) {
+                            result.add(project(ticket, projection, baseRows.get(i)));
+                        }
+                        return ticket.complete(List.copyOf(result));
+                    }
                     for (ID id : ids) {
                         var row = resolve(ticket, tenant, id, 0, false, budget).optional();
                         row.ifPresent(entity -> result.add(project(ticket, projection, entity)));

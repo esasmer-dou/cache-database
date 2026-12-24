@@ -21,6 +21,7 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
     private final EntityCodec<T> codec;
     private final JdbcQueryDialect dialect;
     private final boolean postgresDialect;
+    private final boolean oracleDialect;
     private final java.util.concurrent.ConcurrentHashMap<String, CachedSqlMapping> mappingCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
 
@@ -34,8 +35,9 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
         this.codec = Objects.requireNonNull(codec, "codec");
         requireOpaqueSourceSupport(codec);
         this.dialect = JdbcQueryDialects.resolve(dataSource);
-        this.postgresDialect = this.dialect.name() != null
-                && this.dialect.name().toLowerCase(java.util.Locale.ROOT).contains("postgres");
+        String dialectLower = this.dialect.name() == null ? "" : this.dialect.name().toLowerCase(java.util.Locale.ROOT);
+        this.postgresDialect = dialectLower.contains("postgres");
+        this.oracleDialect = dialectLower.contains("oracle");
     }
 
     @Override
@@ -62,7 +64,10 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
             }
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setQueryTimeout(query.queryTimeoutSeconds());
-                statement.setFetchSize(pgStream ? Math.min(1_024, query.maxRows()) : Math.min(query.maxRows(), 1_000));
+                boolean capOracleFetch = oracleDialect || JdbcWriteBehindSupport.isRealOracle(connection);
+                statement.setFetchSize(pgStream
+                        ? Math.min(1_024, query.maxRows())
+                        : (capOracleFetch ? Math.min(256, query.maxRows()) : Math.min(query.maxRows(), 1_000)));
                 statement.setMaxRows(probeLimit);
                 for (int index = 0; index < query.parameters().size(); index++) {
                     dialect.bindParameter(statement, index + 1, query.parameters().get(index));
@@ -73,26 +78,32 @@ public final class JdbcSourceSqlRepository<T> implements SourceSqlRepository<T> 
                     int[] ordinals = null;
                     JdbcEntitySourceLoader.RowSchema rowSchema = null;
                     boolean mappingResolved = false;
+                    boolean wildcardSql = sql.indexOf('*') >= 0;
                     while (resultSet.next()) {
                         if (rows.size() >= query.maxRows()) {
                             throw new IllegalStateException("Source SQL exceeded maxRows=" + query.maxRows());
                         }
                         if (!mappingResolved) {
-                            ResultSetMetaData meta = resultSet.getMetaData();
-                            int colCount = meta.getColumnCount();
                             CachedSqlMapping cached = mappingCache.get(sql);
-                            if (cached != null && cached.columnCount() == colCount) {
+                            if (cached != null && !wildcardSql) {
                                 ordinals = cached.ordinals();
                                 rowSchema = cached.rowSchema();
                             } else {
-                                String[] labels = extractLabels(meta);
-                                if (directRs) {
-                                    ordinals = codec.resolveResultSetOrdinals(labels);
+                                ResultSetMetaData meta = resultSet.getMetaData();
+                                int colCount = meta.getColumnCount();
+                                if (cached != null && cached.columnCount() == colCount) {
+                                    ordinals = cached.ordinals();
+                                    rowSchema = cached.rowSchema();
                                 } else {
-                                    rowSchema = JdbcEntitySourceLoader.RowSchema.of(labels);
-                                }
-                                if (mappingCache.size() < 128) {
-                                    mappingCache.putIfAbsent(sql, new CachedSqlMapping(colCount, ordinals, rowSchema));
+                                    String[] labels = extractLabels(meta);
+                                    if (directRs) {
+                                        ordinals = codec.resolveResultSetOrdinals(labels);
+                                    } else {
+                                        rowSchema = JdbcEntitySourceLoader.RowSchema.of(labels);
+                                    }
+                                    if (mappingCache.size() < 128) {
+                                        mappingCache.put(sql, new CachedSqlMapping(colCount, ordinals, rowSchema));
+                                    }
                                 }
                             }
                             mappingResolved = true;

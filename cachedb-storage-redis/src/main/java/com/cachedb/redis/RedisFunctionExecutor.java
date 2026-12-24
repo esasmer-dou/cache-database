@@ -190,9 +190,19 @@ public final class RedisFunctionExecutor {
             java.util.Map<String, String> priorMeta,
             boolean metaLoaded,
             boolean hotSetApplied,
-            List<String> hotSetEvicted) {
+            List<String> hotSetEvicted,
+            List<java.util.Map<String, String>> extraPriorMetas,
+            boolean extraMetaLoaded) {
         SingleUpsertWithMeta(long version, java.util.Map<String, String> priorMeta, boolean metaLoaded) {
-            this(version, priorMeta, metaLoaded, false, List.of());
+            this(version, priorMeta, metaLoaded, false, List.of(), List.of(), false);
+        }
+        SingleUpsertWithMeta(
+                long version,
+                java.util.Map<String, String> priorMeta,
+                boolean metaLoaded,
+                boolean hotSetApplied,
+                List<String> hotSetEvicted) {
+            this(version, priorMeta, metaLoaded, hotSetApplied, hotSetEvicted, List.of(), false);
         }
     }
 
@@ -203,9 +213,19 @@ public final class RedisFunctionExecutor {
             List<java.util.Map<String, String>> priorMetas,
             boolean metaLoaded,
             boolean hotSetApplied,
-            List<String> hotSetEvicted) {
+            List<String> hotSetEvicted,
+            List<java.util.Map<String, String>> extraPriorMetas,
+            boolean extraMetaLoaded) {
         BatchUpsertWithMeta(List<Long> versions, List<java.util.Map<String, String>> priorMetas, boolean metaLoaded) {
-            this(versions, priorMetas, metaLoaded, false, List.of());
+            this(versions, priorMetas, metaLoaded, false, List.of(), List.of(), false);
+        }
+        BatchUpsertWithMeta(
+                List<Long> versions,
+                List<java.util.Map<String, String>> priorMetas,
+                boolean metaLoaded,
+                boolean hotSetApplied,
+                List<String> hotSetEvicted) {
+            this(versions, priorMetas, metaLoaded, hotSetApplied, hotSetEvicted, List.of(), false);
         }
     }
 
@@ -265,8 +285,15 @@ public final class RedisFunctionExecutor {
     }
 
     private static List<String> appendHotSetArgsString(List<String> baseArgs, int hotKeyIndex, HotSetFusion hotSet) {
-        ArrayList<String> out = new ArrayList<>(baseArgs.size() + 5);
+        int colCount = baseArgs.size() > 19 ? Integer.parseInt(baseArgs.get(19)) : 0;
+        // Align trailerIndex + 7 (Lua 1-indexed) = 27 + 2 * colCount (0-indexed) even when near-cache invalidation is absent.
+        int minBeforeHotSet = 27 + (colCount * 2);
+        int padding = Math.max(0, minBeforeHotSet - baseArgs.size());
+        ArrayList<String> out = new ArrayList<>(baseArgs.size() + padding + 5);
         out.addAll(baseArgs);
+        for (int i = 0; i < padding; i++) {
+            out.add("");
+        }
         out.add("cachedb:hotset:v1");
         out.add(Integer.toString(hotKeyIndex));
         out.add(Long.toString(hotSet.nowMillis()));
@@ -283,8 +310,14 @@ public final class RedisFunctionExecutor {
     }
 
     private static List<byte[]> appendHotSetArgsBytes(List<byte[]> baseArgs, int hotKeyIndex, HotSetFusion hotSet) {
-        ArrayList<byte[]> out = new ArrayList<>(baseArgs.size() + 5);
+        int colCount = baseArgs.size() > 19 ? (int) RedisBinaryKeyPrefixes.parseAsciiLong(baseArgs.get(19)) : 0;
+        int minBeforeHotSet = 27 + (colCount * 2);
+        int padding = Math.max(0, minBeforeHotSet - baseArgs.size());
+        ArrayList<byte[]> out = new ArrayList<>(baseArgs.size() + padding + 5);
         out.addAll(baseArgs);
+        for (int i = 0; i < padding; i++) {
+            out.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
+        }
         out.add(HOTSET_MARKER_BYTES);
         out.add(RedisBinaryKeyPrefixes.encodeLongAscii(hotKeyIndex));
         out.add(RedisBinaryKeyPrefixes.encodeLongAscii(hotSet.nowMillis()));
@@ -422,6 +455,27 @@ public final class RedisFunctionExecutor {
             long expectedVersion,
             String indexMetaKey,
             HotSetFusion hotSetFusion) {
+        return upsertWithMeta(entityKey, versionKey, tombstoneKey, streamKey,
+                compactionPayloadKey, compactionPendingKey, compactionStreamKey, compactionStatsKey,
+                operation, cachePolicy, cacheEntity, expectedVersion, indexMetaKey, hotSetFusion, null);
+    }
+
+    <T, ID> SingleUpsertWithMeta upsertWithMeta(
+            String entityKey,
+            String versionKey,
+            String tombstoneKey,
+            String streamKey,
+            String compactionPayloadKey,
+            String compactionPendingKey,
+            String compactionStreamKey,
+            String compactionStatsKey,
+            WriteOperation<T, ID> operation,
+            CachePolicy cachePolicy,
+            boolean cacheEntity,
+            long expectedVersion,
+            String indexMetaKey,
+            HotSetFusion hotSetFusion,
+            List<String> extraMetaKeys) {
         boolean fuseHotSet = hotSetFusion != null && cacheEntity && supportsInLuaHotSet()
                 && !operation.metadata().tenantPurgeEnabled();
         List<String> baseKeys = List.of(entityKey, versionKey, tombstoneKey, streamKey,
@@ -433,7 +487,8 @@ public final class RedisFunctionExecutor {
             baseKeys = appendHotSetKeyString(baseKeys, hotSetFusion);
             rawArgs = appendHotSetArgsString(rawArgs, hotKeyIndex, hotSetFusion);
         }
-        if (indexMetaKey == null || !jedis.supportsBatchUpsertPipeline()) {
+        boolean wantExtra = extraMetaKeys != null && !extraMetaKeys.isEmpty();
+        if ((indexMetaKey == null && !wantExtra) || !jedis.supportsBatchUpsertPipeline()) {
             ParsedSingleUpsert parsed = parseSingleUpsertResult(
                     callOperation(config.upsertFunctionName(), baseKeys, rawArgs, operation, false));
             long version = parsed.version();
@@ -456,11 +511,21 @@ public final class RedisFunctionExecutor {
             return new SingleUpsertWithMeta(version, null, false, fuseHotSet, parsed.evicted());
         }
         Response<Object> upsertResp;
-        Response<java.util.Map<String, String>> metaResp;
+        Response<java.util.Map<String, String>> metaResp = null;
+        ArrayList<Response<java.util.Map<String, String>>> extraResps =
+                wantExtra ? new ArrayList<>(extraMetaKeys.size()) : null;
         try (pipeline) {
             upsertResp = pipeline.fcall(config.upsertFunctionName(), request.keys(), request.args());
-            metaResp = pipeline.hgetAll(indexMetaKey);
-            if (upsertResp == null || metaResp == null) {
+            if (indexMetaKey != null) {
+                metaResp = pipeline.hgetAll(indexMetaKey);
+            }
+            if (wantExtra) {
+                for (int i = 0; i < extraMetaKeys.size(); i++) {
+                    String ek = extraMetaKeys.get(i);
+                    extraResps.add(ek == null ? null : pipeline.hgetAll(ek));
+                }
+            }
+            if (upsertResp == null || (indexMetaKey != null && metaResp == null)) {
                 ParsedSingleUpsert parsed = parseSingleUpsertResult(
                         call(config.upsertFunctionName(), request.keys(), request.args()));
                 long version = parsed.version();
@@ -498,7 +563,14 @@ public final class RedisFunctionExecutor {
             throw new OptimisticWriteConflictException(
                     operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
         }
-        return new SingleUpsertWithMeta(version, metaResp.get(), true, fuseHotSet, parsed.evicted());
+        return new SingleUpsertWithMeta(
+                version,
+                metaResp == null ? null : metaResp.get(),
+                metaResp != null,
+                fuseHotSet,
+                parsed.evicted(),
+                extractMetas(extraResps, wantExtra),
+                wantExtra);
     }
 
     private AbstractPipeline openPipelineQuietly() {
@@ -822,6 +894,14 @@ public final class RedisFunctionExecutor {
 
     BatchUpsertWithMeta upsertBatchWithMeta(
             List<UpsertRequest> requests, List<String> indexMetaKeys, HotSetFusion hotSetFusion) {
+        return upsertBatchWithMeta(requests, indexMetaKeys, hotSetFusion, null);
+    }
+
+    BatchUpsertWithMeta upsertBatchWithMeta(
+            List<UpsertRequest> requests,
+            List<String> indexMetaKeys,
+            HotSetFusion hotSetFusion,
+            List<String> extraMetaKeys) {
         if (requests == null || requests.isEmpty()) {
             return new BatchUpsertWithMeta(List.of(), List.of(), indexMetaKeys != null);
         }
@@ -852,8 +932,12 @@ public final class RedisFunctionExecutor {
         }
         boolean wantMeta = jedis.supportsBatchUpsertPipeline()
                 && indexMetaKeys != null && indexMetaKeys.size() == requests.size();
+        boolean wantExtra = jedis.supportsBatchUpsertPipeline()
+                && extraMetaKeys != null && !extraMetaKeys.isEmpty();
         boolean useSingleBatch = canUseSingleBatchFcallStrings(prepared);
         ArrayList<Response<java.util.Map<String, String>>> metaResps = wantMeta ? new ArrayList<>(requests.size()) : null;
+        ArrayList<Response<java.util.Map<String, String>>> extraResps =
+                wantExtra ? new ArrayList<>(extraMetaKeys.size()) : null;
         if (useSingleBatch) {
             int n = prepared.size();
             ArrayList<String> flatKeys = new ArrayList<>(n * 9);
@@ -869,8 +953,9 @@ public final class RedisFunctionExecutor {
             long epoch = reloadEpoch;
             Object raw = null;
             boolean metaCaptured = false;
+            boolean extraCaptured = false;
             boolean fallbackPerRow = false;
-            if (!wantMeta) {
+            if (!wantMeta && !wantExtra) {
                 try {
                     raw = send(upsertBatchFunctionName, flatKeys, flatArgs);
                 } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
@@ -893,11 +978,20 @@ public final class RedisFunctionExecutor {
                 Response<Object> batchResp;
                 try (AbstractPipeline pipeline = jedis.pipeline()) {
                     batchResp = pipeline.fcall(upsertBatchFunctionName, flatKeys, flatArgs);
-                    for (int i = 0; i < n; i++) {
-                        String mk = indexMetaKeys.get(i);
-                        metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                    if (wantMeta) {
+                        for (int i = 0; i < n; i++) {
+                            String mk = indexMetaKeys.get(i);
+                            metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                        }
+                        metaCaptured = true;
                     }
-                    metaCaptured = true;
+                    if (wantExtra) {
+                        for (int i = 0; i < extraMetaKeys.size(); i++) {
+                            String ek = extraMetaKeys.get(i);
+                            extraResps.add(ek == null ? null : pipeline.hgetAll(ek));
+                        }
+                        extraCaptured = true;
+                    }
                     pipeline.sync();
                 }
                 try {
@@ -922,9 +1016,12 @@ public final class RedisFunctionExecutor {
             if (!fallbackPerRow) {
                 ParsedBatchUpsert parsed = parseBatchUpsertResult(raw, n);
                 List<java.util.Map<String, String>> metas = extractMetas(metaResps, metaCaptured);
-                return new BatchUpsertWithMeta(parsed.versions(), metas, metaCaptured, anyHotSetFused, parsed.evicted());
+                List<java.util.Map<String, String>> extras = extractMetas(extraResps, extraCaptured);
+                return new BatchUpsertWithMeta(
+                        parsed.versions(), metas, metaCaptured, anyHotSetFused, parsed.evicted(), extras, extraCaptured);
             }
             if (metaResps != null) metaResps.clear();
+            if (extraResps != null) extraResps.clear();
         }
 
         ArrayList<Response<Object>> responses = new ArrayList<>(requests.size());
@@ -935,6 +1032,12 @@ public final class RedisFunctionExecutor {
                 for (int i = 0; i < requests.size(); i++) {
                     String mk = indexMetaKeys.get(i);
                     metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                }
+            }
+            if (wantExtra) {
+                for (int i = 0; i < extraMetaKeys.size(); i++) {
+                    String ek = extraMetaKeys.get(i);
+                    extraResps.add(ek == null ? null : pipeline.hgetAll(ek));
                 }
             }
             pipeline.sync();
@@ -969,7 +1072,9 @@ public final class RedisFunctionExecutor {
                 extractMetas(metaResps, wantMeta),
                 wantMeta,
                 anyHotSetFused,
-                evictedAll == null ? List.of() : evictedAll);
+                evictedAll == null ? List.of() : evictedAll,
+                extractMetas(extraResps, wantExtra),
+                wantExtra);
     }
 
     private List<Long> parseBatchVersions(Object raw, int expectedSize) {
@@ -1059,6 +1164,20 @@ public final class RedisFunctionExecutor {
             long expectedVersion,
             String indexMetaKey,
             HotSetFusion hotSetFusion) {
+        return upsertBinaryWithMeta(
+                keys, rawPayload, operation, cachePolicy, cacheEntity, expectedVersion, indexMetaKey, hotSetFusion, null);
+    }
+
+    <T, ID> SingleUpsertWithMeta upsertBinaryWithMeta(
+            List<byte[]> keys,
+            byte[] rawPayload,
+            WriteOperation<T, ID> operation,
+            CachePolicy cachePolicy,
+            boolean cacheEntity,
+            long expectedVersion,
+            String indexMetaKey,
+            HotSetFusion hotSetFusion,
+            List<String> extraMetaKeys) {
         boolean fuseHotSet = hotSetFusion != null && cacheEntity && supportsInLuaHotSet()
                 && !operation.metadata().tenantPurgeEnabled();
         List<byte[]> routedKeys = keys;
@@ -1080,7 +1199,8 @@ public final class RedisFunctionExecutor {
             withTenant.add(tenantKey);
             routedKeys = withTenant;
         }
-        if (indexMetaKey == null || !jedis.supportsBatchUpsertPipeline()) {
+        boolean wantExtra = extraMetaKeys != null && !extraMetaKeys.isEmpty();
+        if ((indexMetaKey == null && !wantExtra) || !jedis.supportsBatchUpsertPipeline()) {
             ParsedSingleUpsert parsed = parseSingleUpsertResult(
                     callBinary(upsertFunctionNameBytes, routedKeys, args));
             long version = parsed.version();
@@ -1102,11 +1222,21 @@ public final class RedisFunctionExecutor {
             return new SingleUpsertWithMeta(version, null, false, fuseHotSet, parsed.evicted());
         }
         Response<Object> upsertResp;
-        Response<java.util.Map<String, String>> metaResp;
+        Response<java.util.Map<String, String>> metaResp = null;
+        ArrayList<Response<java.util.Map<String, String>>> extraResps =
+                wantExtra ? new ArrayList<>(extraMetaKeys.size()) : null;
         try (pipeline) {
             upsertResp = pipeline.fcall(upsertFunctionNameBytes, routedKeys, args);
-            metaResp = pipeline.hgetAll(indexMetaKey);
-            if (upsertResp == null || metaResp == null) {
+            if (indexMetaKey != null) {
+                metaResp = pipeline.hgetAll(indexMetaKey);
+            }
+            if (wantExtra) {
+                for (int i = 0; i < extraMetaKeys.size(); i++) {
+                    String ek = extraMetaKeys.get(i);
+                    extraResps.add(ek == null ? null : pipeline.hgetAll(ek));
+                }
+            }
+            if (upsertResp == null || (indexMetaKey != null && metaResp == null)) {
                 ParsedSingleUpsert parsed = parseSingleUpsertResult(
                         callBinary(upsertFunctionNameBytes, routedKeys, args));
                 long version = parsed.version();
@@ -1146,7 +1276,14 @@ public final class RedisFunctionExecutor {
             throw new OptimisticWriteConflictException(
                     operation.metadata().entityName(), operation.id(), expectedVersion, -(version + 1L));
         }
-        return new SingleUpsertWithMeta(version, metaResp.get(), true, fuseHotSet, parsed.evicted());
+        return new SingleUpsertWithMeta(
+                version,
+                metaResp == null ? null : metaResp.get(),
+                metaResp != null,
+                fuseHotSet,
+                parsed.evicted(),
+                extractMetas(extraResps, wantExtra),
+                wantExtra);
     }
 
     public record BinaryUpsertRequest(
@@ -1167,6 +1304,14 @@ public final class RedisFunctionExecutor {
 
     BatchUpsertWithMeta upsertBatchBinaryWithMeta(
             List<BinaryUpsertRequest> requests, List<String> indexMetaKeys, HotSetFusion hotSetFusion) {
+        return upsertBatchBinaryWithMeta(requests, indexMetaKeys, hotSetFusion, null);
+    }
+
+    BatchUpsertWithMeta upsertBatchBinaryWithMeta(
+            List<BinaryUpsertRequest> requests,
+            List<String> indexMetaKeys,
+            HotSetFusion hotSetFusion,
+            List<String> extraMetaKeys) {
         if (requests == null || requests.isEmpty()) {
             return new BatchUpsertWithMeta(List.of(), List.of(), indexMetaKeys != null);
         }
@@ -1209,8 +1354,12 @@ public final class RedisFunctionExecutor {
         }
         boolean wantMeta = jedis.supportsBatchUpsertPipeline()
                 && indexMetaKeys != null && indexMetaKeys.size() == requests.size();
+        boolean wantExtra = jedis.supportsBatchUpsertPipeline()
+                && extraMetaKeys != null && !extraMetaKeys.isEmpty();
         boolean useSingleBatch = canUseSingleBatchFcallBytes(framedKeys, framedArgs);
         ArrayList<Response<java.util.Map<String, String>>> metaResps = wantMeta ? new ArrayList<>(requests.size()) : null;
+        ArrayList<Response<java.util.Map<String, String>>> extraResps =
+                wantExtra ? new ArrayList<>(extraMetaKeys.size()) : null;
         if (useSingleBatch) {
             int n = framedKeys.size();
             ArrayList<byte[]> flatKeys = new ArrayList<>(n * 9);
@@ -1227,8 +1376,9 @@ public final class RedisFunctionExecutor {
             long epoch = reloadEpoch;
             Object raw = null;
             boolean metaCaptured = false;
+            boolean extraCaptured = false;
             boolean fallbackPerRow = false;
-            if (!wantMeta) {
+            if (!wantMeta && !wantExtra) {
                 try {
                     raw = sendBinary(upsertBatchFunctionNameBytes, flatKeys, flatArgs);
                 } catch (redis.clients.jedis.exceptions.JedisDataException failure) {
@@ -1252,11 +1402,20 @@ public final class RedisFunctionExecutor {
                 Response<Object> batchResp;
                 try (AbstractPipeline pipeline = jedis.pipeline()) {
                     batchResp = pipeline.fcall(upsertBatchFunctionNameBytes, flatKeys, flatArgs);
-                    for (int i = 0; i < n; i++) {
-                        String mk = indexMetaKeys.get(i);
-                        metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                    if (wantMeta) {
+                        for (int i = 0; i < n; i++) {
+                            String mk = indexMetaKeys.get(i);
+                            metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                        }
+                        metaCaptured = true;
                     }
-                    metaCaptured = true;
+                    if (wantExtra) {
+                        for (int i = 0; i < extraMetaKeys.size(); i++) {
+                            String ek = extraMetaKeys.get(i);
+                            extraResps.add(ek == null ? null : pipeline.hgetAll(ek));
+                        }
+                        extraCaptured = true;
+                    }
                     pipeline.sync();
                 }
                 try {
@@ -1282,9 +1441,12 @@ public final class RedisFunctionExecutor {
             if (!fallbackPerRow) {
                 ParsedBatchUpsert parsed = parseBatchUpsertResult(raw, n);
                 List<java.util.Map<String, String>> metas = extractMetas(metaResps, metaCaptured);
-                return new BatchUpsertWithMeta(parsed.versions(), metas, metaCaptured, anyHotSetFused, parsed.evicted());
+                List<java.util.Map<String, String>> extras = extractMetas(extraResps, extraCaptured);
+                return new BatchUpsertWithMeta(
+                        parsed.versions(), metas, metaCaptured, anyHotSetFused, parsed.evicted(), extras, extraCaptured);
             }
             if (metaResps != null) metaResps.clear();
+            if (extraResps != null) extraResps.clear();
         }
 
         ArrayList<Response<Object>> responses = new ArrayList<>(requests.size());
@@ -1296,6 +1458,12 @@ public final class RedisFunctionExecutor {
                 for (int i = 0; i < requests.size(); i++) {
                     String mk = indexMetaKeys.get(i);
                     metaResps.add(mk == null ? null : pipeline.hgetAll(mk));
+                }
+            }
+            if (wantExtra) {
+                for (int i = 0; i < extraMetaKeys.size(); i++) {
+                    String ek = extraMetaKeys.get(i);
+                    extraResps.add(ek == null ? null : pipeline.hgetAll(ek));
                 }
             }
             pipeline.sync();
@@ -1329,7 +1497,9 @@ public final class RedisFunctionExecutor {
                 extractMetas(metaResps, wantMeta),
                 wantMeta,
                 anyHotSetFused,
-                evictedAll == null ? List.of() : evictedAll);
+                evictedAll == null ? List.of() : evictedAll,
+                extractMetas(extraResps, wantExtra),
+                wantExtra);
     }
 
     public <T, ID> long patch(List<String> keys, WriteOperation<T, ID> operation,

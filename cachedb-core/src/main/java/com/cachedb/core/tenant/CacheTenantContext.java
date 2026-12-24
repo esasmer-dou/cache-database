@@ -23,6 +23,21 @@ public final class CacheTenantContext {
         return scope == null || (scope.tenant == null && !scope.administrative);
     }
     public static boolean isAdministrative() { Scope scope = CURRENT.get(); return scope != null && scope.administrative; }
+
+    /** Single ThreadLocal read resolving the active tenant (or null when administrative), throwing if unauthorized. */
+    static String resolveActiveTenantOrThrow(String entityName) {
+        Scope scope = CURRENT.get();
+        if (scope == null) {
+            throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(entityName);
+        }
+        if (scope.tenant != null) {
+            return scope.tenant;
+        }
+        if (scope.administrative) {
+            return null;
+        }
+        throw new com.reactor.cachedb.core.exception.CacheTenantAccessDeniedException(entityName);
+    }
     private static String checked(String tenant) {
         if (tenant == null || tenant.isBlank() || tenant.length() > 256) throw new IllegalArgumentException("Invalid tenant identity");
         return tenant;

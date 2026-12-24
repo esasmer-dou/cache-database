@@ -115,6 +115,29 @@ public final class RedisProjectionRefreshQueue {
                 .toString();
     }
 
+    void appendBatchToPipeline(
+            AbstractPipeline pipeline,
+            String operation,
+            String entityName,
+            Collection<String> projectionNames,
+            Collection<?> ids) {
+        if (pipeline == null || projectionNames == null || projectionNames.isEmpty() || ids == null || ids.isEmpty()) {
+            return;
+        }
+        XAddParams params = XAddParams.xAddParams();
+        if (config.maxStreamLength() > 0) {
+            params.maxLen(config.maxStreamLength()).approximateTrimming();
+        }
+        for (Object id : ids) {
+            for (String projectionName : projectionNames) {
+                pipeline.xadd(
+                        config.streamKey(),
+                        params,
+                        newEventFields(operation, entityName, projectionName, id, 1, "", ""));
+            }
+        }
+    }
+
     private void enqueueBatch(
             String operation,
             String entityName,
@@ -123,19 +146,8 @@ public final class RedisProjectionRefreshQueue {
         if (projectionNames == null || projectionNames.isEmpty() || ids == null || ids.isEmpty()) {
             return;
         }
-        XAddParams params = XAddParams.xAddParams();
-        if (config.maxStreamLength() > 0) {
-            params.maxLen(config.maxStreamLength()).approximateTrimming();
-        }
         try (AbstractPipeline pipeline = jedis.pipeline()) {
-            for (Object id : ids) {
-                for (String projectionName : projectionNames) {
-                    pipeline.xadd(
-                            config.streamKey(),
-                            params,
-                            newEventFields(operation, entityName, projectionName, id, 1, "", ""));
-                }
-            }
+            appendBatchToPipeline(pipeline, operation, entityName, projectionNames, ids);
             pipeline.sync();
         }
     }

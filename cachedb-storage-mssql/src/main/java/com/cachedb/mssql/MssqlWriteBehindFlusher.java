@@ -42,8 +42,10 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             new java.util.concurrent.ConcurrentHashMap<>(16);
     private static final int DEDICATED_RING_SIZE = 64;
     private static final int DEDICATED_RING_MASK = DEDICATED_RING_SIZE - 1;
-    private final java.util.concurrent.atomic.AtomicReferenceArray<java.lang.ref.WeakReference<Connection>>
-            configuredDedicatedLockTimeout = new java.util.concurrent.atomic.AtomicReferenceArray<>(DEDICATED_RING_SIZE);
+    private record DedicatedSessionEntry(
+            java.lang.ref.WeakReference<Connection> ref, int lockTimeoutMillis, int sqlIsoCode) {}
+    private final java.util.concurrent.atomic.AtomicReferenceArray<DedicatedSessionEntry>
+            configuredDedicatedSession = new java.util.concurrent.atomic.AtomicReferenceArray<>(DEDICATED_RING_SIZE);
     private final ThreadLocal<StatementCache> activeStatementCache = new ThreadLocal<>();
 
     private record SqlShapeKey(
@@ -153,7 +155,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 var prepared = prepareWrites(List.of(operation));
                 initializeWriteFence(prepared);
                 try (Connection connection = dataSource.getConnection()) {
-                    executeInTransaction(connection, prepared);
+                    executeInTransaction(connection, prepared, true);
                 }
             } finally {
                 recordWrite(startedAt, operation.observationTag());
@@ -181,13 +183,17 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 initializeWriteFence(prepared);
                 try (Connection connection = dataSource.getConnection()) {
                     if (operations.size() <= chunkSize) {
-                        executeInTransaction(connection, prepared);
+                        executeInTransaction(connection, prepared, false);
                     } else {
                         // Hoist BOTH session settings (LOCK_TIMEOUT + isolation) AND StatementCache across all chunks.
-                        boolean compoundHandled = isRealSqlServer(connection)
-                                && options.lockTimeoutEnabled()
-                                && options.restoreLockTimeoutAfterTransaction()
-                                && toSqlServerIsolationCode(options.transactionIsolation()) > 0;
+                        boolean realMssql = isRealSqlServer(connection);
+                        int targetSqlIso = toSqlServerIsolationCode(options.transactionIsolation());
+                        boolean dedicatedMssql = realMssql && !options.restoreLockTimeoutAfterTransaction();
+                        boolean compoundHandled = realMssql
+                                && ((options.lockTimeoutEnabled()
+                                                && options.restoreLockTimeoutAfterTransaction()
+                                                && targetSqlIso > 0)
+                                        || (dedicatedMssql && (options.lockTimeoutEnabled() || targetSqlIso > 0)));
                         SessionSettings batchSettings = createSessionSettings(connection, compoundHandled);
                         Integer targetIsolation = compoundHandled ? null : options.transactionIsolation();
                         int previousIsolation = -1;
@@ -207,7 +213,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                             }
                             for (int start = 0; start < operations.size(); start += chunkSize) {
                                 int end = Math.min(operations.size(), start + chunkSize);
-                                executeInTransaction(connection, prepared.slice(start, end), null, null, sharedStatements);
+                                executeInTransaction(connection, prepared.slice(start, end), null, null, sharedStatements, false);
                             }
                         } finally {
                             if (applied) {
@@ -230,12 +236,13 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
     }
 
     private SessionSettings createSessionSettings(Connection conn, boolean includeIsolation) {
-        if (!options.lockTimeoutEnabled()) {
-            return null;
-        }
+        final boolean timeoutEnabled = options.lockTimeoutEnabled();
         final int targetTimeout = options.lockTimeoutMillis();
         final Integer targetJdbcIso = includeIsolation ? options.transactionIsolation() : null;
         final int targetSqlIso = targetJdbcIso == null ? -1 : toSqlServerIsolationCode(targetJdbcIso);
+        if (!timeoutEnabled && !(includeIsolation && targetSqlIso > 0 && !options.restoreLockTimeoutAfterTransaction())) {
+            return null;
+        }
         return new SessionSettings() {
             private int previousTimeout = targetTimeout;
             private int previousSqlIso = targetSqlIso;
@@ -264,20 +271,36 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                     setLockTimeout(connection, targetTimeout);
                     return;
                 }
-                // Dedicated pool: apply SET LOCK_TIMEOUT once per physical SQL Server connection.
+                // Dedicated pool: apply SET LOCK_TIMEOUT + SET TRANSACTION ISOLATION LEVEL once per physical connection.
                 if (realMssql) {
                     Connection physical = JdbcWriteBehindSupport.physicalConnection(connection);
+                    int effectiveTimeout = timeoutEnabled ? targetTimeout : Integer.MIN_VALUE;
+                    int effectiveIso = includeIsolation ? targetSqlIso : -1;
                     int h = System.identityHashCode(physical);
                     int slot = (h ^ (h >>> 16)) & DEDICATED_RING_MASK;
-                    var ref = configuredDedicatedLockTimeout.get(slot);
-                    if (ref != null && ref.get() == physical) {
+                    DedicatedSessionEntry entry = configuredDedicatedSession.get(slot);
+                    if (entry != null
+                            && entry.ref().get() == physical
+                            && entry.lockTimeoutMillis() == effectiveTimeout
+                            && entry.sqlIsoCode() == effectiveIso) {
                         return;
                     }
-                    setLockTimeout(connection, targetTimeout);
-                    configuredDedicatedLockTimeout.set(slot, new java.lang.ref.WeakReference<>(physical));
+                    if (timeoutEnabled && effectiveIso > 0) {
+                        restoreLockTimeoutAndIsolation(connection, targetTimeout, effectiveIso);
+                    } else if (timeoutEnabled) {
+                        setLockTimeout(connection, targetTimeout);
+                    } else if (effectiveIso > 0) {
+                        setSqlServerIsolation(connection, effectiveIso);
+                    }
+                    configuredDedicatedSession.set(
+                            slot,
+                            new DedicatedSessionEntry(
+                                    new java.lang.ref.WeakReference<>(physical), effectiveTimeout, effectiveIso));
                     return;
                 }
-                setLockTimeout(connection, targetTimeout);
+                if (timeoutEnabled) {
+                    setLockTimeout(connection, targetTimeout);
+                }
             }
 
             @Override
@@ -296,15 +319,19 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
         };
     }
 
-    private void executeInTransaction(Connection connection, PreparedWrites operations)
+    private void executeInTransaction(Connection connection, PreparedWrites operations, boolean preserveOrder)
             throws SQLException {
-        boolean compoundHandled = isRealSqlServer(connection)
-                && options.lockTimeoutEnabled()
-                && options.restoreLockTimeoutAfterTransaction()
-                && toSqlServerIsolationCode(options.transactionIsolation()) > 0;
+        boolean realMssql = isRealSqlServer(connection);
+        int targetSqlIso = toSqlServerIsolationCode(options.transactionIsolation());
+        boolean dedicatedMssql = realMssql && !options.restoreLockTimeoutAfterTransaction();
+        boolean compoundHandled = realMssql
+                && ((options.lockTimeoutEnabled()
+                                && options.restoreLockTimeoutAfterTransaction()
+                                && targetSqlIso > 0)
+                        || (dedicatedMssql && (options.lockTimeoutEnabled() || targetSqlIso > 0)));
         SessionSettings settings = createSessionSettings(connection, compoundHandled);
         Integer isolation = compoundHandled ? null : options.transactionIsolation();
-        executeInTransaction(connection, operations, isolation, settings, null);
+        executeInTransaction(connection, operations, isolation, settings, null, preserveOrder);
     }
 
     private void executeInTransaction(
@@ -312,7 +339,8 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             PreparedWrites operations,
             Integer isolation,
             SessionSettings settings,
-            StatementCache sharedStatements)
+            StatementCache sharedStatements,
+            boolean preserveOrder)
             throws SQLException {
         inTransaction(connection, operations, isolation, settings, accepted -> {
             StatementCache owned = sharedStatements == null ? new StatementCache(connection) : null;
@@ -320,6 +348,10 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             StatementCache previousCache = activeStatementCache.get();
             activeStatementCache.set(statements);
             try {
+                if (!preserveOrder && accepted.size() > 1 && !containsPatch(accepted)) {
+                    executeGroupedWaves(statements, accepted);
+                    return;
+                }
                 int index = 0;
                 while (index < accepted.size()) {
                     QueuedWriteOperation operation = accepted.get(index);
@@ -337,6 +369,51 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 if (owned != null) owned.close();
             }
         });
+    }
+
+    private static boolean containsPatch(List<QueuedWriteOperation> operations) {
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            if (operations.get(i).type() == OperationType.PATCH) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Groups non-consecutive same-shape operations with disjoint {@code (entityName, id)} identities
+     * into ordered causal waves so interleaved {@code [UPSERT, DELETE, UPSERT, DELETE]} flushes
+     * collapse into 1 bulk {@code OPENJSON} statement per shape instead of N individual statements.
+     */
+    private void executeGroupedWaves(StatementCache statements, List<QueuedWriteOperation> accepted)
+            throws SQLException {
+        int n = accepted.size();
+        int start = 0;
+        HashSet<String> seenIdentities = HashSet.newHashSet(Math.min(n, 256));
+        LinkedHashMap<SqlShapeKey, ArrayList<QueuedWriteOperation>> byShape = LinkedHashMap.newLinkedHashMap(4);
+        while (start < n) {
+            seenIdentities.clear();
+            byShape.clear();
+            int end = start;
+            while (end < n) {
+                QueuedWriteOperation op = accepted.get(end);
+                String identity = op.entityName() + '\u001F' + op.id();
+                if (!seenIdentities.add(identity)) {
+                    break;
+                }
+                byShape.computeIfAbsent(SqlShapeKey.of(op), ignored -> new ArrayList<>()).add(op);
+                end++;
+            }
+            for (var entry : byShape.entrySet()) {
+                ArrayList<QueuedWriteOperation> group = entry.getValue();
+                if (entry.getKey().type() == OperationType.DELETE) {
+                    executeDeleteGroup(statements, group);
+                } else {
+                    executeUpsertGroup(statements, group);
+                }
+            }
+            start = end;
+        }
     }
 
     @Override
@@ -449,7 +526,7 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             var prepared = prepareWrites(operations);
             initializeWriteFence(prepared);
             try (Connection connection = dataSource.getConnection()) {
-                executeInTransaction(connection, prepared);
+                executeInTransaction(connection, prepared, true);
             }
         } catch (SQLException unsafe) {
             throw safeSqlFailure(operations, unsafe);
@@ -477,13 +554,21 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             index++;
         }
         List<QueuedWriteOperation> chunk = operations.subList(startIndex, index);
+        executeDeleteGroup(statements, chunk);
+        return index;
+    }
+
+    private void executeDeleteGroup(StatementCache statements, List<QueuedWriteOperation> chunk)
+            throws SQLException {
+        MssqlShapePlan plan = cachedShapePlan(chunk.get(0));
+        JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
         if (chunk.size() > 1
                 && plan.openJsonIdEligible()
                 && plan.deleteOpenJsonSql() != null
                 && allIdsWithin450(chunk, plan.idKind())
                 && isRealSqlServer(statements.connection())) {
             deleteOpenJson(statements, plan, chunk);
-            return index;
+            return;
         }
         PreparedStatement statement = statements.get(plan.deleteSql());
         for (QueuedWriteOperation operation : chunk) {
@@ -499,7 +584,6 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
                 chunk,
                 affectedRows,
                 options.queryTimeoutSeconds());
-        return index;
     }
 
     private void deleteOpenJson(
@@ -566,20 +650,41 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             index++;
         }
 
+        executeUpsertBatchChunk(statements, plan, batch);
+        return index;
+    }
+
+    private void executeUpsertGroup(StatementCache statements, List<QueuedWriteOperation> operations)
+            throws SQLException {
+        MssqlShapePlan plan = cachedShapePlan(operations.get(0));
+        int maxProbeRows = Math.max(1, (MssqlDatabaseDialect.MSSQL_PARAMETER_LIMIT - 10) / 2);
+        if (operations.size() <= maxProbeRows) {
+            executeUpsertBatchChunk(statements, plan, operations);
+            return;
+        }
+        for (int start = 0, n = operations.size(); start < n; start += maxProbeRows) {
+            int end = Math.min(n, start + maxProbeRows);
+            executeUpsertBatchChunk(statements, plan, operations.subList(start, end));
+        }
+    }
+
+    private void executeUpsertBatchChunk(
+            StatementCache statements, MssqlShapePlan plan, List<QueuedWriteOperation> batch)
+            throws SQLException {
         if (batch.size() > 1
                 && plan.openJsonUpsertEligible()
                 && plan.upsertOpenJsonSql() != null
                 && allIdsWithin450(batch, plan.idKind())
                 && isRealSqlServer(statements.connection())) {
             upsertOpenJson(statements, plan, batch);
-            return index;
+            return;
         }
 
         if (batch.size() == 1
                 && plan.singleRowCompoundUpsertSql() != null
                 && isRealSqlServer(statements.connection())) {
             upsertSingleCompound(statements, plan, batch.get(0));
-            return index;
+            return;
         }
 
         List<String> updateColNames = plan.updateColNames();
@@ -654,7 +759,6 @@ public final class MssqlWriteBehindFlusher extends AbstractJdbcWriteBehindFlushe
             }
             insertBatch(statements, plan, missing);
         }
-        return index;
     }
 
     private void bindUpdate(

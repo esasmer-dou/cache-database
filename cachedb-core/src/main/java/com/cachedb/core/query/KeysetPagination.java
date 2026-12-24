@@ -62,8 +62,8 @@ public final class KeysetPagination {
         if (window.after() == null) {
             return normalized.withKeysetContinuation(stableSorts, window.queryLimit(), null, null);
         }
-        Map<String, Object> cursor = WindowCursor.decodeWithFingerprint(window.after(), contractFingerprint);
-        return applyDecoded(normalized, window.limit(), stableSorts, cursor);
+        Object[] orderedValues = WindowCursor.decodeOrderedWithFingerprint(window.after(), contractFingerprint, stableSorts);
+        return applyOrderedValues(normalized, window.limit(), stableSorts, orderedValues);
     }
 
     /** Applies already-decoded keyset cursor values without re-encoding and re-decoding the token. */
@@ -77,35 +77,68 @@ public final class KeysetPagination {
         if (limit <= 0 || limit > WindowRequest.MAX_LIMIT) {
             throw new IllegalArgumentException("limit must be between 1 and " + WindowRequest.MAX_LIMIT);
         }
-        int queryLimit = limit + 1;
         requireStableSorts(stableSorts);
         if (decodedCursor == null) {
-            return normalized.withKeysetContinuation(stableSorts, queryLimit, null, null);
+            return normalized.withKeysetContinuation(stableSorts, limit + 1, null, null);
         }
-        ArrayList<Object> orderedValues = new ArrayList<>(stableSorts.size());
-        for (QuerySort sort : stableSorts) {
-            orderedValues.add(requiredCursorValue(decodedCursor, sort.column()));
+        int sortCount = stableSorts.size();
+        Object[] orderedValues = new Object[sortCount];
+        for (int i = 0; i < sortCount; i++) {
+            orderedValues[i] = requiredCursorValue(decodedCursor, stableSorts.get(i).column());
         }
-        ArrayList<QueryNode> alternatives = new ArrayList<>(stableSorts.size());
-        for (int current = 0; current < stableSorts.size(); current++) {
-            ArrayList<QueryNode> conjunction = new ArrayList<>(current + 1);
-            for (int prior = 0; prior < current; prior++) {
-                QuerySort sort = stableSorts.get(prior);
-                conjunction.add(QueryFilter.eq(sort.column(), orderedValues.get(prior)));
+        return applyOrderedValues(normalized, limit, stableSorts, orderedValues);
+    }
+
+    private static QuerySpec applyOrderedValues(
+            QuerySpec normalized,
+            int limit,
+            List<QuerySort> stableSorts,
+            Object[] orderedValues
+    ) {
+        int queryLimit = limit + 1;
+        int sortCount = stableSorts.size();
+        QueryGroup syntheticOr;
+        if (sortCount == 1) {
+            QuerySort s0 = stableSorts.get(0);
+            QueryFilter f0 = s0.direction() == QuerySortDirection.DESC
+                    ? QueryFilter.lt(s0.column(), orderedValues[0])
+                    : QueryFilter.gt(s0.column(), orderedValues[0]);
+            syntheticOr = new QueryGroup(QueryGroupOperator.OR, List.of(new QueryGroup(QueryGroupOperator.AND, List.of(f0))));
+        } else if (sortCount == 2) {
+            QuerySort s0 = stableSorts.get(0);
+            QuerySort s1 = stableSorts.get(1);
+            QueryFilter alt0 = s0.direction() == QuerySortDirection.DESC
+                    ? QueryFilter.lt(s0.column(), orderedValues[0])
+                    : QueryFilter.gt(s0.column(), orderedValues[0]);
+            QueryFilter alt1a = QueryFilter.eq(s0.column(), orderedValues[0]);
+            QueryFilter alt1b = s1.direction() == QuerySortDirection.DESC
+                    ? QueryFilter.lt(s1.column(), orderedValues[1])
+                    : QueryFilter.gt(s1.column(), orderedValues[1]);
+            syntheticOr = new QueryGroup(QueryGroupOperator.OR, List.of(
+                    new QueryGroup(QueryGroupOperator.AND, List.of(alt0)),
+                    new QueryGroup(QueryGroupOperator.AND, List.of(alt1a, alt1b))));
+        } else {
+            ArrayList<QueryNode> alternatives = new ArrayList<>(sortCount);
+            for (int current = 0; current < sortCount; current++) {
+                ArrayList<QueryNode> conjunction = new ArrayList<>(current + 1);
+                for (int prior = 0; prior < current; prior++) {
+                    QuerySort sort = stableSorts.get(prior);
+                    conjunction.add(QueryFilter.eq(sort.column(), orderedValues[prior]));
+                }
+                QuerySort sort = stableSorts.get(current);
+                Object value = orderedValues[current];
+                conjunction.add(sort.direction() == QuerySortDirection.DESC
+                        ? QueryFilter.lt(sort.column(), value)
+                        : QueryFilter.gt(sort.column(), value));
+                alternatives.add(new QueryGroup(QueryGroupOperator.AND, List.copyOf(conjunction)));
             }
-            QuerySort sort = stableSorts.get(current);
-            Object value = orderedValues.get(current);
-            conjunction.add(sort.direction() == QuerySortDirection.DESC
-                    ? QueryFilter.lt(sort.column(), value)
-                    : QueryFilter.gt(sort.column(), value));
-            alternatives.add(QueryGroup.and(conjunction.toArray(QueryNode[]::new)));
+            syntheticOr = new QueryGroup(QueryGroupOperator.OR, List.copyOf(alternatives));
         }
-        QueryGroup syntheticOr = QueryGroup.or(alternatives.toArray(QueryNode[]::new));
         return normalized.withKeysetContinuation(
                 stableSorts,
                 queryLimit,
                 syntheticOr,
-                new QuerySpec.KeysetSeek(stableSorts, orderedValues, syntheticOr));
+                new QuerySpec.KeysetSeek(stableSorts, List.of(orderedValues), syntheticOr));
     }
 
     public static <T> HotWindow<T> hotWindow(
@@ -245,7 +278,7 @@ public final class KeysetPagination {
         requireStableSorts(stableSorts);
         List<T> safe = rawItems == null ? List.of() : rawItems;
         boolean hasMore = safe.size() > window.limit();
-        List<T> items = List.copyOf(safe.subList(0, Math.min(window.limit(), safe.size())));
+        List<T> items = hasMore ? List.copyOf(safe.subList(0, window.limit())) : List.copyOf(safe);
         if (!hasMore || items.isEmpty()) {
             return new Slice<>(items, null);
         }
@@ -275,22 +308,30 @@ public final class KeysetPagination {
         requireStableSorts(stableSorts);
         List<T> safe = rawItems == null ? List.of() : rawItems;
         boolean hasMore = safe.size() > window.limit();
-        List<T> items = List.copyOf(safe.subList(0, Math.min(window.limit(), safe.size())));
+        List<T> items = hasMore ? List.copyOf(safe.subList(0, window.limit())) : List.copyOf(safe);
         if (!hasMore || items.isEmpty()) {
             return new Slice<>(items, null);
         }
         T tail = items.get(items.size() - 1);
-        LinkedHashMap<String, Object> cursorValues = LinkedHashMap.newLinkedHashMap(stableSorts.size());
-        for (QuerySort sort : stableSorts) {
+        int sortCount = stableSorts.size();
+        Object[] orderedValues = new Object[sortCount];
+        for (int i = 0; i < sortCount; i++) {
+            QuerySort sort = stableSorts.get(i);
             Object extracted = columnAccessor.apply(tail, sort.column());
             if (extracted == null) {
                 throw new IllegalStateException("Cursor extractor did not provide sort column " + sort.column());
             }
-            cursorValues.put(sort.column(), extracted);
+            orderedValues[i] = extracted;
         }
-        String nextCursor = routeName == null
-                ? WindowCursor.encode(cursorValues)
-                : WindowCursor.encode(cursorValues, cursorContract(routeName, scope, stableSorts));
+        String nextCursor;
+        if (routeName == null) {
+            LinkedHashMap<String, Object> cursorValues = LinkedHashMap.newLinkedHashMap(sortCount);
+            for (int i = 0; i < sortCount; i++) cursorValues.put(stableSorts.get(i).column(), orderedValues[i]);
+            nextCursor = WindowCursor.encode(cursorValues);
+        } else {
+            nextCursor = WindowCursor.encodeOrderedWithFingerprint(
+                    stableSorts, orderedValues, cursorContractFingerprint(routeName, scope, stableSorts));
+        }
         return new Slice<>(items, nextCursor);
     }
 
@@ -305,20 +346,22 @@ public final class KeysetPagination {
         requireStableSorts(stableSorts);
         List<T> safe = rawItems == null ? List.of() : rawItems;
         boolean hasMore = safe.size() > window.limit();
-        List<T> items = List.copyOf(safe.subList(0, Math.min(window.limit(), safe.size())));
+        List<T> items = hasMore ? List.copyOf(safe.subList(0, window.limit())) : List.copyOf(safe);
         if (!hasMore || items.isEmpty()) {
             return new Slice<>(items, null);
         }
         T tail = items.get(items.size() - 1);
-        LinkedHashMap<String, Object> cursorValues = LinkedHashMap.newLinkedHashMap(stableSorts.size());
-        for (QuerySort sort : stableSorts) {
+        int sortCount = stableSorts.size();
+        Object[] orderedValues = new Object[sortCount];
+        for (int i = 0; i < sortCount; i++) {
+            QuerySort sort = stableSorts.get(i);
             Object extracted = columnAccessor.apply(tail, sort.column());
             if (extracted == null) {
                 throw new IllegalStateException("Cursor extractor did not provide sort column " + sort.column());
             }
-            cursorValues.put(sort.column(), extracted);
+            orderedValues[i] = extracted;
         }
-        return new Slice<>(items, WindowCursor.encodeWithFingerprint(cursorValues, contractFingerprint));
+        return new Slice<>(items, WindowCursor.encodeOrderedWithFingerprint(stableSorts, orderedValues, contractFingerprint));
     }
 
     private static Object requiredCursorValue(Map<String, Object> values, String column) {

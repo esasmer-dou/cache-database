@@ -25,7 +25,7 @@ public enum JdbcTenantPurgeDialect {
         return "SELECT generation,gate_state,operation_id,lease_epoch,lease_owner,"
                 + "CASE WHEN lease_until > " + now() + " THEN 1 ELSE 0 END AS lease_live"
                 + " FROM cachedb_tenant_guard" + (this == MSSQL ? " WITH (UPDLOCK,HOLDLOCK,ROWLOCK)" : "")
-                + " WHERE scope_token=? AND tenant_token=?"
+                + " WHERE " + InitialSqlTokens.pair(this, true)
                 + (this == MSSQL ? "" : this == ORACLE ? " FOR UPDATE WAIT 5" : " FOR UPDATE");
     }
     /**
@@ -35,17 +35,17 @@ public enum JdbcTenantPurgeDialect {
     public String authorizeWriteSql() {
         return switch (this) {
             case POSTGRES -> "SELECT generation,gate_state FROM cachedb_tenant_guard"
-                    + " WHERE scope_token=? AND tenant_token=? FOR SHARE";
+                    + " WHERE " + InitialSqlTokens.pair(this, true) + " FOR SHARE";
             case MSSQL -> "SELECT generation,gate_state FROM cachedb_tenant_guard WITH (HOLDLOCK,ROWLOCK)"
-                    + " WHERE scope_token=? AND tenant_token=?";
+                    + " WHERE " + InitialSqlTokens.pair(this, true);
             case ORACLE -> "SELECT generation,gate_state FROM cachedb_tenant_guard"
-                    + " WHERE scope_token=? AND tenant_token=? FOR UPDATE WAIT 5";
+                    + " WHERE " + InitialSqlTokens.pair(this, true) + " FOR UPDATE WAIT 5";
         };
     }
     String authorizeWriteFallbackSql() {
         return "SELECT generation,gate_state FROM cachedb_tenant_guard"
                 + (this == MSSQL ? " WITH (HOLDLOCK,ROWLOCK)" : "")
-                + " WHERE scope_token=? AND tenant_token=?"
+                + " WHERE " + InitialSqlTokens.pair(this, true)
                 + (this == MSSQL ? "" : this == ORACLE ? " FOR UPDATE WAIT 5" : " FOR UPDATE");
     }
     /** Fixed-plan set-based multi-tenant authorization query eliminating variable-arity OR chains. */
@@ -54,7 +54,7 @@ public enum JdbcTenantPurgeDialect {
             case POSTGRES -> "SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
                     + " FROM cachedb_tenant_guard g"
                     + " JOIN UNNEST(?::text[], ?::text[]) AS k(s,t)"
-                    + " ON g.scope_token=k.s AND g.tenant_token=k.t"
+                    + " ON g.scope_token=CAST(k.s AS CHAR(64)) AND g.tenant_token=CAST(k.t AS CHAR(64))"
                     + " ORDER BY g.scope_token, g.tenant_token FOR SHARE";
             case MSSQL -> "SELECT g.scope_token,g.tenant_token,g.generation,g.gate_state"
                     + " FROM cachedb_tenant_guard g WITH (HOLDLOCK,ROWLOCK)"
@@ -94,7 +94,7 @@ public enum JdbcTenantPurgeDialect {
                     + " VALUES (?,?,?,'CLOSED',0) ON CONFLICT (scope_token,tenant_token) DO NOTHING";
             case MSSQL -> "INSERT INTO cachedb_tenant_guard" + columns
                     + " SELECT ?,?,?,'CLOSED',0 WHERE NOT EXISTS (SELECT 1 FROM cachedb_tenant_guard"
-                    + " WITH (UPDLOCK,HOLDLOCK) WHERE scope_token=? AND tenant_token=?)";
+                    + " WITH (UPDLOCK,HOLDLOCK) WHERE " + InitialSqlTokens.pair(this, true) + ")";
             case ORACLE -> "BEGIN INSERT INTO cachedb_tenant_guard" + columns
                     + " VALUES (?,?,?,'CLOSED',0); EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL; END;";
         };

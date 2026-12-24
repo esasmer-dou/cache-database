@@ -17,6 +17,8 @@ import java.util.Map;
 
 public final class CacheDatabaseAdminServlet extends HttpServlet {
 
+    private static final byte[] EMPTY_BODY = new byte[0];
+    private static final int MAX_CONCURRENT_REQUESTS = 32;
     private static final List<String> SKIPPED_RESPONSE_HEADERS = List.of(
             "connection",
             "content-length",
@@ -26,6 +28,8 @@ public final class CacheDatabaseAdminServlet extends HttpServlet {
 
     private final CacheDatabaseAdminHttpServer adminHandler;
     private final String basePath;
+    private final java.util.concurrent.Semaphore concurrencyGate =
+            new java.util.concurrent.Semaphore(MAX_CONCURRENT_REQUESTS);
 
     CacheDatabaseAdminServlet(CacheDatabaseAdminHttpServer adminHandler, String basePath) {
         this.adminHandler = adminHandler;
@@ -34,35 +38,58 @@ public final class CacheDatabaseAdminServlet extends HttpServlet {
 
     @Override
     protected void service(HttpServletRequest request, HttpServletResponse response) throws IOException {
-        Map<String, List<String>> requestHeaders = extractRequestHeaders(request);
-        if (!adminHandler.isRequestAuthorized(requestHeaders)) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setHeader("WWW-Authenticate", adminHandler.authenticationChallenge());
+        if (!concurrencyGate.tryAcquire()) {
+            response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
             response.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-            response.getWriter().write("Unauthorized");
+            response.getWriter().write("Admin endpoint saturated");
             return;
         }
-        if (isBasePathRequest(request)) {
-            response.sendRedirect(request.getContextPath() + basePath + "/dashboard");
-            return;
-        }
-        URI targetUri = resolveTargetUri(request);
-        byte[] requestBody = readBoundedRequestBody(request, response);
-        if (requestBody == null) {
-            return;
-        }
-        AdminHttpResponse adminResponse = adminHandler.dispatch(request.getMethod(), targetUri, requestBody, requestHeaders);
-        response.setStatus(adminResponse.statusCode());
-        copyResponseHeaders(request, response, adminResponse.headers());
-        byte[] body = adminResponse.body();
-        if (body.length > 0) {
-            response.getOutputStream().write(body);
+        try {
+            Map<String, List<String>> requestHeaders = extractRequestHeaders(request);
+            if (!adminHandler.isRequestAuthorized(requestHeaders)) {
+                response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                response.setHeader("WWW-Authenticate", adminHandler.authenticationChallenge());
+                response.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+                response.getWriter().write("Unauthorized");
+                return;
+            }
+            if (isBasePathRequest(request)) {
+                response.sendRedirect(request.getContextPath() + basePath + "/dashboard");
+                return;
+            }
+            URI targetUri = resolveTargetUri(request);
+            byte[] requestBody = readBoundedRequestBody(request, response);
+            if (requestBody == null) {
+                return;
+            }
+            AdminHttpResponse adminResponse =
+                    adminHandler.dispatchAuthorized(request.getMethod(), targetUri, requestBody, requestHeaders);
+            response.setStatus(adminResponse.statusCode());
+            copyResponseHeaders(request, response, adminResponse.headers());
+            byte[] body = adminResponse.body();
+            if (body.length > 0) {
+                response.getOutputStream().write(body);
+            }
+        } finally {
+            concurrencyGate.release();
         }
     }
 
     private byte[] readBoundedRequestBody(HttpServletRequest request, HttpServletResponse response) throws IOException {
         int maxBytes = adminHandler.maxRequestBodyBytes();
         long declaredLength = request.getContentLengthLong();
+        if (declaredLength == 0L) {
+            return EMPTY_BODY;
+        }
+        if (declaredLength < 0L) {
+            String method = request.getMethod();
+            if ("GET".equalsIgnoreCase(method)
+                    || "HEAD".equalsIgnoreCase(method)
+                    || "OPTIONS".equalsIgnoreCase(method)
+                    || "DELETE".equalsIgnoreCase(method)) {
+                return EMPTY_BODY;
+            }
+        }
         if (declaredLength > maxBytes) {
             response.sendError(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "Admin request body is too large");
             return null;

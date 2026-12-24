@@ -99,6 +99,7 @@ return 1
     private final Clock clock;
     private final Map<String, Job> jobs = new LinkedHashMap<>();
     private volatile ScheduledExecutorService scheduler;
+    private volatile ScheduledExecutorService dirtyScheduler;
     private volatile ScheduledExecutorService heartbeat;
     private final List<ScheduledFuture<?>> schedules = new ArrayList<>();
     private volatile boolean running;
@@ -171,6 +172,7 @@ return 1
             if (current >= job.settings.batchRows()) { job.forceFull.set(true); return; }
         } while (!job.queuedRoots.compareAndSet(current, current + 1));
         if (!job.changedRoots.add(id)) job.queuedRoots.decrementAndGet();
+        else job.resetDirtyBackoff();
     }
 
     private void dirtyTick(Job job) {
@@ -182,6 +184,7 @@ return 1
                 if (job.changedRoots.remove(id)) { job.queuedRoots.decrementAndGet(); roots.add(id); }
             }
             if (!roots.isEmpty()) {
+                job.resetDirtyBackoff();
                 try { markDirty(job.plan.name(), roots); }
                 catch (RuntimeException capacityOrRedisFailure) {
                     job.forceFull.set(true);
@@ -191,6 +194,7 @@ return 1
             boolean automatic = !job.settings.dirtyFlushInterval().isZero() || job.settings.dirtyFlushThreshold() > 0;
             if (!automatic || job.busy.get()) return;
             if (job.forceFull.getAndSet(false)) {
+                job.resetDirtyBackoff();
                 var result = refresh(job.plan.name(), true);
                 if (!"COMPLETED".equals(result.status())) job.forceFull.set(true);
                 return;
@@ -198,9 +202,14 @@ return 1
             long now = clock.millis();
             boolean interval = !job.settings.dirtyFlushInterval().isZero()
                     && now - job.lastDirtyFlushMillis >= job.settings.dirtyFlushInterval().toMillis();
-            boolean threshold = job.settings.dirtyFlushThreshold() > 0
+            if (!interval && roots.isEmpty() && now < job.nextDirtyPollAtMillis) {
+                return;
+            }
+            boolean threshold = !interval
+                    && job.settings.dirtyFlushThreshold() > 0
                     && job.dirtyRoots(redis).pendingCount() >= job.settings.dirtyFlushThreshold();
             if (interval || threshold) {
+                job.resetDirtyBackoff();
                 try {
                     flushDirty(job.plan.name());
                     job.lastDirtyFlushMillis = now;
@@ -212,6 +221,13 @@ return 1
                     }
                     throw contention;
                 }
+            } else if (roots.isEmpty()) {
+                long capMillis = !job.settings.dirtyFlushInterval().isZero()
+                        ? Math.min(2_000L, Math.max(250L, job.settings.dirtyFlushInterval().toMillis()))
+                        : 2_000L;
+                long backoff = Math.min(capMillis, Math.max(250L, job.dirtyIdleBackoffMillis));
+                job.nextDirtyPollAtMillis = now + backoff;
+                job.dirtyIdleBackoffMillis = Math.min(capMillis, backoff << 1);
             }
         } catch (RuntimeException failure) {
             job.forceFull.set(true);
@@ -538,6 +554,15 @@ return 1
                 if (spool.bytes() > job.settings.batchTargetSize().toBytes())
                     throw new IllegalStateException(
                             "Partial refresh exceeds atomic batch byte budget");
+                Set<String> deltaAvailable = Set.of();
+                if (job.plan.contentReuse() && !spool.entries().isEmpty()) {
+                    int sep = expectedActive.indexOf(':');
+                    String activeGen = sep > 0 ? expectedActive.substring(0, sep) : expectedActive;
+                    deltaAvailable = availableContentFromActiveDigests(job, activeGen, spool.entries());
+                    if (deltaAvailable == null) {
+                        deltaAvailable = availableContent(job, spool.entries());
+                    }
+                }
                 var delta =
                         SnapshotDelta.batch(
                                 job.prefix,
@@ -549,7 +574,7 @@ return 1
                                 rootIds,
                                 spool,
                                 check,
-                                availableContent(job, spool.entries()));
+                                deltaAvailable);
                 check.run();
                 Object applied = redis.eval(SnapshotDelta.APPLY, delta.keys(), delta.arguments());
                 if (Long.valueOf(-1L).equals(applied)) {
@@ -879,7 +904,9 @@ return 1
     public int markDirty(String name, Collection<?> rootIds) {
         Job job = job(name);
         if (job.plan.rootScope() == null) throw new IllegalStateException("Dirty roots require an explicit root scope");
-        return job.dirtyRoots(redis).mark(rootIds);
+        int marked = job.dirtyRoots(redis).mark(rootIds);
+        job.resetDirtyBackoff();
+        return marked;
     }
 
     public Optional<SnapshotManifest> flushDirty(String name) {
@@ -903,6 +930,17 @@ return 1
                     thread.setDaemon(true);
                     return thread;
                 });
+            boolean hasDirtyJobs = jobs.values().stream().anyMatch(job -> job.settings.enabled()
+                    && (!job.plan.autoDirtyBindings().isEmpty()
+                            || !job.settings.dirtyFlushInterval().isZero()
+                            || job.settings.dirtyFlushThreshold() > 0));
+            if (hasDirtyJobs) {
+                dirtyScheduler = Executors.newSingleThreadScheduledExecutor(task -> {
+                    Thread thread = new Thread(task, "cachedb-snapshot-dirty");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+            }
             running = true;
             for (Job job : jobs.values())
                 if (job.settings.enabled()) {
@@ -922,7 +960,7 @@ return 1
                                     TimeUnit.MILLISECONDS));
                     if (!job.plan.autoDirtyBindings().isEmpty() || !job.settings.dirtyFlushInterval().isZero()
                             || job.settings.dirtyFlushThreshold() > 0)
-                        schedules.add(scheduler.scheduleWithFixedDelay(() -> dirtyTick(job), 250, 250, TimeUnit.MILLISECONDS));
+                        schedules.add(dirtyScheduler.scheduleWithFixedDelay(() -> dirtyTick(job), 250, 250, TimeUnit.MILLISECONDS));
                 }
         } finally {
             lifecycleLock.unlock();
@@ -961,6 +999,7 @@ return 1
                 }
             }
             for (var future : schedules) future.cancel(true);
+            if (dirtyScheduler != null) dirtyScheduler.shutdownNow();
             if (scheduler != null) scheduler.shutdownNow();
             if (heartbeat != null) heartbeat.shutdownNow();
         } finally {
@@ -975,6 +1014,12 @@ return 1
         final AtomicBoolean forceFull = new AtomicBoolean();
         final AtomicBoolean dirtyBusy = new AtomicBoolean();
         long lastDirtyFlushMillis;
+        volatile long nextDirtyPollAtMillis;
+        volatile long dirtyIdleBackoffMillis = 250L;
+        void resetDirtyBackoff() {
+            nextDirtyPollAtMillis = 0L;
+            dirtyIdleBackoffMillis = 250L;
+        }
         final SnapshotPlan<?, ?> plan;
         final SnapshotSettings settings;
         final String prefix;

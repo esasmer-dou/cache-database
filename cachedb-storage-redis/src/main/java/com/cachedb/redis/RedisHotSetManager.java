@@ -12,7 +12,21 @@ public final class RedisHotSetManager {
             local incoming=#ARGV-3
             if evict and (redis.call('ZCARD',KEYS[1])+incoming-limit) > 10000 then
               local added=0
-              for i=4,#ARGV do if not redis.call('ZSCORE',KEYS[1],ARGV[i]) then added=added+1 end end
+              local zmOk=true
+              for i=4,#ARGV,500 do
+                local last=math.min(i+499,#ARGV)
+                if zmOk then
+                  local scores=redis.pcall('ZMSCORE',KEYS[1],unpack(ARGV,i,last))
+                  if type(scores)=='table' then
+                    for j=1,#scores do if scores[j]==false then added=added+1 end end
+                  else
+                    zmOk=false
+                    for j=i,last do if not redis.call('ZSCORE',KEYS[1],ARGV[j]) then added=added+1 end end
+                  end
+                else
+                  for j=i,last do if not redis.call('ZSCORE',KEYS[1],ARGV[j]) then added=added+1 end end
+                end
+              end
               if (redis.call('ZCARD',KEYS[1])+added-limit) > 10000 then
                 return redis.error_reply('Hot-set eviction batch exceeds 10000 IDs')
               end

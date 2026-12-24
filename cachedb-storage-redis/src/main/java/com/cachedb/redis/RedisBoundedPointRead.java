@@ -37,6 +37,12 @@ final class RedisBoundedPointRead {
     static final byte[] SCRIPT_SHA = sha1Ascii(SCRIPT_BYTES);
     private static final byte[] ONE_BYTES = {'1'};
     private static final byte[] ZERO_BYTES = {'0'};
+    private static final long HARD_MAX_BYTES = 16L * 1024 * 1024;
+    private static final byte[] HARD_MAX_BYTES_ASCII = "16777216".getBytes(StandardCharsets.US_ASCII);
+
+    private static byte[] encodeBudgetBytes(long bytes) {
+        return bytes == HARD_MAX_BYTES ? HARD_MAX_BYTES_ASCII : RedisBinaryKeyPrefixes.encodeLongAscii(bytes);
+    }
 
     private static byte[] sha1Ascii(byte[] script) {
         try {
@@ -109,7 +115,7 @@ final class RedisBoundedPointRead {
         for (Group group : groups.values()) {
             long remaining = maxBytes - totalBytes;
             var arguments = new ArrayList<byte[]>(group.keys.size() + 1);
-            arguments.add(Long.toString(remaining).getBytes(StandardCharsets.US_ASCII));
+            arguments.add(encodeBudgetBytes(remaining));
             for (Position position : group.positions)
                 arguments.add(position.needTtl() ? ONE_BYTES : ZERO_BYTES);
             Object raw = fetch(client, group.keys, arguments);
@@ -139,7 +145,7 @@ final class RedisBoundedPointRead {
         int keyCount = count << 1;
         var keys = new ArrayList<byte[]>(keyCount);
         var arguments = new ArrayList<byte[]>(keyCount + 1);
-        arguments.add(Long.toString(maxBytes).getBytes(StandardCharsets.US_ASCII));
+        arguments.add(encodeBudgetBytes(maxBytes));
         for (int i = 0; i < count; i++) {
             KeyPair kp = requests.get(i);
             keys.add(RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(kp.entity()));
@@ -252,7 +258,7 @@ final class RedisBoundedPointRead {
                 Group group = groupList.get(gIdx);
                 long slotQuota = slotBytes[gIdx] + perSlotSlack + (gIdx == 0 ? remSlack : 0L);
                 var arguments = new ArrayList<byte[]>(group.keys.size() + 1);
-                arguments.add(Long.toString(slotQuota).getBytes(StandardCharsets.US_ASCII));
+                arguments.add(encodeBudgetBytes(slotQuota));
                 for (Position position : group.positions) {
                     arguments.add(position.needTtl() ? ONE_BYTES : ZERO_BYTES);
                 }

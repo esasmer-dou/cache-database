@@ -39,8 +39,14 @@ public final class CacheDatabaseEndpoint {
     @ReadOperation
     public Map<String, Object> snapshot() {
         var worker = cacheDatabase.workerSnapshot();
-        var projection = cacheDatabase.projectionRefreshSnapshot();
-        var guardrail = cacheDatabase.redisGuardrailSnapshot();
+        var projection = cacheDatabase.cachedProjectionRefreshSnapshot();
+        if (projection == null) {
+            projection = cacheDatabase.projectionRefreshSnapshot();
+        }
+        var guardrail = cacheDatabase.cachedRedisGuardrailSnapshot();
+        if (guardrail == null || guardrail.pressureLevel() == null) {
+            guardrail = cacheDatabase.redisGuardrailSnapshot();
+        }
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         result.put("capturedAt", Instant.now());
         result.put("instanceId", cacheDatabase.instanceId());

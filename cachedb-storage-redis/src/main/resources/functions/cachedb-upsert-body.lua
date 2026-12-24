@@ -145,8 +145,12 @@ local function cachedb_upsert_slice(keys, kOff, kc, args, aOff, ac, batchCtx)
     end
     local version = tonumber(versionText)
 
-    if operationType == 'PATCH' and kc >= 9 and keys[kOff + 9] ~= nil then
-        redis.call('SET', keys[kOff + 9], 'patch')
+    -- Hot PATCHes (cacheEntity == true) are reindexed immediately under withCompositeMutation
+    -- identically to UPSERT; only cold/evicting PATCHes on an existing cached key degrade indexes.
+    if operationType == 'PATCH' and (not cacheEntity) and kc >= 9 and keys[kOff + 9] ~= nil then
+        if redis.call('EXISTS', entityKey) == 1 then
+            redis.call('SET', keys[kOff + 9], 'patch')
+        end
     end
 
     if not generation and versionKeyTtl ~= nil and versionKeyTtl > 0 then

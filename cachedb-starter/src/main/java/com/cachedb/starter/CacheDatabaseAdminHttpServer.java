@@ -243,7 +243,33 @@ public final class CacheDatabaseAdminHttpServer implements AutoCloseable {
             );
         }
         InMemoryHttpExchange exchange = new InMemoryHttpExchange(method, requestUri, requestBody, requestHeaders);
-        handleDispatched(exchange);
+        handleDispatched(exchange, false);
+        return exchange.toResponse();
+    }
+
+    /**
+     * Dispatches a servlet-bridged admin request that has already passed {@link #isRequestAuthorized(Map)},
+     * avoiding duplicate header authorization scanning.
+     */
+    public AdminHttpResponse dispatchAuthorized(
+            String method,
+            URI requestUri,
+            byte[] requestBody,
+            Map<String, List<String>> requestHeaders
+    ) throws IOException {
+        if (requestBody != null && requestBody.length > config.maxRequestBodyBytes()) {
+            return new AdminHttpResponse(
+                    413,
+                    Map.of(
+                            "Content-Type", List.of("application/json; charset=utf-8"),
+                            "Cache-Control", List.of("no-store")
+                    ),
+                    ("{\"error\":\"Admin request body exceeds maxRequestBodyBytes="
+                            + config.maxRequestBodyBytes() + "\"}").getBytes(StandardCharsets.UTF_8)
+            );
+        }
+        InMemoryHttpExchange exchange = new InMemoryHttpExchange(method, requestUri, requestBody, requestHeaders);
+        handleDispatched(exchange, true);
         return exchange.toResponse();
     }
 
@@ -328,7 +354,11 @@ public final class CacheDatabaseAdminHttpServer implements AutoCloseable {
     }
 
     private void handleDispatched(HttpExchange exchange) throws IOException {
-        if (!isRequestAuthorized(exchange.getRequestHeaders())) {
+        handleDispatched(exchange, false);
+    }
+
+    private void handleDispatched(HttpExchange exchange, boolean preAuthorized) throws IOException {
+        if (!preAuthorized && !isRequestAuthorized(exchange.getRequestHeaders())) {
             sendUnauthorized(exchange);
             return;
         }

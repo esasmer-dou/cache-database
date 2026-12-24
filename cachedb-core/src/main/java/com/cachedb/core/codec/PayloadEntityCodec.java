@@ -36,6 +36,13 @@ public final class PayloadEntityCodec<T> implements EntityCodec<T> {
         return new PayloadEntityCodec<>(codec, metadata, threshold);
     }
 
+    public static EntityCodec<?> unwrap(EntityCodec<?> codec) {
+        while (codec instanceof PayloadEntityCodec<?> framed) {
+            codec = framed.delegate;
+        }
+        return codec;
+    }
+
     @Override
     public boolean binaryWireCodec() {
         return delegate.binaryWireCodec();

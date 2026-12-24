@@ -94,6 +94,21 @@ public final class JedisPooledOperations implements RedisClientOperations, Redis
         return fetchOrderedPayloads(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);
     }
 
+    @Override public java.util.Optional<java.util.List<String>> zrangeWithPayloads(String indexKey,
+            String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit, boolean emptyOnMissing) {
+        return fetchOrderedPayloads(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, emptyOnMissing);
+    }
+
+    @Override public Optional<List<OrderedPayload>> orderedPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, String degradedKey, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, degradedKey, reverse, offset, limit, includeTtl, false);
+    }
+
+    @Override public Optional<List<OrderedBinaryPayload>> orderedBinaryPayloadWindow(String indexKey,
+            String tombstonePrefix, String entityPrefix, String degradedKey, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return fetchOrderedBinaryPayloadWindow(indexKey, tombstonePrefix, entityPrefix, degradedKey, reverse, offset, limit, includeTtl);
+    }
+
     @Override public boolean supportsUnownedIndexCounts() { return true; }
 
     @Override public java.util.OptionalLong aggregateIndexCounts(int candidates,

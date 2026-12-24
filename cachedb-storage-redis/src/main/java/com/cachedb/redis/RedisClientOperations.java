@@ -596,6 +596,11 @@ public interface RedisClientOperations extends AutoCloseable {
         return Optional.empty();
     }
 
+    default Optional<List<String>> zrangeWithPayloads(String indexKey, String tombstonePrefix,
+            String entityPrefix, boolean reverse, int offset, int limit, boolean emptyOnMissing) {
+        return zrangeWithPayloads(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);
+    }
+
     record OrderedPayload(String payload, long ttlMillis) {}
 
     record OrderedBinaryPayload(byte[] payload, long ttlMillis) {}
@@ -612,36 +617,65 @@ public interface RedisClientOperations extends AutoCloseable {
         return orderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit);
     }
 
+    default Optional<List<OrderedPayload>> orderedPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, String degradedKey, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return orderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, includeTtl);
+    }
+
     default Optional<List<OrderedBinaryPayload>> orderedBinaryPayloadWindow(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
         return Optional.empty();
     }
 
+    default Optional<List<OrderedBinaryPayload>> orderedBinaryPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, String degradedKey, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return orderedBinaryPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, includeTtl);
+    }
+
     default Optional<List<String>> fetchOrderedPayloads(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit) {
-        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, false)
+        return fetchOrderedPayloads(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, false);
+    }
+
+    default Optional<List<String>> fetchOrderedPayloads(String indexKey, String tombstonePrefix,
+            String entityPrefix, boolean reverse, int offset, int limit, boolean emptyOnMissing) {
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, null, reverse, offset, limit, false, emptyOnMissing)
                 .map(values -> values.stream().map(OrderedPayload::payload).toList());
     }
 
     default Optional<List<OrderedPayload>> fetchOrderedPayloadWindow(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit) {
-        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, reverse, offset, limit, true);
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, null, reverse, offset, limit, true, false);
     }
 
     default Optional<List<OrderedPayload>> fetchOrderedPayloadWindow(String indexKey, String tombstonePrefix,
             String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return fetchOrderedPayloadWindow(indexKey, tombstonePrefix, entityPrefix, null, reverse, offset, limit, includeTtl, false);
+    }
+
+    default Optional<List<OrderedPayload>> fetchOrderedPayloadWindow(String indexKey, String tombstonePrefix,
+            String entityPrefix, String degradedKey, boolean reverse, int offset, int limit,
+            boolean includeTtl, boolean emptyOnMissing) {
         if (offset < 0 || offset > 10_000 || limit < 1 || limit > 1000) return Optional.empty();
+        List<String> keys;
+        if (degradedKey != null) {
+            keys = List.of(indexKey, tombstonePrefix, entityPrefix, degradedKey);
+        } else {
+            keys = List.of(indexKey, tombstonePrefix, entityPrefix);
+        }
         if (clustered()) {
             int start = entityPrefix.indexOf('{'), end = entityPrefix.indexOf('}', start + 1);
             if (start < 0 || end <= start + 1) return Optional.empty();
             String tag = entityPrefix.substring(start, end + 1);
-            if (!indexKey.contains(tag) || !tombstonePrefix.contains(tag)) return Optional.empty();
-            try { requireSameSlot(List.of(indexKey, tombstonePrefix, entityPrefix)); }
+            if (!indexKey.contains(tag) || !tombstonePrefix.contains(tag)
+                    || (degradedKey != null && !degradedKey.contains(tag))) return Optional.empty();
+            try { requireSameSlot(keys); }
             catch (IllegalArgumentException crossSlot) { return Optional.empty(); }
         }
         Object raw = eval(RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW,
-                List.of(indexKey, tombstonePrefix, entityPrefix),
-                List.of(String.valueOf(offset), String.valueOf(limit), reverse ? "1" : "0", includeTtl ? "1" : "0"));
+                keys,
+                List.of(String.valueOf(offset), String.valueOf(limit), reverse ? "1" : "0",
+                        includeTtl ? "1" : "0", emptyOnMissing ? "1" : "0"));
         if (raw == null || Boolean.FALSE.equals(raw)) return Optional.empty();
         if (!(raw instanceof List<?> values)) throw new IllegalStateException("Invalid ordered payload response");
         var result = new ArrayList<OrderedPayload>(values.size());
@@ -655,6 +689,11 @@ public interface RedisClientOperations extends AutoCloseable {
 
     default Optional<List<OrderedBinaryPayload>> fetchOrderedBinaryPayloadWindow(String indexKey,
             String tombstonePrefix, String entityPrefix, boolean reverse, int offset, int limit, boolean includeTtl) {
+        return fetchOrderedBinaryPayloadWindow(indexKey, tombstonePrefix, entityPrefix, null, reverse, offset, limit, includeTtl);
+    }
+
+    default Optional<List<OrderedBinaryPayload>> fetchOrderedBinaryPayloadWindow(String indexKey,
+            String tombstonePrefix, String entityPrefix, String degradedKey, boolean reverse, int offset, int limit, boolean includeTtl) {
         if (!supportsBinaryTransport() || offset < 0 || offset > 10_000 || limit < 1 || limit > 1000) {
             return Optional.empty();
         }
@@ -662,21 +701,32 @@ public interface RedisClientOperations extends AutoCloseable {
             int start = entityPrefix.indexOf('{'), end = entityPrefix.indexOf('}', start + 1);
             if (start < 0 || end <= start + 1) return Optional.empty();
             String tag = entityPrefix.substring(start, end + 1);
-            if (!indexKey.contains(tag) || !tombstonePrefix.contains(tag)) return Optional.empty();
-            try { requireSameSlot(List.of(indexKey, tombstonePrefix, entityPrefix)); }
+            if (!indexKey.contains(tag) || !tombstonePrefix.contains(tag)
+                    || (degradedKey != null && !degradedKey.contains(tag))) return Optional.empty();
+            List<String> slotCheck = degradedKey != null
+                    ? List.of(indexKey, tombstonePrefix, entityPrefix, degradedKey)
+                    : List.of(indexKey, tombstonePrefix, entityPrefix);
+            try { requireSameSlot(slotCheck); }
             catch (IllegalArgumentException crossSlot) { return Optional.empty(); }
         }
         byte[] one = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("1");
         byte[] zero = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8("0");
-        List<byte[]> bKeys = List.of(
-                RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(indexKey),
-                RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstonePrefix),
-                RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(entityPrefix));
+        List<byte[]> bKeys = degradedKey != null
+                ? List.of(
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(indexKey),
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstonePrefix),
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(entityPrefix),
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(degradedKey))
+                : List.of(
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(indexKey),
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(tombstonePrefix),
+                        RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(entityPrefix));
         List<byte[]> bArgs = List.of(
                 RedisBinaryKeyPrefixes.encodeLongAscii(offset),
                 RedisBinaryKeyPrefixes.encodeLongAscii(limit),
                 reverse ? one : zero,
-                includeTtl ? one : zero);
+                includeTtl ? one : zero,
+                zero);
         Object raw;
         try {
             if (RedisScriptCache.supportsEvalsha(commands())) {
@@ -1047,8 +1097,9 @@ final class RedisFacetIndexScripts {
             """;
 
     static final String ORDERED_PAYLOAD_WINDOW = """
+            if #KEYS>=4 and redis.call('EXISTS',KEYS[4])~=0 then return false end
             local kind=redis.call('TYPE',KEYS[1]).ok
-            if kind=='none' then return false end
+            if kind=='none' then return ARGV[5]=='1' and {} or false end
             if kind~='zset' and kind~='list' then return redis.error_reply('Invalid ordered index type') end
             local offset=tonumber(ARGV[1]); local limit=tonumber(ARGV[2]); local includeTtl=ARGV[4]~='0'
             local result={}; local bytes=0

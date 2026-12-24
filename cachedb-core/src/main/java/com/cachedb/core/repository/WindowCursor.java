@@ -159,6 +159,133 @@ public final class WindowCursor {
         return encodeRawPayload(sb.toString());
     }
 
+    /** Zero-Map ordered encoder aligned directly to {@code sorts}. */
+    public static String encodeOrderedWithFingerprint(
+            java.util.List<com.reactor.cachedb.core.query.QuerySort> sorts,
+            Object[] values,
+            String contractFingerprint) {
+        if (sorts == null || values == null || sorts.isEmpty() || sorts.size() != values.length
+                || sorts.size() > MAX_SORT_VALUES) {
+            throw new IllegalArgumentException("cursor must contain 1.." + MAX_SORT_VALUES + " sort values");
+        }
+        if (contractFingerprint == null || contractFingerprint.isBlank()) {
+            throw new IllegalArgumentException("cursor contract fingerprint must not be blank");
+        }
+        StringBuilder sb = new StringBuilder(96 + sorts.size() * 28);
+        LengthPrefixedPayloadCodec.appendField(sb, VERSION_PREFIX, CONTRACT_VERSION);
+        LengthPrefixedPayloadCodec.appendField(sb, CONTRACT_PREFIX, contractFingerprint);
+        for (int i = 0; i < sorts.size(); i++) {
+            String normalizedKey = requireKey(sorts.get(i).column());
+            if (VERSION_KEY.equals(normalizedKey) || CONTRACT_KEY.equals(normalizedKey)) {
+                throw new IllegalArgumentException("Cursor sort field uses a reserved CacheDB name: " + normalizedKey);
+            }
+            LengthPrefixedPayloadCodec.appendNamedField(sb, normalizedKey, encodeValue(values[i]));
+        }
+        return encodeRawPayload(sb.toString());
+    }
+
+    /** Zero-Map ordered decoder returning values aligned directly to {@code sorts}. */
+    public static Object[] decodeOrderedWithFingerprint(
+            String token,
+            String expectedFingerprint,
+            java.util.List<com.reactor.cachedb.core.query.QuerySort> sorts) {
+        if (expectedFingerprint == null || expectedFingerprint.isBlank()) {
+            throw new IllegalArgumentException("cursor contract fingerprint must not be blank");
+        }
+        if (token == null || token.isBlank() || token.length() > MAX_TOKEN_LENGTH) {
+            throw new IllegalArgumentException("cursor is blank or too large");
+        }
+        int sortCount = sorts.size();
+        try {
+            byte[] bytes = URL_DECODER.decode(token);
+            String payload = new String(bytes, StandardCharsets.UTF_8);
+            Object[] ordered = new Object[sortCount];
+            boolean[] filled = new boolean[sortCount];
+            int totalFields = 0;
+            String version = null;
+            String actualFingerprint = null;
+            boolean contractVerified = false;
+            java.util.ArrayList<String> deferredKeys = null;
+            java.util.ArrayList<String> deferredValues = null;
+            var cursor = LengthPrefixedPayloadCodec.cursor(payload);
+            while (cursor.next()) {
+                if (cursor.nameEquals(VERSION_KEY)) {
+                    version = cursor.value();
+                    if (!contractVerified && actualFingerprint != null) {
+                        verifyContract(CONTRACT_VERSION, version, expectedFingerprint, actualFingerprint);
+                        contractVerified = true;
+                    }
+                } else if (cursor.nameEquals(CONTRACT_KEY)) {
+                    actualFingerprint = cursor.value();
+                    if (!contractVerified && version != null) {
+                        verifyContract(CONTRACT_VERSION, version, expectedFingerprint, actualFingerprint);
+                        contractVerified = true;
+                    }
+                } else if (contractVerified) {
+                    String key = requireKey(cursor.name());
+                    Object decoded = decodeValue(cursor.value());
+                    totalFields++;
+                    if (totalFields > MAX_SORT_VALUES) {
+                        throw new IllegalArgumentException("cursor has an invalid number of values");
+                    }
+                    int idx = findSortIndex(sorts, key);
+                    if (idx >= 0) {
+                        ordered[idx] = decoded;
+                        filled[idx] = true;
+                    }
+                } else {
+                    if (deferredKeys == null) {
+                        deferredKeys = new java.util.ArrayList<>(4);
+                        deferredValues = new java.util.ArrayList<>(4);
+                    }
+                    deferredKeys.add(cursor.name());
+                    deferredValues.add(cursor.value());
+                }
+            }
+            verifyContract(CONTRACT_VERSION, version, expectedFingerprint, actualFingerprint);
+            if (deferredKeys != null) {
+                for (int i = 0; i < deferredKeys.size(); i++) {
+                    String key = requireKey(deferredKeys.get(i));
+                    Object decoded = decodeValue(deferredValues.get(i));
+                    totalFields++;
+                    if (totalFields > MAX_SORT_VALUES) {
+                        throw new IllegalArgumentException("cursor has an invalid number of values");
+                    }
+                    int idx = findSortIndex(sorts, key);
+                    if (idx >= 0) {
+                        ordered[idx] = decoded;
+                        filled[idx] = true;
+                    }
+                }
+            }
+            if (totalFields == 0) {
+                throw new IllegalArgumentException("cursor has an invalid number of values");
+            }
+            for (int i = 0; i < sortCount; i++) {
+                if (!filled[i]) {
+                    throw new IllegalArgumentException("Cursor does not contain stable sort column " + sorts.get(i).column());
+                }
+                if (ordered[i] == null) {
+                    throw new IllegalArgumentException("Null keyset values are not supported for sort column " + sorts.get(i).column());
+                }
+            }
+            return ordered;
+        } catch (CursorContractMismatchException failure) {
+            throw failure;
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException("Invalid CacheDB cursor", failure);
+        }
+    }
+
+    private static int findSortIndex(java.util.List<com.reactor.cachedb.core.query.QuerySort> sorts, String column) {
+        for (int i = 0, n = sorts.size(); i < n; i++) {
+            if (sorts.get(i).column().equals(column)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     public static Map<String, Object> decode(String token) {
         return decodePayload(token, null, false);
     }

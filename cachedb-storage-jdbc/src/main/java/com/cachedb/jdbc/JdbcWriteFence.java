@@ -285,6 +285,7 @@ public final class JdbcWriteFence {
         Map<String, Entry> identities = java.util.LinkedHashMap.newLinkedHashMap(opCount);
         Map<String, Entry> byKey = HashMap.newHashMap(opCount);
         MessageDigest digest = borrowSha256();
+        Entry[] opEntries = new Entry[opCount];
         for (int i = 0; i < opCount; i++) {
             QueuedWriteOperation operation = operations.get(i);
             if (operation.atomicBatch()) throw new SQLException("Flatten the atomic envelope before fencing", "CDB03");
@@ -297,6 +298,7 @@ public final class JdbcWriteFence {
                 if (collision != null && !collision.identity.equals(identity)) throw collision();
                 identities.put(identity, entry);
             }
+            opEntries[i] = entry;
             QueuedWriteOperation prior = entry.candidate;
             if (prior == null || operation.version() > prior.version()
                     || operation.version() == prior.version() && operation.type() == OperationType.DELETE && prior.type() != OperationType.DELETE)
@@ -327,21 +329,50 @@ public final class JdbcWriteFence {
                     claimOracleJsonTable(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, uniqueCount)));
                 return collectChangedCandidates(identities);
             }
+        } else if (allDistinctIdentities && uniqueCount >= 1) {
+            // 1-RTT warm-fence PATCH/mixed fast path across Postgres, MSSQL, and Oracle:
+            // eliminates PG 2x MVCC UPDATEs and Oracle/MSSQL 3-4 RTT fallback on steady-state warm PATCHes.
+            ArrayList<Entry> coldPatches = null;
+            boolean usedMixedFast = false;
+            if (provider == Provider.POSTGRES && JdbcWriteBehindSupport.isRealPostgres(connection)) {
+                usedMixedFast = true;
+                for (int start = 0; start < uniqueCount; start += KEY_BATCH_SIZE) {
+                    coldPatches = claimPostgresMixed(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, uniqueCount)), coldPatches);
+                }
+            } else if (provider == Provider.MSSQL && JdbcWriteBehindSupport.isRealSqlServer(connection)) {
+                usedMixedFast = true;
+                for (int start = 0; start < uniqueCount; start += KEY_BATCH_SIZE) {
+                    coldPatches = claimMssqlMixedOpenJson(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, uniqueCount)), coldPatches);
+                }
+            } else if (provider == Provider.ORACLE && JdbcWriteBehindSupport.isRealOracle(connection)) {
+                usedMixedFast = true;
+                for (int start = 0; start < uniqueCount; start += KEY_BATCH_SIZE) {
+                    coldPatches = claimOracleMixedJsonTable(connection, sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, uniqueCount)), coldPatches);
+                }
+            }
+            if (usedMixedFast) {
+                if (coldPatches != null && !coldPatches.isEmpty()) {
+                    resolveColdPatchSubset(connection, coldPatches);
+                }
+                return collectChangedCandidates(identities);
+            }
         }
-        // Fallback path (PATCH or multi-version non-coalesced batch): lazily map operations -> Entry.
+        // Fallback path (multi-version or H2/non-native driver): reuse already-computed Entry references.
         Map<QueuedWriteOperation, Entry> operationEntries = new java.util.IdentityHashMap<>(opCount);
         for (int i = 0; i < opCount; i++) {
-            QueuedWriteOperation op = operations.get(i);
-            operationEntries.put(op, identities.get(identity(connection, op)));
+            operationEntries.put(operations.get(i), opEntries[i]);
         }
         boolean fusedMssqlSeedLock = provider == Provider.MSSQL && JdbcWriteBehindSupport.isRealSqlServer(connection);
         boolean fusedPostgresSeedLock = provider == Provider.POSTGRES && JdbcWriteBehindSupport.isRealPostgres(connection);
+        boolean fusedOracleSeedLock = provider == Provider.ORACLE && JdbcWriteBehindSupport.isRealOracle(connection);
         for (int start = 0; start < uniqueCount; start += KEY_BATCH_SIZE) {
             List<Entry> chunk = sorted.subList(start, Math.min(start + KEY_BATCH_SIZE, uniqueCount));
             if (fusedMssqlSeedLock && chunk.size() > 1) {
                 seedAndLockMssqlOpenJson(connection, chunk);
             } else if (fusedPostgresSeedLock && chunk.size() > 1) {
                 seedAndLockPostgresUnnest(connection, chunk);
+            } else if (fusedOracleSeedLock && chunk.size() > 1) {
+                seedAndLockOracleJsonTable(connection, chunk);
             } else {
                 seed(connection, chunk);
                 lock(connection, chunk);
@@ -743,17 +774,108 @@ public final class JdbcWriteFence {
                     + "ELSE 'X' END, '' ORDER BY inp.o) "
                     + "FROM inp LEFT JOIN upserted u ON u.fence_key = inp.k";
 
+    /**
+     * 1-RTT PostgreSQL warm-fence PATCH/mixed claim (distinct identities):
+     * - Non-PATCH rows (p=0): standard UPSERT/DELETE INSERT ON CONFLICT claim.
+     * - Warm PATCH rows (p=1, existing row with entity_version IS NOT NULL): validates identity, !deleted,
+     *   v > cur_v, and minPredecessor <= cur_v in-place with ONE single UPDATE (zero double-MVCC write!).
+     * - Cold PATCH rows (not in fence or entity_version IS NULL): returned as 'C' without mutating so caller
+     *   resolves only cold rows via preloadPatchBaselines.
+     */
+    static final String CLAIM_POSTGRES_MIXED_UNNEST_SQL =
+            "WITH inp AS ("
+                    + "SELECT ord AS o, CAST(k AS CHAR(64)) AS k, i, v, d, p, mp "
+                    + "FROM UNNEST(?::text[], ?::text[], ?::int8[], ?::int2[], ?::int2[], ?::int8[]) "
+                    + "WITH ORDINALITY AS u(k, i, v, d, p, mp, ord)"
+                    + "), upserted AS ("
+                    + "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) "
+                    + "SELECT k,i,v,d FROM inp WHERE p = 0 ORDER BY k "
+                    + "ON CONFLICT (fence_key) DO UPDATE SET "
+                    + "entity_version = CASE WHEN " + TABLE + ".identity_value=EXCLUDED.identity_value "
+                    + "THEN EXCLUDED.entity_version ELSE " + TABLE + ".entity_version END, "
+                    + "deleted = CASE WHEN " + TABLE + ".identity_value=EXCLUDED.identity_value "
+                    + "THEN EXCLUDED.deleted ELSE " + TABLE + ".deleted END "
+                    + "WHERE NOT (" + TABLE + ".identity_value=EXCLUDED.identity_value) OR "
+                    + TABLE + ".entity_version IS NULL OR EXCLUDED.entity_version>" + TABLE + ".entity_version OR "
+                    + "(EXCLUDED.entity_version=" + TABLE + ".entity_version AND EXCLUDED.deleted>" + TABLE + ".deleted) "
+                    + "RETURNING fence_key,identity_value"
+                    + "), locked_patch AS ("
+                    + "SELECT t.fence_key, t.identity_value, t.entity_version, t.deleted "
+                    + "FROM " + TABLE + " t JOIN inp ON t.fence_key = inp.k AND inp.p = 1 "
+                    + "ORDER BY t.fence_key FOR UPDATE"
+                    + "), updated_patch AS ("
+                    + "UPDATE " + TABLE + " t SET entity_version = inp.v, deleted = 0 "
+                    + "FROM inp JOIN locked_patch lp ON lp.fence_key = inp.k "
+                    + "WHERE t.fence_key = inp.k AND inp.p = 1 AND lp.identity_value = inp.i "
+                    + "AND lp.entity_version IS NOT NULL AND lp.deleted = 0 "
+                    + "AND inp.v > lp.entity_version AND inp.mp <= lp.entity_version "
+                    + "RETURNING t.fence_key"
+                    + ") SELECT string_agg("
+                    + "CASE WHEN inp.p = 0 THEN "
+                    + "  CASE WHEN u.fence_key IS NULL THEN '0' WHEN u.identity_value = inp.i THEN '1' ELSE 'X' END "
+                    + "ELSE "
+                    + "  CASE WHEN lp.fence_key IS NULL THEN 'C' "
+                    + "       WHEN lp.identity_value <> inp.i THEN 'X' "
+                    + "       WHEN lp.entity_version IS NOT NULL AND inp.v <= lp.entity_version THEN '0' "
+                    + "       WHEN lp.deleted <> 0 THEN 'D' "
+                    + "       WHEN lp.entity_version IS NULL THEN 'C' "
+                    + "       WHEN inp.mp > lp.entity_version THEN 'G' "
+                    + "       WHEN up.fence_key IS NOT NULL THEN '1' "
+                    + "       ELSE '0' END "
+                    + "END, '' ORDER BY inp.o) "
+                    + "FROM inp "
+                    + "LEFT JOIN upserted u ON u.fence_key = inp.k "
+                    + "LEFT JOIN locked_patch lp ON lp.fence_key = inp.k "
+                    + "LEFT JOIN updated_patch up ON up.fence_key = inp.k";
+
+    /**
+     * Deterministic PK-ordered MSSQL 1-RTT claim: stages into a PK-ordered table variable before MERGE
+     * so concurrent writers always acquire RangeS-U/RangeX-X locks in ascending fence_key order.
+     */
     private static final String CLAIM_MSSQL_OPENJSON_SQL =
-            "MERGE " + TABLE + " WITH (HOLDLOCK) AS t "
-                    + "USING (SELECT o, k, i, v, d FROM OPENJSON(?) WITH ("
-                    + "o INT '$.o', k CHAR(64) '$.k', i NVARCHAR(MAX) '$.i', v BIGINT '$.v', d SMALLINT '$.d')) AS s "
-                    + "ON t.fence_key = s.k "
+            "DECLARE @s TABLE (k CHAR(64) NOT NULL PRIMARY KEY, o INT NOT NULL, i NVARCHAR(MAX) NOT NULL, v BIGINT NOT NULL, d SMALLINT NOT NULL); "
+                    + "INSERT INTO @s (k, o, i, v, d) "
+                    + "SELECT k, o, i, v, d FROM OPENJSON(?) WITH ("
+                    + "o INT '$.o', k CHAR(64) '$.k', i NVARCHAR(MAX) '$.i', v BIGINT '$.v', d SMALLINT '$.d'); "
+                    + "MERGE " + TABLE + " WITH (HOLDLOCK) AS t "
+                    + "USING @s AS s ON t.fence_key = s.k "
                     + "WHEN NOT MATCHED THEN INSERT (fence_key,identity_value,entity_version,deleted) VALUES (s.k,s.i,s.v,s.d) "
                     + "WHEN MATCHED AND (t.identity_value <> s.i OR t.entity_version IS NULL OR s.v > t.entity_version "
                     + "OR (s.v = t.entity_version AND s.d > t.deleted)) THEN UPDATE SET "
                     + "entity_version = CASE WHEN t.identity_value = s.i THEN s.v ELSE t.entity_version END, "
                     + "deleted = CASE WHEN t.identity_value = s.i THEN s.d ELSE t.deleted END "
                     + "OUTPUT s.o, CASE WHEN inserted.identity_value = s.i THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END;";
+
+    static final String CLAIM_MSSQL_MIXED_OPENJSON_SQL =
+            "DECLARE @s TABLE (k CHAR(64) NOT NULL PRIMARY KEY, o INT NOT NULL, i NVARCHAR(MAX) NOT NULL, "
+                    + "v BIGINT NOT NULL, d SMALLINT NOT NULL, p BIT NOT NULL, mp BIGINT NOT NULL); "
+                    + "DECLARE @out TABLE (o INT NOT NULL PRIMARY KEY, st CHAR(1) NOT NULL); "
+                    + "INSERT INTO @s (k, o, i, v, d, p, mp) "
+                    + "SELECT k, o, i, v, d, p, mp FROM OPENJSON(?) WITH ("
+                    + "o INT '$.o', k CHAR(64) '$.k', i NVARCHAR(MAX) '$.i', v BIGINT '$.v', "
+                    + "d SMALLINT '$.d', p BIT '$.p', mp BIGINT '$.mp'); "
+                    + "MERGE " + TABLE + " WITH (HOLDLOCK) AS t "
+                    + "USING (SELECT k, o, i, v, d FROM @s WHERE p = 0) AS s ON t.fence_key = s.k "
+                    + "WHEN NOT MATCHED THEN INSERT (fence_key,identity_value,entity_version,deleted) VALUES (s.k,s.i,s.v,s.d) "
+                    + "WHEN MATCHED AND (t.identity_value <> s.i OR t.entity_version IS NULL OR s.v > t.entity_version "
+                    + "OR (s.v = t.entity_version AND s.d > t.deleted)) THEN UPDATE SET "
+                    + "entity_version = CASE WHEN t.identity_value = s.i THEN s.v ELSE t.entity_version END, "
+                    + "deleted = CASE WHEN t.identity_value = s.i THEN s.d ELSE t.deleted END "
+                    + "OUTPUT s.o, CASE WHEN inserted.identity_value = s.i THEN '1' ELSE 'X' END INTO @out (o, st); "
+                    + "INSERT INTO @out (o, st) "
+                    + "SELECT s.o, "
+                    + "CASE WHEN t.fence_key IS NULL THEN 'C' "
+                    + "     WHEN t.identity_value <> s.i THEN 'X' "
+                    + "     WHEN t.entity_version IS NOT NULL AND s.v <= t.entity_version THEN '0' "
+                    + "     WHEN t.deleted <> 0 THEN 'D' "
+                    + "     WHEN t.entity_version IS NULL THEN 'C' "
+                    + "     WHEN s.mp > t.entity_version THEN 'G' "
+                    + "     ELSE '1' END "
+                    + "FROM @s s LEFT JOIN " + TABLE + " t WITH (UPDLOCK, HOLDLOCK) ON t.fence_key = s.k WHERE s.p = 1; "
+                    + "UPDATE t SET entity_version = s.v, deleted = 0 "
+                    + "FROM " + TABLE + " t INNER JOIN @s s ON t.fence_key = s.k "
+                    + "INNER JOIN @out r ON r.o = s.o WHERE s.p = 1 AND r.st = '1'; "
+                    + "SELECT o, st FROM @out ORDER BY o;";
 
     /**
      * True 1-RTT Oracle write-fence claim:
@@ -805,70 +927,155 @@ public final class JdbcWriteFence {
                     + "END;";
 
     /**
-     * Fast-path 1-RTT Oracle write-fence claim for standard identities (<= 4000 UTF-8 bytes):
-     * - Parses JSON identities as VARCHAR2(4000) (zero per-row temp CLOB allocations / DBMS_LOB.COMPARE).
-     * - Locks existing rows returning ROWID and applies all steady-state updates in one bulk FORALL by ROWID.
+     * Set-based 1-RTT Oracle write-fence claim for standard identities (<= 4000 UTF-8 bytes):
+     * - Executes ONE bulk SELECT ROWID... BULK COLLECT FOR UPDATE across all input keys (replacing N per-row SELECTs).
+     * - Matches identities & versions in PL/SQL memory using associative arrays indexed by fence_key.
+     * - Executes ONE FORALL UPDATE by ROWID and ONE FORALL INSERT SAVE EXCEPTIONS (handling concurrent DUP_VAL_ON_INDEX).
+     * Cuts PL/SQL<->SQL context switches from 2N (512 on 256 rows) down to 2-3 per chunk.
      */
     static final String CLAIM_ORACLE_JSON_TABLE_FAST_PLSQL =
             "DECLARE "
+                    + "l_json VARCHAR2(32767) := ?; "
                     + "TYPE t_rowid_tab IS TABLE OF ROWID INDEX BY PLS_INTEGER; "
+                    + "TYPE t_key_tab IS TABLE OF VARCHAR2(64) INDEX BY PLS_INTEGER; "
+                    + "TYPE t_id_tab IS TABLE OF VARCHAR2(4000) INDEX BY PLS_INTEGER; "
                     + "TYPE t_num_tab IS TABLE OF NUMBER(19) INDEX BY PLS_INTEGER; "
                     + "TYPE t_del_tab IS TABLE OF NUMBER(5) INDEX BY PLS_INTEGER; "
-                    + "l_rowids t_rowid_tab; "
-                    + "l_vers t_num_tab; "
-                    + "l_dels t_del_tab; "
-                    + "l_upd_cnt PLS_INTEGER := 0; "
-                    + "l_rowid ROWID; "
-                    + "l_cur_i VARCHAR2(4000); "
-                    + "l_cur_v NUMBER(19); "
-                    + "l_cur_d NUMBER(5); "
+                    + "TYPE t_idx_map IS TABLE OF PLS_INTEGER INDEX BY VARCHAR2(64); "
+                    + "l_ex_rowids t_rowid_tab; l_ex_keys t_key_tab; l_ex_ids t_id_tab; l_ex_vers t_num_tab; l_ex_dels t_del_tab; "
+                    + "l_ex_map t_idx_map; "
+                    + "l_in_keys t_key_tab; l_in_ids t_id_tab; l_in_vers t_num_tab; l_in_dels t_del_tab; "
+                    + "l_upd_rowids t_rowid_tab; l_upd_vers t_num_tab; l_upd_dels t_del_tab; l_upd_cnt PLS_INTEGER := 0; "
+                    + "l_ins_keys t_key_tab; l_ins_ids t_id_tab; l_ins_vers t_num_tab; l_ins_dels t_del_tab; l_ins_pos t_del_tab; l_ins_cnt PLS_INTEGER := 0; "
+                    + "TYPE t_char_tab IS TABLE OF CHAR(1) INDEX BY PLS_INTEGER; l_status t_char_tab; "
                     + "l_bits VARCHAR2(4000) := ''; "
+                    + "l_rowid ROWID; l_cur_i VARCHAR2(4000); l_cur_v NUMBER(19); l_cur_d NUMBER(5); "
+                    + "e_dml_errors EXCEPTION; PRAGMA EXCEPTION_INIT(e_dml_errors, -24381); "
                     + "BEGIN "
-                    + "FOR r IN (SELECT idx, k, i, v, d FROM JSON_TABLE(?, '$[*]' COLUMNS ("
-                    + "idx FOR ORDINALITY, k VARCHAR2(64) PATH '$.k', i VARCHAR2(4000) PATH '$.i', v NUMBER(19) PATH '$.v', d NUMBER(5) PATH '$.d')) ORDER BY idx) LOOP "
+                    + "SELECT k, i, v, d BULK COLLECT INTO l_in_keys, l_in_ids, l_in_vers, l_in_dels "
+                    + "FROM JSON_TABLE(l_json, '$[*]' COLUMNS ("
+                    + "idx FOR ORDINALITY, k VARCHAR2(64) PATH '$.k', i VARCHAR2(4000) PATH '$.i', v NUMBER(19) PATH '$.v', d NUMBER(5) PATH '$.d')) ORDER BY idx; "
                     + "BEGIN "
-                    + "SELECT ROWID, identity_value, entity_version, deleted INTO l_rowid, l_cur_i, l_cur_v, l_cur_d "
-                    + "FROM " + TABLE + " WHERE fence_key=r.k FOR UPDATE; "
-                    + "IF l_cur_i <> r.i THEN "
-                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
+                    + "SELECT ROWID, fence_key, identity_value, entity_version, deleted "
+                    + "BULK COLLECT INTO l_ex_rowids, l_ex_keys, l_ex_ids, l_ex_vers, l_ex_dels "
+                    + "FROM " + TABLE + " WHERE fence_key IN (SELECT k FROM JSON_TABLE(l_json, '$[*]' COLUMNS (k VARCHAR2(64) PATH '$.k'))) "
+                    + "ORDER BY fence_key FOR UPDATE; "
+                    + "EXCEPTION WHEN VALUE_ERROR THEN RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); END; "
+                    + "FOR j IN 1 .. l_ex_keys.COUNT LOOP l_ex_map(l_ex_keys(j)) := j; END LOOP; "
+                    + "FOR idx IN 1 .. l_in_keys.COUNT LOOP "
+                    + "IF l_ex_map.EXISTS(l_in_keys(idx)) THEN "
+                    + "DECLARE p PLS_INTEGER := l_ex_map(l_in_keys(idx)); BEGIN "
+                    + "IF l_ex_ids(p) <> l_in_ids(idx) THEN RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); END IF; "
+                    + "IF l_ex_vers(p) IS NULL OR l_in_vers(idx) > l_ex_vers(p) OR (l_in_vers(idx) = l_ex_vers(p) AND l_in_dels(idx) > l_ex_dels(p)) THEN "
+                    + "l_upd_cnt := l_upd_cnt + 1; l_upd_rowids(l_upd_cnt) := l_ex_rowids(p); l_upd_vers(l_upd_cnt) := l_in_vers(idx); l_upd_dels(l_upd_cnt) := l_in_dels(idx); "
+                    + "l_status(idx) := '1'; ELSE l_status(idx) := '0'; END IF; "
+                    + "END; ELSE "
+                    + "l_ins_cnt := l_ins_cnt + 1; l_ins_keys(l_ins_cnt) := l_in_keys(idx); l_ins_ids(l_ins_cnt) := l_in_ids(idx); "
+                    + "l_ins_vers(l_ins_cnt) := l_in_vers(idx); l_ins_dels(l_ins_cnt) := l_in_dels(idx); l_ins_pos(l_ins_cnt) := idx; "
+                    + "l_status(idx) := '1'; "
                     + "END IF; "
-                    + "IF l_cur_v IS NULL OR r.v > l_cur_v OR (r.v = l_cur_v AND r.d > l_cur_d) THEN "
-                    + "l_upd_cnt := l_upd_cnt + 1; l_rowids(l_upd_cnt) := l_rowid; l_vers(l_upd_cnt) := r.v; l_dels(l_upd_cnt) := r.d; "
-                    + "l_bits := l_bits || '1'; "
-                    + "ELSE "
-                    + "l_bits := l_bits || '0'; "
-                    + "END IF; "
-                    + "EXCEPTION WHEN VALUE_ERROR THEN "
-                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
-                    + "WHEN NO_DATA_FOUND THEN "
-                    + "BEGIN "
-                    + "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) VALUES (r.k,r.i,r.v,r.d); "
-                    + "l_bits := l_bits || '1'; "
-                    + "EXCEPTION WHEN DUP_VAL_ON_INDEX THEN "
-                    + "BEGIN "
-                    + "SELECT ROWID, identity_value, entity_version, deleted INTO l_rowid, l_cur_i, l_cur_v, l_cur_d "
-                    + "FROM " + TABLE + " WHERE fence_key=r.k FOR UPDATE; "
-                    + "EXCEPTION WHEN VALUE_ERROR THEN "
-                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
-                    + "END; "
-                    + "IF l_cur_i <> r.i THEN "
-                    + "RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); "
-                    + "END IF; "
-                    + "IF l_cur_v IS NULL OR r.v > l_cur_v OR (r.v = l_cur_v AND r.d > l_cur_d) THEN "
-                    + "l_upd_cnt := l_upd_cnt + 1; l_rowids(l_upd_cnt) := l_rowid; l_vers(l_upd_cnt) := r.v; l_dels(l_upd_cnt) := r.d; "
-                    + "l_bits := l_bits || '1'; "
-                    + "ELSE "
-                    + "l_bits := l_bits || '0'; "
-                    + "END IF; "
-                    + "END; "
-                    + "END; "
                     + "END LOOP; "
+                    + "IF l_ins_cnt > 0 THEN "
+                    + "BEGIN "
+                    + "FORALL j IN 1 .. l_ins_cnt SAVE EXCEPTIONS "
+                    + "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) VALUES (l_ins_keys(j),l_ins_ids(j),l_ins_vers(j),l_ins_dels(j)); "
+                    + "EXCEPTION WHEN e_dml_errors THEN "
+                    + "FOR e IN 1 .. SQL%BULK_EXCEPTIONS.COUNT LOOP "
+                    + "IF SQL%BULK_EXCEPTIONS(e).ERROR_CODE <> 1 THEN RAISE; END IF; "
+                    + "DECLARE j PLS_INTEGER := SQL%BULK_EXCEPTIONS(e).ERROR_INDEX; pos PLS_INTEGER := l_ins_pos(j); BEGIN "
+                    + "BEGIN SELECT ROWID, identity_value, entity_version, deleted INTO l_rowid, l_cur_i, l_cur_v, l_cur_d FROM " + TABLE + " WHERE fence_key=l_ins_keys(j) FOR UPDATE; "
+                    + "EXCEPTION WHEN VALUE_ERROR THEN RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); END; "
+                    + "IF l_cur_i <> l_ins_ids(j) THEN RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); END IF; "
+                    + "IF l_cur_v IS NULL OR l_ins_vers(j) > l_cur_v OR (l_ins_vers(j) = l_cur_v AND l_ins_dels(j) > l_cur_d) THEN "
+                    + "l_upd_cnt := l_upd_cnt + 1; l_upd_rowids(l_upd_cnt) := l_rowid; l_upd_vers(l_upd_cnt) := l_ins_vers(j); l_upd_dels(l_upd_cnt) := l_ins_dels(j); l_status(pos) := '1'; "
+                    + "ELSE l_status(pos) := '0'; END IF; "
+                    + "END; END LOOP; "
+                    + "END; END IF; "
                     + "IF l_upd_cnt > 0 THEN "
                     + "FORALL j IN 1 .. l_upd_cnt "
-                    + "UPDATE " + TABLE + " SET entity_version=l_vers(j), deleted=l_dels(j) WHERE ROWID=l_rowids(j); "
+                    + "UPDATE " + TABLE + " SET entity_version=l_upd_vers(j), deleted=l_upd_dels(j) WHERE ROWID=l_upd_rowids(j); "
                     + "END IF; "
+                    + "FOR idx IN 1 .. l_in_keys.COUNT LOOP l_bits := l_bits || l_status(idx); END LOOP; "
                     + "? := l_bits; "
                     + "END;";
+
+    static final String CLAIM_ORACLE_MIXED_JSON_TABLE_PLSQL =
+            "DECLARE "
+                    + "l_json VARCHAR2(32767) := ?; "
+                    + "TYPE t_rowid_tab IS TABLE OF ROWID INDEX BY PLS_INTEGER; "
+                    + "TYPE t_key_tab IS TABLE OF VARCHAR2(64) INDEX BY PLS_INTEGER; "
+                    + "TYPE t_id_tab IS TABLE OF VARCHAR2(4000) INDEX BY PLS_INTEGER; "
+                    + "TYPE t_num_tab IS TABLE OF NUMBER(19) INDEX BY PLS_INTEGER; "
+                    + "TYPE t_del_tab IS TABLE OF NUMBER(5) INDEX BY PLS_INTEGER; "
+                    + "TYPE t_idx_map IS TABLE OF PLS_INTEGER INDEX BY VARCHAR2(64); "
+                    + "l_ex_rowids t_rowid_tab; l_ex_keys t_key_tab; l_ex_ids t_id_tab; l_ex_vers t_num_tab; l_ex_dels t_del_tab; "
+                    + "l_ex_map t_idx_map; "
+                    + "l_in_keys t_key_tab; l_in_ids t_id_tab; l_in_vers t_num_tab; l_in_dels t_del_tab; l_in_p t_del_tab; l_in_mp t_num_tab; "
+                    + "l_upd_rowids t_rowid_tab; l_upd_vers t_num_tab; l_upd_dels t_del_tab; l_upd_cnt PLS_INTEGER := 0; "
+                    + "l_ins_keys t_key_tab; l_ins_ids t_id_tab; l_ins_vers t_num_tab; l_ins_dels t_del_tab; l_ins_pos t_del_tab; l_ins_cnt PLS_INTEGER := 0; "
+                    + "TYPE t_char_tab IS TABLE OF CHAR(1) INDEX BY PLS_INTEGER; l_status t_char_tab; "
+                    + "l_bits VARCHAR2(4000) := ''; "
+                    + "l_rowid ROWID; l_cur_i VARCHAR2(4000); l_cur_v NUMBER(19); l_cur_d NUMBER(5); "
+                    + "e_dml_errors EXCEPTION; PRAGMA EXCEPTION_INIT(e_dml_errors, -24381); "
+                    + "BEGIN "
+                    + "SELECT k, i, v, d, p, mp BULK COLLECT INTO l_in_keys, l_in_ids, l_in_vers, l_in_dels, l_in_p, l_in_mp "
+                    + "FROM JSON_TABLE(l_json, '$[*]' COLUMNS ("
+                    + "idx FOR ORDINALITY, k VARCHAR2(64) PATH '$.k', i VARCHAR2(4000) PATH '$.i', v NUMBER(19) PATH '$.v', "
+                    + "d NUMBER(5) PATH '$.d', p NUMBER(1) PATH '$.p', mp NUMBER(19) PATH '$.mp')) ORDER BY idx; "
+                    + "BEGIN "
+                    + "SELECT ROWID, fence_key, identity_value, entity_version, deleted "
+                    + "BULK COLLECT INTO l_ex_rowids, l_ex_keys, l_ex_ids, l_ex_vers, l_ex_dels "
+                    + "FROM " + TABLE + " WHERE fence_key IN (SELECT k FROM JSON_TABLE(l_json, '$[*]' COLUMNS (k VARCHAR2(64) PATH '$.k'))) "
+                    + "ORDER BY fence_key FOR UPDATE; "
+                    + "EXCEPTION WHEN VALUE_ERROR THEN RAISE_APPLICATION_ERROR(-20999, 'CACHEDB_FENCE_COLLISION'); END; "
+                    + "FOR j IN 1 .. l_ex_keys.COUNT LOOP l_ex_map(l_ex_keys(j)) := j; END LOOP; "
+                    + "FOR idx IN 1 .. l_in_keys.COUNT LOOP "
+                    + "IF l_in_p(idx) = 1 THEN "
+                    + "  IF NOT l_ex_map.EXISTS(l_in_keys(idx)) THEN l_status(idx) := 'C'; "
+                    + "  ELSE DECLARE p PLS_INTEGER := l_ex_map(l_in_keys(idx)); BEGIN "
+                    + "    IF l_ex_ids(p) <> l_in_ids(idx) THEN l_status(idx) := 'X'; "
+                    + "    ELSIF l_ex_vers(p) IS NOT NULL AND l_in_vers(idx) <= l_ex_vers(p) THEN l_status(idx) := '0'; "
+                    + "    ELSIF l_ex_dels(p) <> 0 THEN l_status(idx) := 'D'; "
+                    + "    ELSIF l_ex_vers(p) IS NULL THEN l_status(idx) := 'C'; "
+                    + "    ELSIF l_in_mp(idx) > l_ex_vers(p) THEN l_status(idx) := 'G'; "
+                    + "    ELSE l_upd_cnt := l_upd_cnt + 1; l_upd_rowids(l_upd_cnt) := l_ex_rowids(p); l_upd_vers(l_upd_cnt) := l_in_vers(idx); l_upd_dels(l_upd_cnt) := 0; l_status(idx) := '1'; END IF; "
+                    + "  END; END IF; "
+                    + "ELSIF l_ex_map.EXISTS(l_in_keys(idx)) THEN "
+                    + "  DECLARE p PLS_INTEGER := l_ex_map(l_in_keys(idx)); BEGIN "
+                    + "    IF l_ex_ids(p) <> l_in_ids(idx) THEN l_status(idx) := 'X'; "
+                    + "    ELSIF l_ex_vers(p) IS NULL OR l_in_vers(idx) > l_ex_vers(p) OR (l_in_vers(idx) = l_ex_vers(p) AND l_in_dels(idx) > l_ex_dels(p)) THEN "
+                    + "      l_upd_cnt := l_upd_cnt + 1; l_upd_rowids(l_upd_cnt) := l_ex_rowids(p); l_upd_vers(l_upd_cnt) := l_in_vers(idx); l_upd_dels(l_upd_cnt) := l_in_dels(idx); l_status(idx) := '1'; "
+                    + "    ELSE l_status(idx) := '0'; END IF; "
+                    + "  END; "
+                    + "ELSE "
+                    + "  l_ins_cnt := l_ins_cnt + 1; l_ins_keys(l_ins_cnt) := l_in_keys(idx); l_ins_ids(l_ins_cnt) := l_in_ids(idx); "
+                    + "  l_ins_vers(l_ins_cnt) := l_in_vers(idx); l_ins_dels(l_ins_cnt) := l_in_dels(idx); l_ins_pos(l_ins_cnt) := idx; l_status(idx) := '1'; "
+                    + "END IF; "
+                    + "END LOOP; "
+                    + "IF l_ins_cnt > 0 THEN "
+                    + "BEGIN FORALL j IN 1 .. l_ins_cnt SAVE EXCEPTIONS "
+                    + "INSERT INTO " + TABLE + " (fence_key,identity_value,entity_version,deleted) VALUES (l_ins_keys(j),l_ins_ids(j),l_ins_vers(j),l_ins_dels(j)); "
+                    + "EXCEPTION WHEN e_dml_errors THEN FOR e IN 1 .. SQL%BULK_EXCEPTIONS.COUNT LOOP "
+                    + "IF SQL%BULK_EXCEPTIONS(e).ERROR_CODE <> 1 THEN RAISE; END IF; "
+                    + "DECLARE j PLS_INTEGER := SQL%BULK_EXCEPTIONS(e).ERROR_INDEX; pos PLS_INTEGER := l_ins_pos(j); BEGIN "
+                    + "SELECT ROWID, identity_value, entity_version, deleted INTO l_rowid, l_cur_i, l_cur_v, l_cur_d FROM " + TABLE + " WHERE fence_key=l_ins_keys(j) FOR UPDATE; "
+                    + "IF l_cur_i <> l_ins_ids(j) THEN l_status(pos) := 'X'; "
+                    + "ELSIF l_cur_v IS NULL OR l_ins_vers(j) > l_cur_v OR (l_ins_vers(j) = l_cur_v AND l_ins_dels(j) > l_cur_d) THEN "
+                    + "l_upd_cnt := l_upd_cnt + 1; l_upd_rowids(l_upd_cnt) := l_rowid; l_upd_vers(l_upd_cnt) := l_ins_vers(j); l_upd_dels(l_upd_cnt) := l_ins_dels(j); l_status(pos) := '1'; "
+                    + "ELSE l_status(pos) := '0'; END IF; END; END LOOP; END; END IF; "
+                    + "IF l_upd_cnt > 0 THEN FORALL j IN 1 .. l_upd_cnt UPDATE " + TABLE + " SET entity_version=l_upd_vers(j), deleted=l_upd_dels(j) WHERE ROWID=l_upd_rowids(j); END IF; "
+                    + "FOR idx IN 1 .. l_in_keys.COUNT LOOP l_bits := l_bits || l_status(idx); END LOOP; "
+                    + "? := l_bits; END;";
+
+    static final String SEED_AND_LOCK_ORACLE_JSON_TABLE_PLSQL =
+            "DECLARE l_json VARCHAR2(32767) := ?; BEGIN "
+                    + "MERGE INTO " + TABLE + " t "
+                    + "USING (SELECT k, i FROM JSON_TABLE(l_json, '$[*]' COLUMNS (k VARCHAR2(64) PATH '$.k', i VARCHAR2(4000) PATH '$.i'))) s "
+                    + "ON (t.fence_key = s.k) "
+                    + "WHEN NOT MATCHED THEN INSERT (fence_key,identity_value,entity_version,deleted) VALUES (s.k,s.i,NULL,0); "
+                    + "OPEN ? FOR SELECT fence_key,identity_value,entity_version,deleted FROM " + TABLE
+                    + " WHERE fence_key IN (SELECT k FROM JSON_TABLE(l_json, '$[*]' COLUMNS (k VARCHAR2(64) PATH '$.k')))"
+                    + " ORDER BY fence_key FOR UPDATE; END;";
 
     private static final String SEED_ORACLE_JSON_TABLE_PLSQL =
             "BEGIN MERGE INTO " + TABLE + " t "
@@ -1053,6 +1260,288 @@ public final class JdbcWriteFence {
                     throw collision();
                 }
                 throw failure;
+            }
+            chunkStart = idx;
+        }
+    }
+
+    private ArrayList<Entry> claimPostgresMixed(
+            Connection connection, List<Entry> entries, ArrayList<Entry> coldPatches) throws SQLException {
+        int n = entries.size();
+        String[] keys = new String[n];
+        String[] idents = new String[n];
+        Long[] versions = new Long[n];
+        Short[] deleted = new Short[n];
+        Short[] isPatch = new Short[n];
+        Long[] minPred = new Long[n];
+        for (int i = 0; i < n; i++) {
+            Entry e = entries.get(i);
+            QueuedWriteOperation op = e.candidate;
+            keys[i] = e.key;
+            idents[i] = e.identity;
+            versions[i] = op.version();
+            deleted[i] = (short) (op.type() == OperationType.DELETE ? 1 : 0);
+            boolean patch = op.type() == OperationType.PATCH;
+            isPatch[i] = (short) (patch ? 1 : 0);
+            minPred[i] = patch ? Math.max(op.dependencyVersion(), op.version() - 1) : 0L;
+        }
+        java.sql.Array kArr = connection.createArrayOf("text", keys);
+        java.sql.Array iArr = connection.createArrayOf("text", idents);
+        java.sql.Array vArr = connection.createArrayOf("int8", versions);
+        java.sql.Array dArr = connection.createArrayOf("int2", deleted);
+        java.sql.Array pArr = connection.createArrayOf("int2", isPatch);
+        java.sql.Array mpArr = connection.createArrayOf("int8", minPred);
+        try (PreparedStatement statement = prepare(connection, CLAIM_POSTGRES_MIXED_UNNEST_SQL)) {
+            statement.setArray(1, kArr);
+            statement.setArray(2, iArr);
+            statement.setArray(3, vArr);
+            statement.setArray(4, dArr);
+            statement.setArray(5, pArr);
+            statement.setArray(6, mpArr);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) throw new SQLException("Malformed PostgreSQL mixed write-fence outcome", "CDB03");
+                String bits = result.getString(1);
+                if (bits == null || bits.length() != n)
+                    throw new SQLException("Malformed PostgreSQL mixed write-fence outcome", "CDB03");
+                coldPatches = applyMixedStatusBits(entries, 0, bits, coldPatches);
+            }
+        } finally {
+            freeQuietly(kArr); freeQuietly(iArr); freeQuietly(vArr);
+            freeQuietly(dArr); freeQuietly(pArr); freeQuietly(mpArr);
+        }
+        return coldPatches;
+    }
+
+    private ArrayList<Entry> claimMssqlMixedOpenJson(
+            Connection connection, List<Entry> entries, ArrayList<Entry> coldPatches) throws SQLException {
+        int n = entries.size();
+        StringBuilder json = new StringBuilder(n * 144 + 2);
+        json.append('[');
+        for (int i = 0; i < n; i++) {
+            Entry e = entries.get(i);
+            QueuedWriteOperation op = e.candidate;
+            boolean patch = op.type() == OperationType.PATCH;
+            if (i > 0) json.append(',');
+            json.append("{\"o\":").append(i).append(",\"k\":");
+            appendJsonString(json, e.key);
+            json.append(",\"i\":");
+            appendJsonString(json, e.identity);
+            json.append(",\"v\":").append(op.version())
+                    .append(",\"d\":").append(op.type() == OperationType.DELETE ? 1 : 0)
+                    .append(",\"p\":").append(patch ? 1 : 0)
+                    .append(",\"mp\":").append(patch ? Math.max(op.dependencyVersion(), op.version() - 1) : 0L)
+                    .append('}');
+        }
+        json.append(']');
+        char[] status = new char[n];
+        java.util.Arrays.fill(status, '0');
+        try (PreparedStatement statement = prepare(connection, CLAIM_MSSQL_MIXED_OPENJSON_SQL)) {
+            statement.setString(1, json.toString());
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    int ordinal = result.getInt(1);
+                    String st = result.getString(2);
+                    if (ordinal < 0 || ordinal >= n || st == null || st.isEmpty()) throw collision();
+                    status[ordinal] = st.charAt(0);
+                }
+            }
+        }
+        return applyMixedStatusBits(entries, 0, new String(status), coldPatches);
+    }
+
+    private ArrayList<Entry> claimOracleMixedJsonTable(
+            Connection connection, List<Entry> entries, ArrayList<Entry> coldPatches) throws SQLException {
+        int n = entries.size();
+        StringBuilder rowBuf = new StringBuilder(192);
+        StringBuilder json = new StringBuilder(Math.min(n * 144 + 2, ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT + 64));
+        int chunkStart = 0;
+        while (chunkStart < n) {
+            json.setLength(0);
+            json.append('[');
+            int chunkUtf8 = 2;
+            int chunkCount = 0;
+            boolean allShort = true;
+            int idx = chunkStart;
+            while (idx < n) {
+                Entry e = entries.get(idx);
+                QueuedWriteOperation op = e.candidate;
+                boolean patch = op.type() == OperationType.PATCH;
+                rowBuf.setLength(0);
+                rowBuf.append("{\"k\":");
+                appendJsonString(rowBuf, e.key);
+                rowBuf.append(",\"i\":");
+                appendJsonString(rowBuf, e.identity);
+                rowBuf.append(",\"v\":").append(op.version())
+                        .append(",\"d\":").append(op.type() == OperationType.DELETE ? 1 : 0)
+                        .append(",\"p\":").append(patch ? 1 : 0)
+                        .append(",\"mp\":").append(patch ? Math.max(op.dependencyVersion(), op.version() - 1) : 0L)
+                        .append('}');
+                int rowUtf8 = (int) com.reactor.cachedb.core.codec.Utf8Length.of(rowBuf);
+                if (chunkCount > 0 && chunkUtf8 + 1 + rowUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) break;
+                if (allShort && com.reactor.cachedb.core.codec.Utf8Length.of(e.identity) > ORACLE_SQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                    allShort = false;
+                }
+                if (chunkCount > 0) { json.append(','); chunkUtf8++; }
+                json.append(rowBuf);
+                chunkUtf8 += rowUtf8;
+                chunkCount++;
+                idx++;
+            }
+            json.append(']');
+            if (!allShort || chunkUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                // Rare >4KB identity or >32KB single row: defer chunk to cold resolver cleanly.
+                if (coldPatches == null) coldPatches = new ArrayList<>(chunkCount);
+                for (int j = chunkStart; j < idx; j++) coldPatches.add(entries.get(j));
+                chunkStart = idx;
+                continue;
+            }
+            String payload = json.toString();
+            try (java.sql.CallableStatement statement = connection.prepareCall(CLAIM_ORACLE_MIXED_JSON_TABLE_PLSQL)) {
+                statement.setQueryTimeout(timeout);
+                statement.setString(1, payload);
+                statement.registerOutParameter(2, java.sql.Types.VARCHAR);
+                statement.execute();
+                String bits = statement.getString(2);
+                if (bits == null || bits.length() != chunkCount)
+                    throw new SQLException("Malformed Oracle mixed write-fence outcome", "CDB03");
+                coldPatches = applyMixedStatusBits(entries, chunkStart, bits, coldPatches);
+            } catch (SQLException failure) {
+                if (Math.abs(failure.getErrorCode()) == 20999
+                        || (failure.getMessage() != null && failure.getMessage().contains("CACHEDB_FENCE_COLLISION"))) {
+                    throw collision();
+                }
+                throw failure;
+            }
+            chunkStart = idx;
+        }
+        return coldPatches;
+    }
+
+    private static ArrayList<Entry> applyMixedStatusBits(
+            List<Entry> entries, int offset, String bits, ArrayList<Entry> coldPatches) throws SQLException {
+        for (int i = 0; i < bits.length(); i++) {
+            char st = bits.charAt(i);
+            Entry e = entries.get(offset + i);
+            switch (st) {
+                case '1' -> e.changed = true;
+                case '0' -> { /* stale, ignored */ }
+                case 'C' -> {
+                    if (coldPatches == null) coldPatches = new ArrayList<>(4);
+                    coldPatches.add(e);
+                }
+                case 'D' -> throw new SQLException("PATCH cannot recreate a deleted entity", "CDB04");
+                case 'G' -> throw new java.sql.SQLTransientException("PATCH predecessor has not committed", "CDB02");
+                default -> throw collision();
+            }
+        }
+        return coldPatches;
+    }
+
+    private void resolveColdPatchSubset(Connection connection, List<Entry> coldEntries) throws SQLException {
+        coldEntries.sort((a, b) -> a.key.compareTo(b.key));
+        int count = coldEntries.size();
+        boolean fusedMssql = provider == Provider.MSSQL && JdbcWriteBehindSupport.isRealSqlServer(connection);
+        boolean fusedPg = provider == Provider.POSTGRES && JdbcWriteBehindSupport.isRealPostgres(connection);
+        boolean fusedOracle = provider == Provider.ORACLE && JdbcWriteBehindSupport.isRealOracle(connection);
+        for (int start = 0; start < count; start += KEY_BATCH_SIZE) {
+            List<Entry> chunk = coldEntries.subList(start, Math.min(start + KEY_BATCH_SIZE, count));
+            if (fusedMssql && chunk.size() > 1) seedAndLockMssqlOpenJson(connection, chunk);
+            else if (fusedPg && chunk.size() > 1) seedAndLockPostgresUnnest(connection, chunk);
+            else if (fusedOracle && chunk.size() > 1) seedAndLockOracleJsonTable(connection, chunk);
+            else { seed(connection, chunk); lock(connection, chunk); }
+        }
+        ArrayList<QueuedWriteOperation> ops = new ArrayList<>(count);
+        Map<QueuedWriteOperation, Entry> opMap = new java.util.IdentityHashMap<>(count);
+        for (int i = 0; i < count; i++) {
+            Entry e = coldEntries.get(i);
+            ops.add(e.candidate);
+            opMap.put(e.candidate, e);
+        }
+        Map<Entry, Long> baselines = preloadPatchBaselines(connection, ops, opMap);
+        for (int i = 0; i < count; i++) {
+            Entry e = coldEntries.get(i);
+            QueuedWriteOperation op = e.candidate;
+            boolean delete = op.type() == OperationType.DELETE;
+            if (e.version == null || op.version() > e.version
+                    || op.version() == e.version && delete && !e.deleted) {
+                if (op.type() == OperationType.PATCH) {
+                    if (e.deleted) throw new SQLException("PATCH cannot recreate a deleted entity", "CDB04");
+                    Long predecessor = e.version != null ? e.version : baselines.get(e);
+                    if (predecessor == null) throw new SQLException("PATCH target does not exist", "CDB04");
+                    if (Math.max(op.dependencyVersion(), op.version() - 1) > predecessor)
+                        throw new java.sql.SQLTransientException("PATCH predecessor has not committed", "CDB02");
+                }
+                e.version = op.version();
+                e.deleted = delete;
+                e.changed = true;
+            }
+        }
+        updateChangedFenceEntries(connection, coldEntries);
+    }
+
+    private void seedAndLockOracleJsonTable(Connection connection, List<Entry> entries) throws SQLException {
+        int n = entries.size();
+        StringBuilder rowBuf = new StringBuilder(160);
+        StringBuilder json = new StringBuilder(Math.min(n * 112 + 2, ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT + 64));
+        int chunkStart = 0;
+        while (chunkStart < n) {
+            json.setLength(0);
+            json.append('[');
+            int chunkUtf8 = 2;
+            int chunkCount = 0;
+            boolean allShort = true;
+            int idx = chunkStart;
+            while (idx < n) {
+                Entry entry = entries.get(idx);
+                rowBuf.setLength(0);
+                rowBuf.append("{\"k\":");
+                appendJsonString(rowBuf, entry.key);
+                rowBuf.append(",\"i\":");
+                appendJsonString(rowBuf, entry.identity);
+                rowBuf.append('}');
+                int rowUtf8 = (int) com.reactor.cachedb.core.codec.Utf8Length.of(rowBuf);
+                if (chunkCount > 0 && chunkUtf8 + 1 + rowUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) break;
+                if (allShort && com.reactor.cachedb.core.codec.Utf8Length.of(entry.identity) > ORACLE_SQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                    allShort = false;
+                }
+                if (chunkCount > 0) { json.append(','); chunkUtf8++; }
+                json.append(rowBuf);
+                chunkUtf8 += rowUtf8;
+                chunkCount++;
+                idx++;
+            }
+            json.append(']');
+            List<Entry> sub = entries.subList(chunkStart, idx);
+            if (!allShort || chunkUtf8 > ORACLE_PLSQL_DIRECT_VARCHAR_UTF8_LIMIT) {
+                seed(connection, sub);
+                lock(connection, sub);
+                chunkStart = idx;
+                continue;
+            }
+            Map<String, Entry> byKey = HashMap.newHashMap(chunkCount);
+            for (int i = 0; i < chunkCount; i++) {
+                Entry e = sub.get(i);
+                byKey.put(e.key, e);
+            }
+            try (java.sql.CallableStatement call = connection.prepareCall(SEED_AND_LOCK_ORACLE_JSON_TABLE_PLSQL)) {
+                call.setQueryTimeout(timeout);
+                call.setString(1, json.toString());
+                call.registerOutParameter(2, java.sql.Types.REF_CURSOR);
+                call.execute();
+                int found = 0;
+                try (ResultSet result = (ResultSet) call.getObject(2)) {
+                    try { result.setFetchSize(Math.max(1, chunkCount)); }
+                    catch (UnsupportedOperationException ignored) { }
+                    while (result.next()) {
+                        Entry entry = byKey.get(result.getString(1));
+                        if (entry == null || !entry.identity.equals(result.getString(2))) throw collision();
+                        long version = result.getLong(3);
+                        entry.version = result.wasNull() ? null : version;
+                        entry.deleted = result.getInt(4) != 0;
+                        found++;
+                    }
+                }
+                if (found != chunkCount) throw new SQLException("Incomplete write-fence lock set", "CDB03");
             }
             chunkStart = idx;
         }

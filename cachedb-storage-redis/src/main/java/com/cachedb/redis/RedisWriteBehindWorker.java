@@ -319,7 +319,7 @@ public final class RedisWriteBehindWorker implements AutoCloseable {
 
                 if (!hasEntries(responses)) {
                     long maxIdle = Math.max(1L, config.idleSleepMillis());
-                    if (params == nonBlockingReadParams && jedis.clustered()) {
+                    if (jedis.clustered() && clusteredSlotStreamGroups.size() > 1) {
                         long sleepMs = Math.min(clusterIdleBackoffMillis, maxIdle);
                         clusterIdleBackoffMillis = Math.min(maxIdle, clusterIdleBackoffMillis << 1);
                         sleepQuietly(sleepMs);

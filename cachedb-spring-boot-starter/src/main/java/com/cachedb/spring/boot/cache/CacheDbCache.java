@@ -98,10 +98,14 @@ public final class CacheDbCache implements Cache {
                 catch (RuntimeException failure) { failures.increment(); throw failure; }
             }
             Callable<T> contextual = CacheCausalContext.wrap(CacheTenantContext.wrapCallable(valueLoader));
-            String payload = call.load(initial.state.nearKey(scope, encoded), () -> operation(() -> {
+            @SuppressWarnings("unchecked")
+            T[] leaderValue = (T[]) new Object[1];
+            boolean[] isLeader = new boolean[1];
+            String payload = call.load(initial.state.nearKey(scope, encoded), () -> {
                 // Only the local cache is rechecked; no second Redis miss is issued.
                 Lookup local = local(scope, encoded);
                 if (local != null) { call.checkPayload(local.payload); return local.payload; }
+                manager.requireOpen();
                 T loaded;
                 try { loaded = contextual.call(); }
                 catch (Exception failure) { throw new ValueRetrievalException("<redacted>", () -> null, failure); }
@@ -109,17 +113,26 @@ public final class CacheDbCache implements Cache {
                 String wire = encode(loaded);
                 call.checkPayload(wire);
                 String mode = loaded == null && !config.allowNullValues() ? "CHECK" : "LOAD";
-                invalidateLocal(scope, encoded);
-                try {
-                    var result = store.execute(scope, encoded, initial.state.generation(), initial.state, mode, wire);
-                    if (result.status() != 1) {
-                        fencedLoads.increment();
-                        throw new ConcurrentModificationException("Spring Cache changed while loading; stale result was not cached");
-                    }
-                    if (!mode.equals("CHECK")) puts.increment();
-                    return wire;
-                } finally { invalidateLocal(scope, encoded); }
-            }));
+                // Acquire the global Redis operation semaphore ONLY around Redis I/O, never across slow user loaders.
+                operation(() -> {
+                    invalidateLocal(scope, encoded);
+                    try {
+                        var result = store.execute(scope, encoded, initial.state.generation(), initial.state, mode, wire);
+                        if (result.status() != 1) {
+                            fencedLoads.increment();
+                            throw new ConcurrentModificationException("Spring Cache changed while loading; stale result was not cached");
+                        }
+                        if (!mode.equals("CHECK")) puts.increment();
+                        return null;
+                    } finally { invalidateLocal(scope, encoded); }
+                });
+                leaderValue[0] = loaded;
+                isLeader[0] = true;
+                return wire;
+            });
+            if (isLeader[0] && (leaderValue[0] == null || isImmutableScalar(leaderValue[0]))) {
+                return leaderValue[0];
+            }
             try { return decoded(payload); }
             catch (RuntimeException failure) { failures.increment(); throw failure; }
         }

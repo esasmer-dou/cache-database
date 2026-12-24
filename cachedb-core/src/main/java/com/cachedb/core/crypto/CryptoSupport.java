@@ -128,6 +128,71 @@ final class CryptoSupport {
         return pos;
     }
 
+    private static final byte[] TENANT_TAG_BYTES = ":tenant:".getBytes(StandardCharsets.US_ASCII);
+
+    /**
+     * Encodes validated {@code base:tenant:<base64url(utf8(tenant))>} directly into {@code dst}
+     * without allocating any intermediate {@code String} or {@code byte[]}.
+     * {@code scratch} must have length >= 512; returns {@code ((long) scratchUsed << 32) | writtenLen}.
+     */
+    static long encodeTenantNamespaceInto(String base, String tenant, byte[] dst, byte[] scratch) {
+        int pos = encodeUtf8Into(base, dst, 0);
+        System.arraycopy(TENANT_TAG_BYTES, 0, dst, pos, TENANT_TAG_BYTES.length);
+        pos += TENANT_TAG_BYTES.length;
+        int tenantUtf8Len = encodeUtf8Into(tenant, scratch, 0);
+        encodeBase64Url(scratch, 0, tenantUtf8Len, dst, pos);
+        int b64Len = (tenantUtf8Len / 3) * 4 + (tenantUtf8Len % 3 == 0 ? 0 : (tenantUtf8Len % 3) + 1);
+        pos += b64Len;
+        return (((long) tenantUtf8Len) << 32) | (pos & 0xFFFFFFFFL);
+    }
+
+    /**
+     * Encodes validated {@code base:tenant:<base64url(utf8(tenant))>|id|} directly into {@code dst}
+     * without allocating any intermediate {@code String} or {@code byte[]}.
+     * Returns {@code ((long) scratchUsed << 32) | writtenLen}.
+     */
+    static long encodeTenantAadPrefix(String base, String tenant, String id, byte[] dst, byte[] scratch) {
+        long nsPacked = encodeTenantNamespaceInto(base, tenant, dst, scratch);
+        int scratchUsed = (int) (nsPacked >>> 32);
+        int pos = (int) nsPacked;
+        dst[pos++] = (byte) '|';
+        pos = encodeUtf8Into(id, dst, pos);
+        dst[pos++] = (byte) '|';
+        return (((long) scratchUsed) << 32) | (pos & 0xFFFFFFFFL);
+    }
+
+    static int updateBlindDomainBytes(Mac mac, String keyRing, byte[] nsBytes, int nsLen, String column, byte[] scratch) {
+        int pos = BLIND_PREFIX.length;
+        System.arraycopy(BLIND_PREFIX, 0, scratch, 0, pos);
+        int maxUsed = pos;
+        pos = writeMacUtf8(mac, keyRing, scratch, pos);
+        if (pos > maxUsed) maxUsed = pos;
+        if (pos == scratch.length) {
+            mac.update(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        mac.update(scratch, 0, pos);
+        mac.update(nsBytes, 0, nsLen);
+        scratch[0] = (byte) '|';
+        pos = 1;
+        int afterCol = writeMacUtf8(mac, column, scratch, pos);
+        if (afterCol < pos) maxUsed = scratch.length;
+        else if (afterCol > maxUsed) maxUsed = afterCol;
+        pos = afterCol;
+        if (pos == scratch.length) {
+            mac.update(scratch, 0, pos);
+            pos = 0;
+            maxUsed = scratch.length;
+        }
+        scratch[pos++] = (byte) '|';
+        if (pos > maxUsed) maxUsed = pos;
+        mac.update(scratch, 0, pos);
+        return maxUsed;
+    }
+
     /** Encodes validated {@code column} (<= MAX_COLUMN_BYTES = 128) into {@code scratch} and updates AAD in one call. */
     static int updateAadColumn(Cipher cipher, String column, byte[] scratch) {
         int len = encodeUtf8Into(column, scratch, 0);

@@ -120,6 +120,7 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
     private final long claimIntervalNanos;
     private final long heartbeatIntervalMillis;
     private final ConcurrentHashMap<StreamEntryID, ActiveJob> activeJobs = new ConcurrentHashMap<>();
+    private final java.util.concurrent.locks.ReentrantLock lifecycleLock = new java.util.concurrent.locks.ReentrantLock();
     private final java.util.concurrent.atomic.AtomicLong sharedNextClaimAtNanos = new java.util.concurrent.atomic.AtomicLong();
     private final AtomicBoolean running = new AtomicBoolean(true);
 
@@ -221,26 +222,44 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         }
     }
 
-    private synchronized ThreadPoolExecutor localExecutor() {
-        if (!running.get()) throw new RejectedExecutionException("Job executor is closed");
-        if (localExecutor == null) localExecutor = new ThreadPoolExecutor(
-                workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(queueCapacity),
-                task -> daemonThread(task, "cachedb-local-job-" + ownerInstanceId),
-                new ThreadPoolExecutor.AbortPolicy());
-        return localExecutor;
+    private ThreadPoolExecutor localExecutor() {
+        ThreadPoolExecutor existing = this.localExecutor;
+        if (existing != null && running.get()) {
+            return existing;
+        }
+        lifecycleLock.lock();
+        try {
+            if (!running.get()) throw new RejectedExecutionException("Job executor is closed");
+            if (localExecutor == null) localExecutor = new ThreadPoolExecutor(
+                    workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(queueCapacity),
+                    task -> daemonThread(task, "cachedb-local-job-" + ownerInstanceId),
+                    new ThreadPoolExecutor.AbortPolicy());
+            return localExecutor;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
-    private synchronized ScheduledExecutorService heartbeatExecutor() {
-        if (!running.get()) throw new RejectedExecutionException("Job executor is closed");
-        if (heartbeatExecutor == null) {
-            ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(
-                    task -> daemonThread(task, "cachedb-job-heartbeat-" + ownerInstanceId));
-            long tickMillis = Math.max(100L, Math.min(heartbeatIntervalMillis, 500L));
-            exec.scheduleAtFixedRate(this::heartbeatTick, tickMillis, tickMillis, TimeUnit.MILLISECONDS);
-            heartbeatExecutor = exec;
+    private ScheduledExecutorService heartbeatExecutor() {
+        ScheduledExecutorService existing = this.heartbeatExecutor;
+        if (existing != null && running.get()) {
+            return existing;
         }
-        return heartbeatExecutor;
+        lifecycleLock.lock();
+        try {
+            if (!running.get()) throw new RejectedExecutionException("Job executor is closed");
+            if (heartbeatExecutor == null) {
+                ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(
+                        task -> daemonThread(task, "cachedb-job-heartbeat-" + ownerInstanceId));
+                long tickMillis = Math.max(100L, Math.min(heartbeatIntervalMillis, 500L));
+                exec.scheduleAtFixedRate(this::heartbeatTick, tickMillis, tickMillis, TimeUnit.MILLISECONDS);
+                heartbeatExecutor = exec;
+            }
+            return heartbeatExecutor;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     private void heartbeatTick() {
@@ -444,9 +463,12 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         }
         ScheduledExecutorService heartbeat;
         ThreadPoolExecutor local;
-        synchronized (this) {
+        lifecycleLock.lock();
+        try {
             heartbeat = heartbeatExecutor;
             local = localExecutor;
+        } finally {
+            lifecycleLock.unlock();
         }
         shutdown(streamWorkers, true);
         shutdown(heartbeat, true);
@@ -464,7 +486,31 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
                         if (claimed.size() >= 8) {
                             sharedNextClaimAtNanos.set(0L);
                         }
-                        claimed.forEach(this::processEntry);
+                        if (claimed.size() > 1) {
+                            // Pre-register all claimed entries so queued jobs receive heartbeats while earlier jobs run.
+                            heartbeatExecutor();
+                            long renewAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(heartbeatIntervalMillis);
+                            java.util.ArrayList<ActiveJob> preRegistered = new java.util.ArrayList<>(claimed.size());
+                            for (StreamEntry claimedEntry : claimed) {
+                                String cid = claimedEntry.getFields().get(FIELD_JOB_ID);
+                                if (cid != null) {
+                                    ActiveJob pre = new ActiveJob(claimedEntry.getID(), key(cid), renewAt);
+                                    activeJobs.put(claimedEntry.getID(), pre);
+                                    preRegistered.add(pre);
+                                }
+                            }
+                            try {
+                                for (StreamEntry claimedEntry : claimed) {
+                                    processEntry(claimedEntry);
+                                }
+                            } finally {
+                                for (ActiveJob pre : preRegistered) {
+                                    activeJobs.remove(pre.entryId, pre);
+                                }
+                            }
+                        } else {
+                            processEntry(claimed.get(0));
+                        }
                         continue;
                     }
                 }
@@ -641,7 +687,7 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         try (var scope = trace.restore(com.reactor.cachedb.core.trace.TraceMetadataCodec.decode(
                 storedTrace != null ? storedTrace : fields.get("traceMetadata")))) {
             Object result =
-                    execute(handler, payloadJson, new RedisJobContext(jobId, route, attempt));
+                    execute(handler, payloadJson, new RedisJobContext(jobId, route, attempt, checkpointJson));
             String resultJson = writeJson(result);
             requireResultSize(resultJson);
             // Fuse COMPLETED HSET/EXPIRE + XACK/XDEL into a single pipeline RTT without resending payloadJson.
@@ -1144,11 +1190,13 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
         private final String jobId;
         private final String route;
         private final int attempt;
+        private volatile String cachedCheckpointJson;
 
-        private RedisJobContext(String jobId, String route, int attempt) {
+        private RedisJobContext(String jobId, String route, int attempt, String initialCheckpointJson) {
             this.jobId = jobId;
             this.route = route;
             this.attempt = attempt;
+            this.cachedCheckpointJson = initialCheckpointJson;
         }
 
         @Override
@@ -1168,12 +1216,13 @@ public final class CacheDistributedJobExecutor implements AutoCloseable {
 
         @Override
         public Optional<JsonNode> checkpoint() {
-            return Optional.ofNullable(readTree(currentCheckpoint(jobId)));
+            return Optional.ofNullable(readTree(cachedCheckpointJson));
         }
 
         @Override
         public void checkpoint(Object value) {
             String json = writeJson(value);
+            this.cachedCheckpointJson = json;
             String jobKey = key(jobId);
             var pipe = tryPipeline();
             if (pipe != null) {

@@ -38,6 +38,7 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
     private final String cachedReadBatchSql;
     private final String cachedWriteCheckpointSql;
     private final String cachedDirectUpdateCheckpointSql;
+    private final String cachedIdlePeekSql;
     private final java.util.concurrent.locks.ReentrantLock initializationLock = new java.util.concurrent.locks.ReentrantLock();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean checkpointTableInitialized = new AtomicBoolean(false);
@@ -76,6 +77,28 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
         this.cachedWriteCheckpointSql = this.dialect.writeCheckpointSql(this.mapping.checkpointTable());
         this.cachedDirectUpdateCheckpointSql = "UPDATE " + this.mapping.checkpointTable()
                 + " SET last_event_id = ?, updated_at = CURRENT_TIMESTAMP WHERE adapter_name = ?";
+        this.cachedIdlePeekSql = buildIdlePeekSql(this.dialect.name(), this.mapping, this.partition);
+    }
+
+    private static String buildIdlePeekSql(
+            String dialectName, JdbcOutboxMapping mapping, JdbcOutboxPartition partition) {
+        String lower = dialectName == null ? "" : dialectName.toLowerCase(java.util.Locale.ROOT);
+        String partClause = partition == null ? "" : " AND " + partition.column() + " = " + partition.index();
+        String where = " FROM " + mapping.outboxTable()
+                + " WHERE " + mapping.idColumn()
+                + " > COALESCE((SELECT last_event_id FROM " + mapping.checkpointTable()
+                + " WHERE adapter_name = ?), 0)"
+                + partClause;
+        if (lower.contains("mssql") || lower.contains("sqlserver") || lower.contains("sql server")) {
+            return "SELECT TOP 1 1" + where;
+        }
+        if (lower.contains("oracle")) {
+            return "SELECT 1" + where + " FETCH FIRST 1 ROWS ONLY";
+        }
+        if (lower.contains("postgres") || lower.contains("h2") || lower.contains("mysql") || lower.contains("maria")) {
+            return "SELECT 1" + where + " LIMIT 1";
+        }
+        return null;
     }
 
     public static Builder builder(DataSource dataSource, JdbcOutboxDialect dialect) {
@@ -107,6 +130,12 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
             initialize();
             try (Connection connection = dataSource.getConnection()) {
                 boolean previousAutoCommit = connection.getAutoCommit();
+                if (previousAutoCommit && checkpointRowEnsured.get() && cachedIdlePeekSql != null) {
+                    if (!peekHasPendingRows(connection)) {
+                        lastFailure.set(null);
+                        return 0;
+                    }
+                }
                 int previousIsolation = connection.getTransactionIsolation();
                 boolean isolationChanged = false;
                 Exception primaryFailure = null;
@@ -286,6 +315,19 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             running.set(false);
+        }
+    }
+
+    private boolean peekHasPendingRows(Connection connection) {
+        try (PreparedStatement statement = connection.prepareStatement(cachedIdlePeekSql)) {
+            statement.setQueryTimeout(30);
+            statement.setMaxRows(1);
+            statement.setString(1, adapterName);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException unsupportedFallback) {
+            return true;
         }
     }
 
@@ -601,29 +643,47 @@ public final class JdbcOutboxExternalChangeFeedAdapter implements ExternalChange
             if (!consume('"')) {
                 return "";
             }
-            StringBuilder builder = new StringBuilder();
-            while (index < value.length()) {
+            int len = value.length();
+            int start = index;
+            while (index < len) {
                 char current = value.charAt(index++);
                 if (current == '"') {
+                    return value.substring(start, index - 1);
+                }
+                if (current == '\\') {
+                    StringBuilder builder = new StringBuilder(Math.max(16, (index - start) + 16));
+                    builder.append(value, start, index - 1);
+                    if (index < len) {
+                        char escaped = value.charAt(index++);
+                        builder.append(unescape(escaped));
+                    }
+                    while (index < len) {
+                        char next = value.charAt(index++);
+                        if (next == '"') {
+                            return builder.toString();
+                        }
+                        if (next == '\\' && index < len) {
+                            builder.append(unescape(value.charAt(index++)));
+                        } else {
+                            builder.append(next);
+                        }
+                    }
                     return builder.toString();
                 }
-                if (current == '\\' && index < value.length()) {
-                    char escaped = value.charAt(index++);
-                    builder.append(
-                            switch (escaped) {
-                                case '"', '\\', '/' -> escaped;
-                                case 'b' -> '\b';
-                                case 'f' -> '\f';
-                                case 'n' -> '\n';
-                                case 'r' -> '\r';
-                                case 't' -> '\t';
-                                default -> escaped;
-                            });
-                } else {
-                    builder.append(current);
-                }
             }
-            return builder.toString();
+            return value.substring(start);
+        }
+
+        private static char unescape(char escaped) {
+            return switch (escaped) {
+                case '"', '\\', '/' -> escaped;
+                case 'b' -> '\b';
+                case 'f' -> '\f';
+                case 'n' -> '\n';
+                case 'r' -> '\r';
+                case 't' -> '\t';
+                default -> escaped;
+            };
         }
 
         private boolean startsWith(String expected) {

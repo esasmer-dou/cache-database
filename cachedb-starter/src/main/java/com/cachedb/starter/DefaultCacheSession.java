@@ -166,9 +166,15 @@ public final class DefaultCacheSession implements CacheSession {
         finally { protectionConfiguration.unlock(); }
     }
 
+    private record DefaultRepoEntry(
+            EntityMetadata<?, ?> metadata,
+            EntityCodec<?> requestedCodec,
+            int registryVersion,
+            EntityRepository<?, ?> repository) {}
+
     private final ConcurrentHashMap<RepositoryKey, EntityRepository<?, ?>> repositories =
             new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, EntityRepository<?, ?>> defaultRepositories =
+    private final ConcurrentHashMap<String, DefaultRepoEntry> defaultRepositories =
             new ConcurrentHashMap<>();
 
     public DefaultCacheSession(
@@ -263,19 +269,34 @@ public final class DefaultCacheSession implements CacheSession {
     public <T, ID> EntityRepository<T, ID> repository(
             EntityMetadata<T, ID> metadata, EntityCodec<T> codec) {
         String entityName = java.util.Objects.requireNonNull(metadata, "metadata").entityName();
-        EntityRepository<?, ?> cached = defaultRepositories.get(entityName);
-        if (cached != null) {
-            return (EntityRepository<T, ID>) cached;
+        int regVersion = entityRegistry instanceof com.reactor.cachedb.core.registry.DefaultEntityRegistry der
+                ? der.snapshotVersion() : -1;
+        DefaultRepoEntry cached = defaultRepositories.get(entityName);
+        if (cached != null
+                && cached.metadata == metadata
+                && cached.requestedCodec == codec
+                && (regVersion < 0 || cached.registryVersion == regVersion)) {
+            return (EntityRepository<T, ID>) cached.repository;
         }
         CachePolicy defaultPolicy = config.resourceLimits().defaultCachePolicy();
         EntityBinding<T, ID> binding = resolveBinding(metadata, codec, defaultPolicy);
         CachePolicy resolvedCachePolicy =
                 binding.cachePolicy() == null ? defaultPolicy : binding.cachePolicy();
         EntityRepository<T, ID> repo = repositoryInternal(metadata, codec, binding, resolvedCachePolicy);
-        if (binding.metadata() == metadata && binding.codec() == codec) {
-            defaultRepositories.putIfAbsent(entityName, repo);
+        if (binding.metadata() == metadata && matchesLogicalCodec(binding.codec(), codec)) {
+            int postVersion = entityRegistry instanceof com.reactor.cachedb.core.registry.DefaultEntityRegistry der
+                    ? der.snapshotVersion() : -1;
+            defaultRepositories.put(entityName, new DefaultRepoEntry(metadata, codec, postVersion, repo));
         }
         return repo;
+    }
+
+    private static boolean matchesLogicalCodec(EntityCodec<?> boundCodec, EntityCodec<?> requestedCodec) {
+        if (boundCodec == requestedCodec) return true;
+        if (boundCodec == null || requestedCodec == null) return false;
+        EntityCodec<?> unwrapped = com.reactor.cachedb.core.codec.PayloadEntityCodec.unwrap(boundCodec);
+        if (unwrapped == requestedCodec) return true;
+        return unwrapped.encryptionBound() && unwrapped.getClass() == requestedCodec.getClass();
     }
 
     @Override

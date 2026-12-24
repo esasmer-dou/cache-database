@@ -9,12 +9,13 @@ import java.util.Base64;
 /** Structural, typed operand hashing. No entity reflection, serialization proxy or generic toString. */
 final class SpringDataQueryFingerprint {
     private static final long MAX_BYTES = 16L * 1024 * 1024;
-    private static final int MAX_POOLED_SLOTS = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+    private static final int POOL_STRIPES = 64;
+    private static final int POOL_MASK = POOL_STRIPES - 1;
+    private static final int POOL_STRIDE = 16; // 64B cache-line padding between stripe references
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
-    private static final java.util.concurrent.atomic.AtomicReference<DigestSlot> SLOT_POOL =
-            new java.util.concurrent.atomic.AtomicReference<>();
-    private static final java.util.concurrent.atomic.AtomicInteger SLOT_COUNT =
-            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<DigestSlot> SLOT_POOL =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(POOL_STRIPES * POOL_STRIDE);
+    private static final ThreadLocal<DigestSlot> PLATFORM_SLOT = ThreadLocal.withInitial(DigestSlot::new);
     private final MessageDigest digest;
     private final byte[] scratch;
     private long bytes;
@@ -27,7 +28,8 @@ final class SpringDataQueryFingerprint {
         final byte[] scratch = new byte[256];
         final byte[] digest32 = new byte[32];
         final byte[] b64Out = new byte[44];
-        DigestSlot next;
+        boolean threadLocalInUse;
+        int poolIndex = -1;
     }
 
     private static void encodeBase64Url32(byte[] in32, byte[] out44) {
@@ -50,28 +52,51 @@ final class SpringDataQueryFingerprint {
         catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
     }
 
+    private static int poolStripe() {
+        long tid = Thread.currentThread().threadId();
+        return (int) ((tid ^ (tid >>> 7)) & POOL_MASK);
+    }
+
     private static DigestSlot borrowSlot() {
-        while (true) {
-            DigestSlot head = SLOT_POOL.get();
-            if (head == null) return new DigestSlot();
-            if (SLOT_POOL.compareAndSet(head, head.next)) {
-                SLOT_COUNT.decrementAndGet();
-                head.next = null;
-                return head;
+        if (!Thread.currentThread().isVirtual()) {
+            DigestSlot local = PLATFORM_SLOT.get();
+            if (!local.threadLocalInUse) {
+                local.threadLocalInUse = true;
+                local.poolIndex = -1;
+                return local;
             }
         }
+        int s = poolStripe();
+        int idx0 = s * POOL_STRIDE;
+        DigestSlot slot = SLOT_POOL.getOpaque(idx0) != null ? SLOT_POOL.getAndSet(idx0, null) : null;
+        if (slot != null) {
+            slot.poolIndex = idx0;
+            return slot;
+        }
+        int idx1 = ((s + 1) & POOL_MASK) * POOL_STRIDE;
+        slot = SLOT_POOL.getOpaque(idx1) != null ? SLOT_POOL.getAndSet(idx1, null) : null;
+        if (slot != null) {
+            slot.poolIndex = idx1;
+            return slot;
+        }
+        slot = new DigestSlot();
+        slot.poolIndex = idx0;
+        return slot;
     }
 
     private static void releaseSlot(DigestSlot slot) {
         slot.digest.reset();
-        if (SLOT_COUNT.incrementAndGet() <= MAX_POOLED_SLOTS) {
-            while (true) {
-                DigestSlot head = SLOT_POOL.get();
-                slot.next = head;
-                if (SLOT_POOL.compareAndSet(head, slot)) return;
-            }
-        } else {
-            SLOT_COUNT.decrementAndGet();
+        if (slot.poolIndex < 0) {
+            slot.threadLocalInUse = false;
+            return;
+        }
+        int idx0 = slot.poolIndex;
+        if (SLOT_POOL.getOpaque(idx0) == null && SLOT_POOL.compareAndSet(idx0, null, slot)) {
+            return;
+        }
+        int alt = (((idx0 / POOL_STRIDE) + 1) & POOL_MASK) * POOL_STRIDE;
+        if (SLOT_POOL.getOpaque(alt) == null) {
+            SLOT_POOL.compareAndSet(alt, null, slot);
         }
     }
 

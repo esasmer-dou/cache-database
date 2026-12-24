@@ -235,23 +235,23 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
         Ticket beforeFetch(String hash, String encoded) {
             Session observed = session;
             boolean nearEnabled = policy.enabled();
-            if (nearEnabled && !observed.ready) return new Ticket(this, observed, null, encoded, 0);
-            // Lock-free steady-state fast path when the scope stamp is live and unexpired.
+            boolean nearReady = nearEnabled && observed.ready;
+            // Lock-free steady-state fast path: always retain scope generation hints even when !session.ready
+            // so Redis Lua routing stays 1-RTT without falling back to random UUID incarnation retries.
             ScopeStamp fast = fastScopes.get(hash);
             if (fast != null && fast.live && System.nanoTime() - fast.expires < 0) {
-                long epoch = nearEnabled ? epochs.get(stripe(encoded)) : 0L;
-                if (!nearEnabled || (session == observed && observed.ready && fast.live)) {
+                long epoch = nearReady ? epochs.get(stripe(encoded)) : 0L;
+                if (!nearReady || (session == observed && observed.ready && fast.live)) {
                     return new Ticket(this, observed, fast, encoded, epoch);
                 }
             }
             lock.lock();
             try {
-                if (nearEnabled && (session != observed || !observed.ready))
-                    return new Ticket(this, observed, null, encoded, 0);
                 long now = System.nanoTime();
                 ScopeStamp scope = current(hash, now);
                 if (scope == null) scope = newScope(hash, now);
-                return new Ticket(this, observed, scope, encoded, nearEnabled ? epochs.get(stripe(encoded)) : 0L);
+                boolean liveReady = nearEnabled && session == observed && observed.ready;
+                return new Ticket(this, observed, scope, encoded, liveReady ? epochs.get(stripe(encoded)) : 0L);
             } finally { lock.unlock(); }
         }
         private boolean current(Ticket ticket) {
@@ -260,10 +260,13 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             }
             return !policy.enabled() || (ticket.session == session && session.ready);
         }
+        private boolean scopeCurrentForRouting(Ticket ticket) {
+            return ticket.scope != null && ticket.scope.live && scopes.get(ticket.scope.hash) == ticket.scope;
+        }
         void observe(Ticket ticket, CacheDbCacheStore.Generation generation) {
             ScopeStamp fast = ticket.scope;
-            if (fast != null && fast.live
-                    && (!policy.enabled() || (ticket.session == session && session.ready))) {
+            if (fast == null) return;
+            if (fast.live) {
                 CacheDbCacheStore.Generation existing = fast.generation;
                 if (existing != null && existing.equals(generation)) {
                     long now = System.nanoTime();
@@ -275,7 +278,7 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             }
             lock.lock();
             try {
-                if (!current(ticket)) return;
+                if (!scopeCurrentForRouting(ticket)) return;
                 ScopeStamp scope = ticket.scope;
                 if (scope.generation != null && !scope.generation.equals(generation)) {
                     removeScope(scope.hash);
@@ -293,6 +296,14 @@ public final class CacheDbCacheInvalidationCoordinator implements AutoCloseable 
             CacheDbCacheStore.Generation generation = state.generation();
             if (!policy.enabled() || payload == null || remainingMillis <= 0) {
                 observe(ticket, generation);
+                return null;
+            }
+            // Fail-closed L1 admission without acquiring global Partition.lock when tracking session is not ready.
+            if (!ticket.session.ready || !session.ready || ticket.session != session) {
+                observe(ticket, generation);
+                if (ticket.session.ready) {
+                    rejectedFills.increment();
+                }
                 return null;
             }
             ScopeStamp scope = ticket.scope;

@@ -175,19 +175,21 @@ public final class JdbcEntitySourceLoader<T, ID>
     public Optional<VersionedEntity<T>> loadVersionedById(ID id) {
         Objects.requireNonNull(id, "id");
         String tenant = com.reactor.cachedb.core.tenant.TenantAccess.active(metadata);
-        ArrayList<Object> parameters = new ArrayList<>(3);
-        parameters.add(id);
-        String sql;
         if (tenant == null) {
-            if (deletedColumnSql != null) {
-                parameters.add(metadata.deletedMarkerValue());
+            if (deletedColumnSql == null) {
+                return executeSingleVersionedDirect(loadByIdNoTenantSql, id, null, null, 1, null);
             }
-            sql = loadByIdNoTenantSql;
-        } else {
-            String active = activePredicate(parameters);
-            sql = active.isEmpty() ? loadByIdSqlPrefix : loadByIdSqlPrefix + active;
+            return executeSingleVersionedDirect(
+                    loadByIdNoTenantSql, id, metadata.deletedMarkerValue(), null, 2, null);
         }
-        return executeSingleVersioned(sql, parameters, tenant);
+        String col = tenantColumnSql != null ? tenantColumnSql : requireAllowedColumn(metadata.tenantFieldName());
+        if (deletedColumnSql == null) {
+            return executeSingleVersionedDirect(
+                    loadByIdSqlPrefix + " AND " + col + " = ?", id, tenant, null, 2, tenant);
+        }
+        return executeSingleVersionedDirect(
+                loadByIdSqlPrefix + " AND " + col + " = ?" + deletedPredicateSql,
+                id, tenant, metadata.deletedMarkerValue(), 3, tenant);
     }
 
     @Override public Map<ID, String> loadTenantOwners(java.util.Collection<ID> ids) {
@@ -339,9 +341,10 @@ public final class JdbcEntitySourceLoader<T, ID>
         int limit = boundedLimit(normalized.limit());
         int offset = Math.max(0, normalized.offset());
         ArrayList<Object> parameters = new ArrayList<>();
+        QuerySpec.KeysetSeek keysetSeek = normalized.keysetSeek();
         String sql = "SELECT " + selectList()
                 + " FROM " + tableName
-                + " WHERE " + renderNode(normalized.rootGroup(), parameters)
+                + " WHERE " + renderNode(normalized.rootGroup(), parameters, keysetSeek)
                 + deletedOnlyPredicate(parameters)
                 + renderOrderBy(normalized.sorts())
                 + (offset == 0 ? dialect.fetchFirstClause() : dialect.offsetFetchClause());
@@ -352,16 +355,16 @@ public final class JdbcEntitySourceLoader<T, ID>
         return executeVersioned(sql, parameters, limit, normalized.queryTimeoutSeconds());
     }
 
-    private Optional<VersionedEntity<T>> executeSingleVersioned(
-            String sql, List<Object> parameters, String expectedTenant) {
+    private Optional<VersionedEntity<T>> executeSingleVersionedDirect(
+            String sql, Object p1, Object p2, Object p3, int paramCount, String expectedTenant) {
         try (Connection connection = dataSource.getConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setQueryTimeout(queryTimeoutSeconds);
             statement.setFetchSize(1);
             statement.setMaxRows(1);
-            for (int index = 0; index < parameters.size(); index++) {
-                dialect.bindParameter(statement, index + 1, parameters.get(index));
-            }
+            dialect.bindParameter(statement, 1, p1);
+            if (paramCount >= 2) dialect.bindParameter(statement, 2, p2);
+            if (paramCount >= 3) dialect.bindParameter(statement, 3, p3);
             try (ResultSet resultSet = statement.executeQuery()) {
                 if (!resultSet.next()) {
                     return Optional.empty();
@@ -396,12 +399,12 @@ public final class JdbcEntitySourceLoader<T, ID>
     }
 
     private CachedLoaderMapping resolveMapping(ResultSet resultSet, boolean directRs) throws SQLException {
-        ResultSetMetaData md = resultSet.getMetaData();
-        int colCount = md.getColumnCount();
         CachedLoaderMapping cached = cachedMapping;
-        if (cached != null && cached.columnCount() == colCount) {
+        if (cached != null) {
             return cached;
         }
+        ResultSetMetaData md = resultSet.getMetaData();
+        int colCount = md.getColumnCount();
         String[] columnLabels = extractColumnLabels(md);
         int[] ordinals = null;
         int versionOrdinal = -1;
@@ -784,10 +787,20 @@ public final class JdbcEntitySourceLoader<T, ID>
     }
 
     private String renderNode(QueryNode node, List<Object> parameters) {
+        return renderNode(node, parameters, null);
+    }
+
+    private String renderNode(QueryNode node, List<Object> parameters, QuerySpec.KeysetSeek keysetSeek) {
         if (node instanceof QueryFilter filter) {
             return renderFilter(filter, parameters);
         }
         QueryGroup group = (QueryGroup) node;
+        if (keysetSeek != null && group.equals(keysetSeek.syntheticGroup())) {
+            String optimized = tryRenderKeysetSeek(keysetSeek, parameters);
+            if (optimized != null) {
+                return optimized;
+            }
+        }
         if (group.nodes().isEmpty()) {
             return "1 = 1";
         }
@@ -797,9 +810,57 @@ public final class JdbcEntitySourceLoader<T, ID>
                 ")"
         );
         for (QueryNode child : group.nodes()) {
-            joiner.add(renderNode(child, parameters));
+            joiner.add(renderNode(child, parameters, keysetSeek));
         }
         return joiner.toString();
+    }
+
+    private String tryRenderKeysetSeek(QuerySpec.KeysetSeek seek, List<Object> parameters) {
+        List<QuerySort> sorts = seek.sorts();
+        List<Object> values = seek.cursorValues();
+        int count = sorts.size();
+        if (count == 0) return null;
+        String[] cols = new String[count];
+        boolean allAsc = true;
+        boolean allDesc = true;
+        for (int i = 0; i < count; i++) {
+            if (values.get(i) == null) return null;
+            cols[i] = requireAllowedColumn(sorts.get(i).column());
+            if (sorts.get(i).direction() == QuerySortDirection.DESC) allAsc = false;
+            else allDesc = false;
+        }
+        if (count == 1) {
+            parameters.add(values.get(0));
+            return "(" + cols[0] + (allDesc ? " < ?)" : " > ?)");
+        }
+        if (postgresDialect && (allAsc || allDesc)) {
+            StringJoiner colTuple = new StringJoiner(", ", "(", ")");
+            StringJoiner paramTuple = new StringJoiner(", ", "(", ")");
+            for (int i = 0; i < count; i++) {
+                colTuple.add(cols[i]);
+                paramTuple.add("?");
+                parameters.add(values.get(i));
+            }
+            return "(" + colTuple + (allDesc ? " < " : " > ") + paramTuple + ")";
+        }
+        // Leading-column range envelope + OR expansion enables B-Tree index seek on MSSQL/Oracle/mixed sorts.
+        boolean firstDesc = sorts.get(0).direction() == QuerySortDirection.DESC;
+        parameters.add(values.get(0));
+        StringBuilder sb = new StringBuilder(64 * count);
+        sb.append('(').append(cols[0]).append(firstDesc ? " <= ?" : " >= ?").append(" AND (");
+        for (int branch = 0; branch < count; branch++) {
+            if (branch > 0) sb.append(" OR ");
+            sb.append('(');
+            for (int eq = 0; eq < branch; eq++) {
+                sb.append(cols[eq]).append(" = ? AND ");
+                parameters.add(values.get(eq));
+            }
+            boolean branchDesc = sorts.get(branch).direction() == QuerySortDirection.DESC;
+            sb.append(cols[branch]).append(branchDesc ? " < ?" : " > ?").append(')');
+            parameters.add(values.get(branch));
+        }
+        sb.append("))");
+        return sb.toString();
     }
 
     private String renderFilter(QueryFilter filter, List<Object> parameters) {

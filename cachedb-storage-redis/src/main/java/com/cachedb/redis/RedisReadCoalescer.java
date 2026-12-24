@@ -27,17 +27,22 @@ final class RedisReadCoalescer implements AutoCloseable {
     static final long HARD_SYNC_OVERFLOW_BYTES = 16L * 1024 * 1024;
     private enum Kind { REGULAR, ASYNC_DIRECT, SYNC_DIRECT }
     private static final class Batch {
-        private final List<Request> requests;
+        private final ArrayList<Request> requests;
         private final Kind kind;
         private final DeliveryLease lease;
         Batch(List<Request> requests, Kind kind, DeliveryLease lease) {
-            this.requests = requests instanceof ArrayList<?> ? requests : new ArrayList<>(requests);
+            this.requests = requests instanceof ArrayList<Request> al ? al : new ArrayList<>(requests);
             this.kind = kind; this.lease = lease;
+        }
+        static Batch single(Request request, Kind kind, DeliveryLease lease) {
+            ArrayList<Request> list = new ArrayList<>(1);
+            list.add(request);
+            return new Batch(list, kind, lease);
         }
         List<Request> requests() { return requests; }
         Kind kind() { return kind; }
         boolean synchronousOnly() {
-            for (Request request : requests) if (request.async) return false;
+            for (int i = 0, n = requests.size(); i < n; i++) if (requests.get(i).async) return false;
             return true;
         }
     }
@@ -246,23 +251,33 @@ final class RedisReadCoalescer implements AutoCloseable {
             throw failure;
         }
         if (immediate != null) execute(immediate); // No dispatch, executor hop or parked worker for the first sync read.
+        if (request.isSyncCompleted()) {
+            return request.unwrapSync();
+        }
+        request.syncWaiter = Thread.currentThread();
         try {
-            long remaining = request.deadline - System.nanoTime();
-            if (remaining <= 0 && !request.future.isDone()) throw new TimeoutException();
-            return request.future.get(Math.max(1, remaining), TimeUnit.NANOSECONDS);
-        } catch (TimeoutException timeout) {
-            var failure = timeout(timeout);
-            if (unlink(request)) request.physicallyFinished();
-            request.deliverRaw(null, failure);
-            throw failure;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            if (unlink(request)) request.physicallyFinished();
-            var failure = new JedisConnectionException("Interrupted waiting for Redis point read", interrupted);
-            request.deliverRaw(null, failure);
-            throw failure;
-        } catch (ExecutionException failed) {
-            return RedisReadCoalescer.<RuntimeException, Object>rethrow(failed.getCause());
+            for (;;) {
+                if (request.isSyncCompleted()) {
+                    return request.unwrapSync();
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    if (unlink(request)) request.physicallyFinished();
+                    var failure = new JedisConnectionException(
+                            "Interrupted waiting for Redis point read", new InterruptedException());
+                    request.deliverRaw(null, failure);
+                    throw failure;
+                }
+                long remaining = request.deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    var failure = timeout(new TimeoutException());
+                    if (unlink(request)) request.physicallyFinished();
+                    request.deliverRaw(null, failure);
+                    throw failure;
+                }
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining);
+            }
+        } finally {
+            request.syncWaiter = null;
         }
     }
 
@@ -287,7 +302,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             bypassed.increment();
             return CompletableFuture.failedFuture(rejected("Redis async delivery admission is full"));
         }
-        request.hasAdmission = true;
+        request.markHasAdmission();
         try {
             request.armDeadline();
             Batch immediate = admit(request);
@@ -470,7 +485,7 @@ final class RedisReadCoalescer implements AutoCloseable {
         lock.lock();
         try {
             if (closed) throw rejected("Redis read runtime is closed");
-            if (request.deliveryClaimed.get() || request.deadline - System.nanoTime() <= 0)
+            if (request.isDeliveryClaimed() || request.deadline - System.nanoTime() <= 0)
                 throw timeout(new TimeoutException("Redis point-read admission deadline elapsed"));
             if (!config.enabled()) bypassed.increment();
             boolean fifo = config.enabled() || request.async;
@@ -479,12 +494,12 @@ final class RedisReadCoalescer implements AutoCloseable {
                 throw rejected("Redis reply delivery memory is full inside an inline completion callback");
             if (fifo && !earlierOverflow && queue.isEmpty() && inFlight < maxInFlight && deliveryAvailable()) {
                 inFlight++;
-                return new Batch(List.of(request), Kind.REGULAR, reserveDelivery());
+                return Batch.single(request, Kind.REGULAR, reserveDelivery());
             }
             if (fifo && !earlierOverflow && queueReservations < config.maxQueuedRequests()
                     && request.retainedBytes <= config.maxQueuedBytes() - queuedBytes) {
                 request.queued = true;
-                request.queueReserved = true;
+                request.markQueueReserved();
                 queueReservations++;
                 queue.addLast(request);
                 queuedBytes += request.retainedBytes;
@@ -494,14 +509,14 @@ final class RedisReadCoalescer implements AutoCloseable {
             if (!request.async) {
                 if (firstSyncOverflow != null || !deliveryAvailable()) return awaitSyncOverflow(request);
                 syncDirect++;
-                return new Batch(List.of(request), Kind.SYNC_DIRECT, reserveDelivery());
+                return Batch.single(request, Kind.SYNC_DIRECT, reserveDelivery());
             }
             if (!config.enabled())
                 throw rejected("Redis async singleton FIFO queue is full");
             if (asyncDirect >= config.maxAsyncDirect() || !deliveryAvailable())
                 throw rejected("Redis async direct overflow admission is full");
             asyncDirect++;
-            return new Batch(List.of(request), Kind.ASYNC_DIRECT, reserveDelivery());
+            return Batch.single(request, Kind.ASYNC_DIRECT, reserveDelivery());
         } finally {
             lock.unlock();
         }
@@ -534,7 +549,7 @@ final class RedisReadCoalescer implements AutoCloseable {
                     DeliveryLease lease = reserveDelivery();
                     syncDirect++; // Only actual transport owns this counter, never a memory waiter.
                     signalSyncOverflow();
-                    return new Batch(List.of(request), Kind.SYNC_DIRECT, lease);
+                    return Batch.single(request, Kind.SYNC_DIRECT, lease);
                 }
                 waiter.ready.awaitNanos(remaining);
             }
@@ -588,8 +603,10 @@ final class RedisReadCoalescer implements AutoCloseable {
         List<Request> current = batch.requests();
         var active = new ArrayList<Request>(current.size());
         var keys = new ArrayList<RedisBoundedPointRead.KeyPair>(current.size());
-        for (Request request : current) {
-            if (!request.future.isDone() && request.deadline - System.nanoTime() > 0) {
+        long now = System.nanoTime();
+        for (int i = 0, n = current.size(); i < n; i++) {
+            Request request = current.get(i);
+            if (!request.isDone() && request.deadline - now > 0) {
                 active.add(request);
                 keys.add(new RedisBoundedPointRead.KeyPair(request.entity, request.tombstone, request.needTtl));
             }
@@ -656,13 +673,13 @@ final class RedisReadCoalescer implements AutoCloseable {
                 // Reservations never left this queue's accounting. Reverse insertion preserves FIFO order.
                 for (int i = batch.requests().size() - 1; i >= 0; i--) {
                     Request request = batch.requests().get(i);
-                    if (!closed && !request.deliveryClaimed.get() && request.deadline - System.nanoTime() > 0) {
-                        if (!request.queueReserved) throw new IllegalStateException("Debatch without queue reservation");
+                    if (!closed && !request.isDeliveryClaimed() && request.deadline - System.nanoTime() > 0) {
+                        if (!request.isQueueReserved()) throw new IllegalStateException("Debatch without queue reservation");
                         request.individual = true;
                         request.queued = true;
                         queue.addFirst(request);
                     } else {
-                        request.detached = true;
+                        request.markDetached();
                         releaseQueueReservation(request);
                         abandoned.add(request);
                     }
@@ -689,12 +706,16 @@ final class RedisReadCoalescer implements AutoCloseable {
                     for (Request request : abandoned) if (request.async) request.deliverRaw(null, rejection);
                     abandoned.clear();
                 }
-                Boolean outerOwner = callbackOwner.get();
-                callbackOwner.set(Boolean.TRUE);
-                try { deliverBatch(batch, results, failure); }
-                finally {
-                    if (outerOwner == null) callbackOwner.remove();
-                    else callbackOwner.set(outerOwner);
+                if (synchronousOnly) {
+                    deliverBatch(batch, results, failure);
+                } else {
+                    Boolean outerOwner = callbackOwner.get();
+                    callbackOwner.set(Boolean.TRUE);
+                    try { deliverBatch(batch, results, failure); }
+                    finally {
+                        if (outerOwner == null) callbackOwner.remove();
+                        else callbackOwner.set(outerOwner);
+                    }
                 }
             } finally {
                 try {
@@ -823,7 +844,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             if (request.queued && queue.remove(request)) {
                 request.queued = false;
                 releaseQueueReservation(request);
-                request.detached = true;
+                request.markDetached();
                 return true;
             }
             return false;
@@ -834,14 +855,13 @@ final class RedisReadCoalescer implements AutoCloseable {
 
     /** Caller holds lock; queued origins retain this reservation through any budget-only retry. */
     private void releaseQueueReservation(Request request) {
-        if (!request.queueReserved) return;
-        request.queueReserved = false;
+        if (!request.clearQueueReserved()) return;
         queueReservations--;
         queuedBytes -= request.retainedBytes;
     }
 
     private void releaseQueueReservationAfterIo(Request request) {
-        if (!request.queueReserved) return;
+        if (!request.isQueueReserved()) return;
         lock.lock();
         try { releaseQueueReservation(request); }
         finally { lock.unlock(); }
@@ -902,7 +922,7 @@ final class RedisReadCoalescer implements AutoCloseable {
             queue.clear();
             for (Request request : rejected) {
                 request.queued = false;
-                request.detached = true;
+                request.markDetached();
                 releaseQueueReservation(request);
             }
         } finally {
@@ -942,6 +962,32 @@ final class RedisReadCoalescer implements AutoCloseable {
     }
 
     private final class Request implements DeadlineEntry {
+        private static final int FLAG_ADMISSION_RELEASED = 1 << 0;
+        private static final int FLAG_DELIVERY_CLAIMED   = 1 << 1;
+        private static final int FLAG_PHYSICAL_CLAIMED   = 1 << 2;
+        private static final int FLAG_DEADLINE_ARMED     = 1 << 3;
+        private static final int FLAG_RAW_FINISHED       = 1 << 4;
+        private static final int FLAG_DELIVERY_FINISHED  = 1 << 5;
+        private static final int FLAG_DETACHED           = 1 << 6;
+        private static final int FLAG_HAS_ADMISSION      = 1 << 7;
+        private static final int FLAG_QUEUE_RESERVED     = 1 << 8;
+        private static final int FLAG_SYNC_COMPLETED     = 1 << 9;
+        private static final int FLAG_ALARM_RUNNING      = 1 << 10;
+        private static final int FLAG_ALARM_DONE         = 1 << 11;
+        private static final int ADMISSION_READY_MASK =
+                FLAG_HAS_ADMISSION | FLAG_RAW_FINISHED | FLAG_DELIVERY_FINISHED;
+        private static final int ADMISSION_CHECK_MASK =
+                ADMISSION_READY_MASK | FLAG_ADMISSION_RELEASED | FLAG_ALARM_RUNNING;
+        private static final java.lang.invoke.VarHandle STATE_VH;
+        static {
+            try {
+                STATE_VH = java.lang.invoke.MethodHandles.lookup()
+                        .findVarHandle(Request.class, "state", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+
         final String entity;
         final String tombstone;
         final boolean needTtl;
@@ -950,18 +996,13 @@ final class RedisReadCoalescer implements AutoCloseable {
         final long retainedBytes;
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.timeoutMillis());
         final RedisReadCoalescer owner = RedisReadCoalescer.this;
-        final ReadFuture future = new ReadFuture(this);
-        final CompletableFuture<Void> physical = new CompletableFuture<>();
-        final AtomicBoolean admissionReleased = new AtomicBoolean();
-        final AtomicBoolean deliveryClaimed = new AtomicBoolean();
-        final AtomicBoolean physicalClaimed = new AtomicBoolean();
-        final AtomicInteger alarmState = new AtomicInteger(); // 0 scheduled, 1 expiry worker owns admission, 2 done/cancelled.
-        volatile boolean rawFinished;
-        volatile boolean deliveryFinished;
-        volatile boolean detached; // A removed queued request has no outstanding I/O.
-        volatile boolean hasAdmission;
+        final ReadFuture future;
+        final CompletableFuture<Void> physical;
+        volatile int state;
+        Object syncValue;
+        Throwable syncFailure;
+        volatile Thread syncWaiter;
         boolean queued; // Actual deque membership, guarded by lock.
-        volatile boolean queueReserved; // Held through definite physical completion, including debatching.
         boolean individual; // A budget-only retry must not be merged again.
 
         Request(String entity, String tombstone, boolean needTtl, boolean async, boolean rawBinary) {
@@ -970,21 +1011,75 @@ final class RedisReadCoalescer implements AutoCloseable {
             this.needTtl = needTtl;
             this.async = async;
             this.rawBinary = rawBinary;
-            retainedBytes = 512L + 2L * (entity.length() + tombstone.length());
+            this.retainedBytes = 512L + 2L * (entity.length() + tombstone.length());
+            this.future = async ? new ReadFuture(this) : null;
+            this.physical = async ? new CompletableFuture<>() : null;
+        }
+
+        boolean isDeliveryClaimed() { return (state & FLAG_DELIVERY_CLAIMED) != 0; }
+        boolean isSyncCompleted() { return (state & FLAG_SYNC_COMPLETED) != 0; }
+        boolean isQueueReserved() { return (state & FLAG_QUEUE_RESERVED) != 0; }
+        boolean isDetached() { return (state & FLAG_DETACHED) != 0; }
+        boolean isDone() {
+            return async ? future.isDone() : (state & FLAG_DELIVERY_CLAIMED) != 0;
+        }
+        void markHasAdmission() { STATE_VH.getAndBitwiseOr(this, FLAG_HAS_ADMISSION); }
+        void markQueueReserved() { STATE_VH.getAndBitwiseOr(this, FLAG_QUEUE_RESERVED); }
+        void markDetached() { STATE_VH.getAndBitwiseOr(this, FLAG_DETACHED); }
+        boolean clearQueueReserved() {
+            for (;;) {
+                int s = state;
+                if ((s & FLAG_QUEUE_RESERVED) == 0) return false;
+                if (STATE_VH.compareAndSet(this, s, s & ~FLAG_QUEUE_RESERVED)) return true;
+            }
+        }
+        boolean claimDelivery() {
+            for (;;) {
+                int s = state;
+                if ((s & FLAG_DELIVERY_CLAIMED) != 0) return false;
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_DELIVERY_CLAIMED)) return true;
+            }
+        }
+        private boolean claimPhysical() {
+            for (;;) {
+                int s = state;
+                if ((s & FLAG_PHYSICAL_CLAIMED) != 0) return false;
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_PHYSICAL_CLAIMED)) return true;
+            }
+        }
+        private boolean tryStartExpiry() {
+            for (;;) {
+                int s = state;
+                if ((s & (FLAG_ALARM_RUNNING | FLAG_ALARM_DONE)) != 0) return false;
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_ALARM_RUNNING)) return true;
+            }
+        }
+        private void markExpiryDone() {
+            for (;;) {
+                int s = state;
+                int next = (s & ~FLAG_ALARM_RUNNING) | FLAG_ALARM_DONE;
+                if (STATE_VH.compareAndSet(this, s, next)) return;
+            }
+        }
+        Object unwrapSync() {
+            Throwable f = this.syncFailure;
+            if (f != null) return RedisReadCoalescer.<RuntimeException, Object>rethrow(f);
+            return this.syncValue;
         }
 
         @Override public long deadlineNanos() { return deadline; }
         @Override public void onDeadline() { dispatchExpiry(); }
 
         void armDeadline() {
+            STATE_VH.getAndBitwiseOr(this, FLAG_DEADLINE_ARMED);
             registerDeadline(this);
-            if (deliveryClaimed.get()) removeDeadline(this);
+            if (isDeliveryClaimed()) removeDeadline(this);
         }
 
         void dispatchExpiry() {
-            if (!alarmState.compareAndSet(0, 1)) return;
-            if (deliveryClaimed.get()) {
-                alarmState.set(2);
+            if (!tryStartExpiry()) return;
+            if (isDeliveryClaimed()) {
+                markExpiryDone();
                 releaseAdmission();
                 return;
             }
@@ -996,13 +1091,13 @@ final class RedisReadCoalescer implements AutoCloseable {
                             try { expire(); }
                             finally {
                                 deadlineDeliveries.decrementAndGet();
-                                alarmState.set(2);
+                                markExpiryDone();
                                 releaseAdmission();
                             }
                         });
             } catch (RuntimeException | Error failure) {
                 deadlineDeliveries.decrementAndGet();
-                alarmState.set(2);
+                markExpiryDone();
                 releaseAdmission();
                 LOG.log(System.Logger.Level.ERROR, "Cannot start bounded Redis deadline delivery", failure);
                 throw failure; // JVM thread-creation failure cannot be turned into timer-thread callbacks.
@@ -1010,30 +1105,40 @@ final class RedisReadCoalescer implements AutoCloseable {
         }
 
         void cancelAlarm() {
-            alarmState.compareAndSet(0, 2); // Prevent a cancellation/expiry-start race from bypassing admission.
+            int s = state;
+            if ((s & FLAG_DEADLINE_ARMED) == 0) return;
+            for (;;) {
+                if ((s & (FLAG_ALARM_RUNNING | FLAG_ALARM_DONE)) != 0) break;
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_ALARM_DONE)) break;
+                s = state;
+            }
             removeDeadline(this);
         }
 
         void expire() {
-            if (!deliveryClaimed.compareAndSet(false, true)) return;
+            if (!claimDelivery()) return;
             cancelAlarm();
-            if (unlink(this) || detached) physicallyFinished();
+            if (unlink(this) || isDetached()) physicallyFinished();
             completeClaimed(null, timeout(new TimeoutException("Redis point-read delivery deadline elapsed")));
         }
 
         void physicallyFinished() {
-            if (!physicalClaimed.compareAndSet(false, true)) return;
+            if (!claimPhysical()) return;
             releaseQueueReservationAfterIo(this);
-            try { physical.complete(null); }
-            finally {
-                rawFinished = true;
-                releaseAdmission();
+            if (physical != null) {
+                try { physical.complete(null); }
+                finally {
+                    STATE_VH.getAndBitwiseOr(this, FLAG_RAW_FINISHED);
+                    releaseAdmission();
+                }
+            } else {
+                STATE_VH.getAndBitwiseOr(this, FLAG_RAW_FINISHED);
             }
         }
 
         void deliverRaw(RedisBoundedPointRead.RawRead raw, Throwable failure) {
-            if (!deliveryClaimed.compareAndSet(false, true)) return;
-            cancelAlarm();
+            if (!claimDelivery()) return;
+            if ((state & FLAG_DEADLINE_ARMED) != 0) cancelAlarm();
             Object value = null;
             if (failure == null && raw != null) {
                 value = rawBinary ? raw : raw.toPointRead();
@@ -1042,19 +1147,33 @@ final class RedisReadCoalescer implements AutoCloseable {
         }
 
         void completeClaimed(Object value, Throwable failure) {
+            if (!async) {
+                this.syncValue = value;
+                this.syncFailure = failure;
+                STATE_VH.getAndBitwiseOr(this, FLAG_SYNC_COMPLETED | FLAG_DELIVERY_FINISHED);
+                Thread waiter = this.syncWaiter;
+                if (waiter != null) java.util.concurrent.locks.LockSupport.unpark(waiter);
+                return;
+            }
             try {
                 if (failure == null) future.complete(value);
                 else future.completeExceptionally(failure);
             } finally {
                 // Hold async admission through callbacks and physical completion, without a lock/raw slot.
-                deliveryFinished = true;
+                STATE_VH.getAndBitwiseOr(this, FLAG_DELIVERY_FINISHED);
                 releaseAdmission();
             }
         }
 
         void releaseAdmission() {
-            if (hasAdmission && rawFinished && deliveryFinished && alarmState.get() != 1
-                    && admissionReleased.compareAndSet(false, true)) asyncAdmission.release();
+            for (;;) {
+                int s = state;
+                if ((s & ADMISSION_CHECK_MASK) != ADMISSION_READY_MASK) return;
+                if (STATE_VH.compareAndSet(this, s, s | FLAG_ADMISSION_RELEASED)) {
+                    asyncAdmission.release();
+                    return;
+                }
+            }
         }
     }
 
@@ -1062,15 +1181,15 @@ final class RedisReadCoalescer implements AutoCloseable {
         private final Request request;
         ReadFuture(Request request) { this.request = request; }
         @Override public boolean cancel(boolean mayInterruptIfRunning) {
-            if (isDone() || !request.deliveryClaimed.compareAndSet(false, true)) return isCancelled();
+            if (isDone() || !request.claimDelivery()) return isCancelled();
             request.cancelAlarm();
-            if (unlink(request) || request.detached) request.physicallyFinished();
+            if (unlink(request) || request.isDetached()) request.physicallyFinished();
             boolean cancelled = false;
             try {
                 cancelled = super.cancel(false); // Never interrupt an unrelated request sharing the batch.
                 return cancelled;
             } finally {
-                request.deliveryFinished = true;
+                Request.STATE_VH.getAndBitwiseOr(request, Request.FLAG_DELIVERY_FINISHED);
                 request.releaseAdmission();
             }
         }

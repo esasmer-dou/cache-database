@@ -239,9 +239,10 @@ public final class JdbcTenantPurgeGuard implements Store {
             sql.append(" WITH (HOLDLOCK,ROWLOCK)");
         }
         sql.append(" WHERE ");
+        String pairPred = "(" + InitialSqlTokens.pair(dialect, true) + ")";
         for (int i = 0; i < count; i++) {
             if (i > 0) sql.append(" OR ");
-            sql.append("(scope_token=? AND tenant_token=?)");
+            sql.append(pairPred);
         }
         sql.append(" ORDER BY scope_token, tenant_token");
         if (dialect == JdbcTenantPurgeDialect.ORACLE) {
@@ -666,7 +667,7 @@ public final class JdbcTenantPurgeGuard implements Store {
             UUID owner = UUID.randomUUID();
             try (var statement = prepare(connection, "UPDATE cachedb_tenant_guard SET operation_id=?,"
                     + "lease_epoch=?,lease_owner=?,lease_until=" + dialect.expires(options.leaseSeconds())
-                    + " WHERE scope_token=? AND tenant_token=?")) {
+                    + " WHERE " + InitialSqlTokens.pair(dialect, true))) {
                 statement.setString(1, options.operationId().toString());
                 statement.setLong(2, epoch);
                 statement.setString(3, owner.toString());
@@ -682,7 +683,7 @@ public final class JdbcTenantPurgeGuard implements Store {
         tx(connection -> {
             leaseRow(connection, lease);
             try (var statement = prepare(connection, "UPDATE cachedb_tenant_guard SET lease_until="
-                    + dialect.expires(lease.seconds()) + " WHERE scope_token=? AND tenant_token=?")) {
+                    + dialect.expires(lease.seconds()) + " WHERE " + InitialSqlTokens.pair(dialect, true))) {
                 key(statement, 1, lease.key());
                 exactlyOne(statement.executeUpdate());
             }
@@ -798,7 +799,7 @@ public final class JdbcTenantPurgeGuard implements Store {
             if (current.stage() != Stage.REOPENING || current.newGeneration() != row.generation)
                 throw new ProtectionException(OPERATION_CONFLICT);
             try(var q=prepare(connection,"SELECT verified_generation,last_generation,last_control_epoch,inventory_token,highwater,last_last"
-                    +" FROM cachedb_tenant_allocator WHERE scope_token=? AND tenant_token=?")){
+                    +" FROM cachedb_tenant_allocator WHERE " + InitialSqlTokens.pair(dialect, true))){
                 key(q,1,lease.key());try(var r=q.executeQuery()){
                     if(!r.next() || r.getLong(1)!=row.generation || r.getLong(2)!=row.generation
                             || r.getLong(3)!=lease.epoch() || r.getString(4)==null || r.getLong(5)!=r.getLong(6))
@@ -815,7 +816,7 @@ public final class JdbcTenantPurgeGuard implements Store {
         tx(connection -> {
             // Never clear a newer owner's lease, even after this worker's timeout.
             try (var statement = prepare(connection, "UPDATE cachedb_tenant_guard SET lease_owner=NULL,lease_until=NULL"
-                    + " WHERE scope_token=? AND tenant_token=? AND lease_epoch=? AND lease_owner=?")) {
+                    + " WHERE " + InitialSqlTokens.pair(dialect, true) + " AND lease_epoch=? AND lease_owner=?")) {
                 key(statement, 1, lease.key()); statement.setLong(3, lease.epoch());
                 statement.setString(4, lease.owner().toString()); statement.executeUpdate();
             }
@@ -900,7 +901,7 @@ public final class JdbcTenantPurgeGuard implements Store {
     /** Read DB clock AFTER acquiring the row lock; a pre-lock expression can become stale while waiting. */
     private boolean live(Connection connection, ProtectionKey key) throws SQLException {
         try (var query = prepare(connection, "SELECT CASE WHEN lease_until>" + dialect.now()
-                + " THEN 1 ELSE 0 END FROM cachedb_tenant_guard WHERE scope_token=? AND tenant_token=?")) {
+                + " THEN 1 ELSE 0 END FROM cachedb_tenant_guard WHERE " + InitialSqlTokens.pair(dialect, true))) {
             key(query, 1, key);
             try (var result = query.executeQuery()) {
                 if (!result.next()) throw new ProtectionException(INVALID_PROGRESS);
@@ -928,7 +929,7 @@ public final class JdbcTenantPurgeGuard implements Store {
         }
     }
     private Progress progress(Connection connection, ProtectionKey key) throws SQLException {
-        try (var statement = prepare(connection, "SELECT payload FROM cachedb_purge_progress WHERE scope_token=? AND tenant_token=?")) {
+        try (var statement = prepare(connection, "SELECT payload FROM cachedb_purge_progress WHERE " + InitialSqlTokens.pair(dialect, true))) {
             key(statement, 1, key);
             try (var result = statement.executeQuery()) {
                 if (!result.next()) return null;
@@ -942,7 +943,7 @@ public final class JdbcTenantPurgeGuard implements Store {
     private void writeProgress(Connection connection, ProtectionKey key, Progress progress, boolean insert) throws SQLException {
         byte[] bytes = PurgeProgressCodec.encode(progress);
         String sql = insert ? "INSERT INTO cachedb_purge_progress(payload,scope_token,tenant_token) VALUES (?,?,?)"
-                : "UPDATE cachedb_purge_progress SET payload=? WHERE scope_token=? AND tenant_token=?";
+                : "UPDATE cachedb_purge_progress SET payload=? WHERE " + InitialSqlTokens.pair(dialect, true);
         try (var statement = prepare(connection, sql)) {
             statement.setBinaryStream(1, new ByteArrayInputStream(bytes), bytes.length);
             key(statement, 2, key);
@@ -951,7 +952,7 @@ public final class JdbcTenantPurgeGuard implements Store {
     }
     private void updateGate(Connection connection, ProtectionKey key, long generation, String state) throws SQLException {
         try (var statement = prepare(connection, "UPDATE cachedb_tenant_guard SET generation=?,gate_state=?"
-                + " WHERE scope_token=? AND tenant_token=?")) {
+                + " WHERE " + InitialSqlTokens.pair(dialect, true))) {
             statement.setLong(1, generation); statement.setString(2, state); key(statement, 3, key);
             exactlyOne(statement.executeUpdate());
         }

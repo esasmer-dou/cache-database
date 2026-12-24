@@ -156,6 +156,90 @@ final class RedisProjectionRuntime<P, ID> {
         return codec.binaryWireCodec() && jedis.supportsBinaryTransport();
     }
 
+    boolean canFuseSyncWrite() {
+        return !binding.projection().refreshMode().isAsync()
+                && jedis.supportsBatchUpsertPipeline()
+                && !queryIndexManager.hasCompositeSortIndexes()
+                && queryIndexManager.canPrefetchPriorMeta();
+    }
+
+    String indexMetaKey(ID id) {
+        return keyStrategy.indexMetaKey(metadata.redisNamespace(), id);
+    }
+
+    void appendFusedSyncWrite(
+            AbstractPipeline pipeline,
+            java.util.List<ID> ids,
+            java.util.List<P> projectionsOrNulls,
+            java.util.List<java.util.Map<String, String>> priorMetas) {
+        if (ids == null || ids.isEmpty()) return;
+        long ttlSeconds = cachePolicy.entityTtlSeconds();
+        int effectiveTtlSeconds =
+                ttlSeconds > 0 ? Math.toIntExact(Math.min(Integer.MAX_VALUE, ttlSeconds)) : 0;
+        boolean binary = useBinaryWire();
+        java.util.LinkedHashMap<ID, P> upsertEntities = null;
+        java.util.LinkedHashMap<ID, java.util.Map<String, Object>> upsertCols = null;
+        java.util.LinkedHashMap<ID, java.util.Map<String, String>> upsertPriors = null;
+        ArrayList<String> deleteIds = null;
+        ArrayList<java.util.Map<String, String>> deletePriors = null;
+        for (int i = 0, n = ids.size(); i < n; i++) {
+            ID id = ids.get(i);
+            P projection = projectionsOrNulls.get(i);
+            java.util.Map<String, String> prior = priorMetas != null && i < priorMetas.size() ? priorMetas.get(i) : null;
+            if (projection == null) {
+                if (binary) {
+                    pipeline.del(payloadKeyBytes(id), tombstoneKeyBytes(id));
+                } else {
+                    pipeline.del(payloadKey(id), tombstoneKey(id));
+                }
+                if (deleteIds == null) {
+                    deleteIds = new ArrayList<>();
+                    deletePriors = new ArrayList<>();
+                }
+                deleteIds.add(String.valueOf(id));
+                deletePriors.add(prior);
+            } else {
+                if (binary) {
+                    byte[] keyBytes = payloadKeyBytes(id);
+                    byte[] wireBytes = codec.toWireBytes(projection);
+                    if (effectiveTtlSeconds > 0) {
+                        pipeline.setex(keyBytes, effectiveTtlSeconds, wireBytes);
+                    } else {
+                        pipeline.set(keyBytes, wireBytes);
+                    }
+                    pipeline.del(tombstoneKeyBytes(id));
+                } else {
+                    String encoded = codec.toRedisValue(projection);
+                    String pKey = payloadKey(id);
+                    if (effectiveTtlSeconds > 0) {
+                        pipeline.setex(pKey, effectiveTtlSeconds, encoded);
+                    } else {
+                        pipeline.set(pKey, encoded);
+                    }
+                    pipeline.del(tombstoneKey(id));
+                }
+                if (upsertEntities == null) {
+                    upsertEntities = java.util.LinkedHashMap.newLinkedHashMap(n);
+                    upsertCols = java.util.LinkedHashMap.newLinkedHashMap(n);
+                    upsertPriors = java.util.LinkedHashMap.newLinkedHashMap(n);
+                }
+                upsertEntities.put(id, projection);
+                upsertCols.put(id, com.reactor.cachedb.core.model.DirectEntityColumnMap.viewOrColumns(projection, metadata, codec));
+                upsertPriors.put(id, prior);
+            }
+        }
+        if (upsertEntities != null) {
+            queryIndexManager.appendBatchMutationsWithPriorMeta(pipeline, upsertEntities, upsertCols, upsertPriors);
+        }
+        if (deleteIds != null) {
+            queryIndexManager.appendRemoveByIdsWithPriorMeta(pipeline, deleteIds, deletePriors);
+        }
+    }
+
+    void completeFusedSyncWrite() {
+        invalidateQueryCache();
+    }
+
     void upsert(P projection) {
         if (enqueueAsync(java.util.List.of(projection))) return;
         ID id = metadata.idAccessor().apply(projection);
@@ -492,8 +576,13 @@ final class RedisProjectionRuntime<P, ID> {
         }
         if (binding.projection().refreshMode().isAsync()) {
             if (asyncQueue == null) throw new IllegalStateException("Async projection requires its durable refresh queue");
+            ArrayList<ID> nonNullIds = new ArrayList<>(ids.size());
             for (ID id : ids) {
-                if (id != null) asyncQueue.enqueueDelete(binding.entityName(), binding.projection().name(), id);
+                if (id != null) nonNullIds.add(id);
+            }
+            if (!nonNullIds.isEmpty()) {
+                asyncQueue.enqueueDeleteBatch(
+                        binding.entityName(), java.util.List.of(binding.projection().name()), nonNullIds);
             }
             return;
         }

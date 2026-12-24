@@ -74,6 +74,7 @@ public final class RedisPageCacheManager<T, ID> {
             end
             local incoming = tonumber(ARGV[3])
             local memBudget = tonumber(ARGV[5])
+            local nearBudget = false
             if memBudget > 0 then
                 local curPayload = tonumber(snap[3] or '0') or 0
                 local basePayload = curPayload - prevBytes
@@ -82,6 +83,7 @@ public final class RedisPageCacheManager<T, ID> {
                 local estOverhead = sz * 112 + 256
                 local projected = basePayload + incoming + estOverhead
                 if projected >= math.floor(memBudget * 0.85) then
+                    nearBudget = true
                     local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[1])
                     local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
                     local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
@@ -99,7 +101,7 @@ public final class RedisPageCacheManager<T, ID> {
             if not owner or delta ~= 0 then
                 redis.call('SET', KEYS[3], ARGV[7])
             end
-            return 1
+            return nearBudget and 1 or 2
             """;
 
     private static final int TENANT_BATCH_ADMIT_CHUNK = 256;
@@ -146,22 +148,44 @@ public final class RedisPageCacheManager<T, ID> {
                 initPrev[i] = prevBytes
             end
             local seenId = {}
+            local uniqIds = {}
+            local uniqCount = 0
             local prevMap = {}
-            local newMembers = 0
             local totalDelta = 0
             for i = 1, count do
                 local id = ARGV[4 + (i - 1) * 2 + 1]
                 local incoming = tonumber(ARGV[4 + (i - 1) * 2 + 2]) or 1
                 if not seenId[id] then
                     seenId[id] = true
-                    if redis.call('ZSCORE', KEYS[2], id) == false then
-                        newMembers = newMembers + 1
-                    end
+                    uniqCount = uniqCount + 1
+                    uniqIds[uniqCount] = id
                 end
                 local prev = prevMap[id]
                 if prev == nil then prev = initPrev[i] end
                 totalDelta = totalDelta + (incoming - prev)
                 prevMap[id] = incoming
+            end
+            local newMembers = 0
+            local zmOk = true
+            for i = 1, uniqCount, 500 do
+                local last = math.min(i + 499, uniqCount)
+                if zmOk then
+                    local scores = redis.pcall('ZMSCORE', KEYS[2], unpack(uniqIds, i, last))
+                    if type(scores) == 'table' then
+                        for j = 1, #scores do
+                            if scores[j] == false then newMembers = newMembers + 1 end
+                        end
+                    else
+                        zmOk = false
+                        for j = i, last do
+                            if redis.call('ZSCORE', KEYS[2], uniqIds[j]) == false then newMembers = newMembers + 1 end
+                        end
+                    end
+                else
+                    for j = i, last do
+                        if redis.call('ZSCORE', KEYS[2], uniqIds[j]) == false then newMembers = newMembers + 1 end
+                    end
+                end
             end
             local maxRows = tonumber(ARGV[2]) or 0
             local sz = nil
@@ -172,10 +196,12 @@ public final class RedisPageCacheManager<T, ID> {
             local nextPayload = curPayload + totalDelta
             if nextPayload < 0 then nextPayload = 0 end
             local memBudget = tonumber(ARGV[3]) or 0
+            local nearBudget = false
             if memBudget > 0 then
                 if sz == nil then sz = redis.call('ZCARD', KEYS[2]) end
                 local estOverhead = (sz + newMembers) * 112 + 256
                 if nextPayload + estOverhead >= math.floor(memBudget * 0.85) then
+                    nearBudget = true
                     local m1 = redis.pcall('MEMORY', 'USAGE', KEYS[2])
                     local m2 = redis.pcall('MEMORY', 'USAGE', KEYS[3])
                     local overhead = (type(m1) == 'number' and m1 or 0) + (type(m2) == 'number' and m2 or 0)
@@ -204,7 +230,7 @@ public final class RedisPageCacheManager<T, ID> {
             if mk > 1 then
                 redis.call('MSET', unpack(msetArgs))
             end
-            return 1
+            return nearBudget and 1 or 2
             """;
 
     /**
@@ -567,15 +593,23 @@ public final class RedisPageCacheManager<T, ID> {
         }
     }
 
-    boolean canFuseWriteAccess(CachePolicy policy) {
+    static final int TENANT_DENIED = 0;
+    static final int TENANT_ADMITTED_NEEDS_TOUCH = 1;
+    static final int TENANT_ADMITTED_EXACT = 2;
+
+    boolean canFuseGlobalHotSet(CachePolicy policy) {
         if (producerGuard != null && producerGuard.shouldShedHotSetTracking(metadata.redisNamespace())) {
             return false;
         }
-        RouteCacheContract contract = RouteCacheContext.currentContract();
-        if (contract != null && contract.tenantQuota().bounded()) {
+        return policy.hotEntityLimit() == CachePolicy.DISABLED || policy.hotEntityLimit() > 0;
+    }
+
+    boolean canFuseWriteAccess(CachePolicy policy) {
+        if (!canFuseGlobalHotSet(policy)) {
             return false;
         }
-        return policy.hotEntityLimit() == CachePolicy.DISABLED || policy.hotEntityLimit() > 0;
+        RouteCacheContract contract = RouteCacheContext.currentContract();
+        return contract == null || !contract.tenantQuota().bounded();
     }
 
     RedisHotSetManager.PipelinedAccessHandle appendFusedWriteAccessHandle(
@@ -639,6 +673,11 @@ public final class RedisPageCacheManager<T, ID> {
         if (columns.size() > 10_000 || !payloadBytes.keySet().containsAll(columns.keySet()))
             throw new IllegalArgumentException("Invalid bounded entity access batch");
         recordEntityAccessBatchUnthrottled(columns.keySet());
+        recordTenantAccessBatchOnly(columns, payloadBytes);
+    }
+
+    void recordTenantAccessBatchOnly(Map<ID, Map<String, Object>> columns, Map<ID, Long> payloadBytes) {
+        if (columns == null || columns.isEmpty()) return;
         RouteCacheContract contract = RouteCacheContext.currentContract();
         if (contract != null && contract.tenantQuota().bounded()) {
             var quota = contract.tenantQuota();
@@ -795,6 +834,10 @@ public final class RedisPageCacheManager<T, ID> {
         if (!evictedIds.isEmpty()) {
             removeEvictedEntitiesBatch(evictedIds);
         }
+        recordTenantAccessOnly(id, columns, payloadBytesFallback);
+    }
+
+    void recordTenantAccessOnly(ID id, Map<String, Object> columns, long payloadBytesFallback) {
         RouteCacheContract contract = RouteCacheContext.currentContract();
         if (columns != null && !columns.isEmpty() && contract != null && contract.tenantQuota().bounded()) {
             if (!tryRecordTenantAccessAtomic(id, columns, contract, payloadBytesFallback)) {
@@ -1129,11 +1172,15 @@ public final class RedisPageCacheManager<T, ID> {
         if (policy.admissionEnabled() && policy.hotPolicy().mode() == com.reactor.cachedb.core.cache.EntityHotPolicyMode.COUNT_WINDOW) {
             var fetched = jedis.zrangeWithPayloads(keyStrategy.pageKey(metadata.redisNamespace(), pageWindow.pageNumber()),
                     keyStrategy.tombstoneKey(metadata.redisNamespace(), ""), keyStrategy.entityKey(metadata.redisNamespace(), ""),
-                    false, 0, pageWindow.pageSize());
-            if (fetched.isPresent() && !fetched.get().isEmpty()) {
-                var entities = new ArrayList<T>(fetched.get().size());
-                var ids = new ArrayList<ID>(fetched.get().size());
-                for (String payload : fetched.get()) {
+                    false, 0, pageWindow.pageSize(), true);
+            if (fetched.isPresent()) {
+                List<String> payloads = fetched.get();
+                if (payloads.isEmpty()) {
+                    return Optional.empty();
+                }
+                var entities = new ArrayList<T>(payloads.size());
+                var ids = new ArrayList<ID>(payloads.size());
+                for (String payload : payloads) {
                     T entity = codec.fromRedisValue(payload); entities.add(entity); ids.add(metadata.idAccessor().apply(entity));
                 }
                 recordEntityAccessBatchAsync(ids);
@@ -1386,7 +1433,7 @@ public final class RedisPageCacheManager<T, ID> {
                                 : effectiveCachePolicy.hotEntityLimit() - 1);
     }
 
-    private CachePolicy effectiveCachePolicy() {
+    CachePolicy effectiveCachePolicy() {
         return producerGuard == null
                 ? cachePolicy
                 : producerGuard.effectiveCachePolicy(cachePolicy);
@@ -1416,11 +1463,23 @@ public final class RedisPageCacheManager<T, ID> {
             List<ID> ids,
             List<Map<String, Object>> columnsList,
             List<Long> estimatedPayloadBytesList) {
+        int[] detailed = allowTenantQuotaBatchDetailed(ids, columnsList, estimatedPayloadBytesList);
+        boolean[] results = new boolean[detailed.length];
+        for (int i = 0; i < detailed.length; i++) {
+            results[i] = detailed[i] != TENANT_DENIED;
+        }
+        return results;
+    }
+
+    int[] allowTenantQuotaBatchDetailed(
+            List<ID> ids,
+            List<Map<String, Object>> columnsList,
+            List<Long> estimatedPayloadBytesList) {
         int n = ids.size();
-        boolean[] results = new boolean[n];
+        int[] results = new int[n];
         RouteCacheContract contract = RouteCacheContext.currentContract();
         if (contract == null || !contract.tenantQuota().bounded()) {
-            java.util.Arrays.fill(results, true);
+            java.util.Arrays.fill(results, TENANT_ADMITTED_EXACT);
             return results;
         }
         TenantCacheQuota quota = contract.tenantQuota();
@@ -1429,7 +1488,7 @@ public final class RedisPageCacheManager<T, ID> {
             Object tenantValue = columnValue(columnsList.get(i), quota.tenantColumn());
             if (tenantValue == null) {
                 recordTenantAdmission(contract, "missing-tenant", false);
-                results[i] = false;
+                results[i] = TENANT_DENIED;
             } else {
                 byTenant.computeIfAbsent(tenantValue, ignored -> new ArrayList<>()).add(i);
             }
@@ -1440,7 +1499,7 @@ public final class RedisPageCacheManager<T, ID> {
             int groupSize = indices.size();
             if (groupSize == 1) {
                 int idx = indices.get(0);
-                results[idx] = allowTenantQuota(
+                results[idx] = allowTenantQuotaDetailed(
                         ids.get(idx), columnsList.get(idx), estimatedPayloadBytesList.get(idx));
                 continue;
             }
@@ -1453,17 +1512,18 @@ public final class RedisPageCacheManager<T, ID> {
             for (int start = 0; start < groupSize; start += TENANT_BATCH_ADMIT_CHUNK) {
                 int end = Math.min(groupSize, start + TENANT_BATCH_ADMIT_CHUNK);
                 int chunkSize = end - start;
-                if (tryAllowTenantQuotaBatchChunk(
+                int chunkCode = tryAllowTenantQuotaBatchChunk(
                         ids, estimatedPayloadBytesList, indices, start, chunkSize,
-                        tenantSetKey, payloadBytesKey, lockKey, quota)) {
+                        tenantSetKey, payloadBytesKey, lockKey, quota);
+                if (chunkCode > TENANT_DENIED) {
                     for (int j = start; j < end; j++) {
-                        results[indices.get(j)] = true;
+                        results[indices.get(j)] = chunkCode;
                         recordTenantAdmission(contract, tenantStr, true);
                     }
                 } else {
                     for (int j = start; j < end; j++) {
                         int idx = indices.get(j);
-                        results[idx] = allowTenantQuota(
+                        results[idx] = allowTenantQuotaDetailed(
                                 ids.get(idx), columnsList.get(idx), estimatedPayloadBytesList.get(idx));
                     }
                 }
@@ -1472,7 +1532,7 @@ public final class RedisPageCacheManager<T, ID> {
         return results;
     }
 
-    private boolean tryAllowTenantQuotaBatchChunk(
+    private int tryAllowTenantQuotaBatchChunk(
             List<ID> ids,
             List<Long> estimatedPayloadBytesList,
             List<Integer> indices,
@@ -1503,14 +1563,19 @@ public final class RedisPageCacheManager<T, ID> {
             try {
                 jedis.requireSameSlot(keys);
             } catch (IllegalArgumentException crossSlot) {
-                return false;
+                return TENANT_DENIED;
             }
         }
         try {
             Object raw = jedis.eval(ATOMIC_TENANT_ADMIT_BATCH_SCRIPT, keys, args);
-            return raw instanceof Number num && num.longValue() == 1L;
+            if (raw instanceof Number num) {
+                long code = num.longValue();
+                if (code == 2L) return TENANT_ADMITTED_EXACT;
+                if (code == 1L) return TENANT_ADMITTED_NEEDS_TOUCH;
+            }
+            return TENANT_DENIED;
         } catch (RuntimeException unsupportedOrDenied) {
-            return false;
+            return TENANT_DENIED;
         }
     }
 
@@ -1519,15 +1584,19 @@ public final class RedisPageCacheManager<T, ID> {
     }
 
     boolean allowTenantQuota(ID id, Map<String, Object> columns, long estimatedPayloadBytes) {
+        return allowTenantQuotaDetailed(id, columns, estimatedPayloadBytes) != TENANT_DENIED;
+    }
+
+    int allowTenantQuotaDetailed(ID id, Map<String, Object> columns, long estimatedPayloadBytes) {
         RouteCacheContract contract = RouteCacheContext.currentContract();
         if (contract == null || !contract.tenantQuota().bounded()) {
-            return true;
+            return TENANT_ADMITTED_EXACT;
         }
         TenantCacheQuota quota = contract.tenantQuota();
         Object tenantValue = columnValue(columns, quota.tenantColumn());
         if (tenantValue == null) {
             recordTenantAdmission(contract, "missing-tenant", false);
-            return false;
+            return TENANT_DENIED;
         }
         String tenantSetKey =
                 keyStrategy.tenantHotSetKey(
@@ -1535,10 +1604,10 @@ public final class RedisPageCacheManager<T, ID> {
         String payloadBytesKey =
                 keyStrategy.tenantHotPayloadBytesKey(
                         metadata.redisNamespace(), quota.tenantColumn(), tenantValue);
-        Boolean fastAdmitted = tryAllowTenantQuotaAtomic(
+        int fastCode = tryAllowTenantQuotaAtomic(
                 id, contract, quota, tenantValue, tenantSetKey, payloadBytesKey, estimatedPayloadBytes);
-        if (fastAdmitted != null) {
-            return fastAdmitted.booleanValue();
+        if (fastCode >= 0) {
+            return fastCode;
         }
         try {
             return withTenantAdmissionLock(
@@ -1551,14 +1620,16 @@ public final class RedisPageCacheManager<T, ID> {
                                     tenantValue,
                                     tenantSetKey,
                                     payloadBytesKey,
-                                    estimatedPayloadBytes));
+                                    estimatedPayloadBytes))
+                    ? TENANT_ADMITTED_NEEDS_TOUCH
+                    : TENANT_DENIED;
         } catch (TenantAdmissionBusyException exception) {
             recordTenantAdmission(contract, String.valueOf(tenantValue), false);
-            return false;
+            return TENANT_DENIED;
         }
     }
 
-    private Boolean tryAllowTenantQuotaAtomic(
+    private int tryAllowTenantQuotaAtomic(
             ID id,
             RouteCacheContract contract,
             TenantCacheQuota quota,
@@ -1573,7 +1644,7 @@ public final class RedisPageCacheManager<T, ID> {
             try {
                 jedis.requireSameSlot(keys);
             } catch (IllegalArgumentException crossSlot) {
-                return null;
+                return -1;
             }
         }
         long incoming = Math.max(1L, estimatedPayloadBytes);
@@ -1592,21 +1663,25 @@ public final class RedisPageCacheManager<T, ID> {
                             quota.evictOnBreach() ? "1" : "0",
                             encodedOwner));
         } catch (RuntimeException unsupportedOrDenied) {
-            return null;
+            return -1;
         }
         if (!(raw instanceof Number number)) {
-            return null;
+            return -1;
         }
         long code = number.longValue();
+        if (code == 2L) {
+            recordTenantAdmission(contract, String.valueOf(tenantValue), true);
+            return TENANT_ADMITTED_EXACT;
+        }
         if (code == 1L) {
             recordTenantAdmission(contract, String.valueOf(tenantValue), true);
-            return Boolean.TRUE;
+            return TENANT_ADMITTED_NEEDS_TOUCH;
         }
         if (code == 0L) {
             recordTenantAdmission(contract, String.valueOf(tenantValue), false);
-            return Boolean.FALSE;
+            return TENANT_DENIED;
         }
-        return null;
+        return -1;
     }
 
     private boolean allowTenantQuotaLocked(

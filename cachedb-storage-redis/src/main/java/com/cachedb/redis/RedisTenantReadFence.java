@@ -195,6 +195,9 @@ public final class RedisTenantReadFence implements AutoCloseable {
         });
     }
 
+    record PendingCacheEntry(String id, String payload, long ttlMillis, long version,
+            RedisNearCacheCoordinator.Store.Stamp stamp) {}
+
     public void cache(Ticket ticket, RedisNearCacheCoordinator.Store store, String id,
             String payload, long ttlMillis, long version, RedisNearCacheCoordinator.Store.Stamp stamp) {
         requireStore(store);
@@ -205,6 +208,54 @@ public final class RedisTenantReadFence implements AutoCloseable {
             ticket.read(() -> { store.put(id, frame(ticket) + payload, null, ttlMillis, stamp, version); return null; });
         } catch (RuntimeException rejected) {
             store.invalidate(id);
+            throw rejected;
+        }
+    }
+
+    /**
+     * Single-RTT-validated cache fill after {@code ticket.publish(...)} already proved the open generation
+     * and the caller immediately invokes {@code ticket.complete()} (which performs the post-put fence check).
+     */
+    void cacheAfterPublish(Ticket ticket, RedisNearCacheCoordinator.Store store, String id,
+            String payload, long ttlMillis, long version, RedisNearCacheCoordinator.Store.Stamp stamp) {
+        requireStore(store);
+        requireTicket(ticket);
+        identity(id);
+        Objects.requireNonNull(stamp);
+        try {
+            ticket.compute(() -> { store.put(id, frame(ticket) + payload, null, ttlMillis, stamp, version); return null; });
+        } catch (RuntimeException rejected) {
+            store.invalidate(id);
+            throw rejected;
+        }
+    }
+
+    /**
+     * Batched L1 cache fill for multi-row protected point reads: validates the open generation once
+     * around the entire batch instead of executing 2 Redis Lua RTTs per row.
+     */
+    void cacheBatch(Ticket ticket, RedisNearCacheCoordinator.Store store, List<PendingCacheEntry> entries) {
+        if (entries == null || entries.isEmpty()) return;
+        requireStore(store);
+        requireTicket(ticket);
+        String prefix = frame(ticket);
+        for (int i = 0; i < entries.size(); i++) {
+            PendingCacheEntry e = entries.get(i);
+            identity(e.id());
+            Objects.requireNonNull(e.stamp());
+        }
+        try {
+            ticket.read(() -> {
+                for (int i = 0; i < entries.size(); i++) {
+                    PendingCacheEntry e = entries.get(i);
+                    store.put(e.id(), prefix + e.payload(), null, e.ttlMillis(), e.stamp(), e.version());
+                }
+                return null;
+            });
+        } catch (RuntimeException rejected) {
+            for (int i = 0; i < entries.size(); i++) {
+                store.invalidate(entries.get(i).id());
+            }
             throw rejected;
         }
     }

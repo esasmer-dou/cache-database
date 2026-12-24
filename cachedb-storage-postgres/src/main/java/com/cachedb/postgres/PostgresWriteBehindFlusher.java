@@ -38,9 +38,14 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     private final StoragePerformanceCollector performanceCollector;
     private final FlushExecutionPolicy defaultFlushPolicy;
     private final int adaptiveBatchCeiling;
-    private final java.util.concurrent.locks.ReentrantLock connectionCacheLock =
-            new java.util.concurrent.locks.ReentrantLock();
-    private final java.util.WeakHashMap<Connection, java.util.Set<String>> createdTempTables = new java.util.WeakHashMap<>();
+    private static final int TEMP_RING_SIZE = 64;
+    private static final int TEMP_RING_MASK = TEMP_RING_SIZE - 1;
+    private static final int UNNEST_PREFERRED_MAX_ROWS = 2_048;
+    private record SessionTempEntry(
+            java.lang.ref.WeakReference<Connection> ref, java.util.Set<String> tables) {}
+    private final java.util.concurrent.atomic.AtomicReferenceArray<SessionTempEntry> confirmedTempTables =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(TEMP_RING_SIZE);
+    private final ThreadLocal<ArrayList<String>> pendingTxTempTables = new ThreadLocal<>();
     private final java.util.concurrent.ConcurrentHashMap<PgShapeKey, PgShapePlan> pgShapeCache =
             new java.util.concurrent.ConcurrentHashMap<>(16);
     private final java.util.concurrent.ConcurrentHashMap<PatchShapePlan, PgPatchPlan> pgPatchPlanCache =
@@ -159,7 +164,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             var prepared = prepareWrites(operations);
             initializeWriteFence(prepared);
             try (Connection connection = dataSource.getConnection()) {
-                inTransaction(connection, prepared, null, null, accepted -> {
+                inPostgresTransaction(connection, prepared, accepted -> {
                     int index = 0;
                     while (index < accepted.size()) {
                         var operation = accepted.get(index);
@@ -219,7 +224,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         var prepared = prepareWrites(batchOperations);
         initializeWriteFence(prepared);
         try (Connection connection = dataSource.getConnection()) {
-            inTransaction(connection, prepared, null, null, accepted -> {
+            inPostgresTransaction(connection, prepared, accepted -> {
                 if (hasPatch) {
                     int index = 0;
                     while (index < accepted.size()) {
@@ -309,13 +314,32 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         return "postgres:" + normalizedTag;
     }
 
+    private void inPostgresTransaction(
+            Connection connection,
+            PreparedWrites prepared,
+            BatchWriter work)
+            throws SQLException {
+        ArrayList<String> pending = new ArrayList<>(2);
+        ArrayList<String> previous = pendingTxTempTables.get();
+        pendingTxTempTables.set(pending);
+        try {
+            inTransaction(connection, prepared, null, null, work);
+            if (!pending.isEmpty()) {
+                Connection physical = physicalConnection(connection);
+                for (int i = 0; i < pending.size(); i++) {
+                    markSessionTempTable(physical, pending.get(i));
+                }
+            }
+        } finally {
+            if (previous == null) pendingTxTempTables.remove();
+            else pendingTxTempTables.set(previous);
+        }
+    }
+
     private void delete(Connection connection, QueuedWriteOperation operation) throws SQLException {
-        String sql = dialect.deleteSql(operation);
-        try (PreparedStatement statement = prepareStatement(connection, sql)) {
-            statement.setObject(
-                    1,
-                    JdbcWriteBehindSupport.convertValue(
-                            operation.id(), columnType(operation, operation.idColumn())));
+        PgShapePlan plan = cachedPgShapePlan(operation);
+        try (PreparedStatement statement = prepareStatement(connection, plan.deleteSingleSql())) {
+            JdbcWriteBehindSupport.bindTypedValue(statement, 1, operation.id(), plan.idKind());
             statement.setLong(2, operation.version());
             VersionGuardedWriteSupport.verifySingleOutcome(
                     connection,
@@ -326,30 +350,40 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         }
     }
 
+    private int effectiveCopyThreshold(FlushExecutionPolicy flushPolicy, boolean pg, boolean multiRowEligible) {
+        int configured = flushPolicy.copyThreshold();
+        if (pg && multiRowEligible && configured >= 512) {
+            return Math.max(configured, UNNEST_PREFERRED_MAX_ROWS);
+        }
+        return configured;
+    }
+
     private void flushDeleteBatch(
             Connection connection,
             List<QueuedWriteOperation> operations,
             FlushExecutionPolicy flushPolicy)
             throws SQLException {
         int maxBatchSize = effectiveMaxBatchSize(flushPolicy, operations.size());
+        boolean pg = isRealPostgres(connection);
+        boolean multiRowEligible = flushPolicy.preferMultiRow() && config.postgresMultiRowFlushEnabled();
+        int copyThreshold = effectiveCopyThreshold(flushPolicy, pg, multiRowEligible);
         for (int start = 0; start < operations.size(); start += maxBatchSize) {
             int end = Math.min(operations.size(), start + maxBatchSize);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
             if (flushPolicy.preferCopy()
                     && config.postgresCopyBulkLoadEnabled()
-                    && chunk.size() >= flushPolicy.copyThreshold()) {
+                    && chunk.size() >= copyThreshold) {
                 flushDeleteCopy(connection, chunk);
                 continue;
             }
-            if (flushPolicy.preferMultiRow() && config.postgresMultiRowFlushEnabled()) {
+            if (multiRowEligible) {
                 flushDeleteMultiRow(connection, chunk, flushPolicy.statementRowLimit());
                 continue;
             }
             QueuedWriteOperation template = chunk.get(0);
-            String sql = dialect.deleteSql(template);
-            JdbcWriteBehindSupport.ColumnKind idKind =
-                    JdbcWriteBehindSupport.ColumnKind.fromTypeName(columnType(template, template.idColumn()));
-            try (PreparedStatement statement = prepareStatement(connection, sql)) {
+            PgShapePlan plan = cachedPgShapePlan(template);
+            JdbcWriteBehindSupport.ColumnKind idKind = plan.idKind();
+            try (PreparedStatement statement = prepareStatement(connection, plan.deleteSingleSql())) {
                 for (QueuedWriteOperation operation : chunk) {
                     JdbcWriteBehindSupport.bindTypedValue(statement, 1, operation.id(), idKind);
                     statement.setLong(2, operation.version());
@@ -366,11 +400,22 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
     }
 
     private void upsert(Connection connection, QueuedWriteOperation operation) throws SQLException {
-        List<Map.Entry<String, String>> entries = new ArrayList<>(operation.columns().entrySet());
-        String sql = upsertSql(operation, entries);
-
-        try (PreparedStatement statement = prepareStatement(connection, sql)) {
-            bindUpsert(statement, operation, entries);
+        PgShapePlan plan = cachedPgShapePlan(operation);
+        List<String> colNames = plan.colNames();
+        JdbcWriteBehindSupport.ColumnKind[] kinds = plan.kinds();
+        int colCount = colNames.size();
+        Map<String, String> cols = operation.columns();
+        try (PreparedStatement statement = prepareStatement(connection, plan.upsertSingleSql())) {
+            if (cols instanceof com.reactor.cachedb.core.model.IndexedColumnMap idx
+                    && !idx.hasExtraColumns() && idx.columnNames().equals(colNames)) {
+                for (int i = 0; i < colCount; i++) {
+                    JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, idx.valueAt(i), kinds[i]);
+                }
+            } else {
+                for (int i = 0; i < colCount; i++) {
+                    JdbcWriteBehindSupport.bindTypedValue(statement, i + 1, cols.get(colNames.get(i)), kinds[i]);
+                }
+            }
             VersionGuardedWriteSupport.verifySingleOutcome(
                     connection,
                     entityRegistry,
@@ -389,6 +434,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         boolean copyEligible = flushPolicy.preferCopy() && config.postgresCopyBulkLoadEnabled();
         boolean pg = isRealPostgres(connection);
         boolean multiRowEligible = flushPolicy.preferMultiRow() && config.postgresMultiRowFlushEnabled();
+        int copyThreshold = effectiveCopyThreshold(flushPolicy, pg, multiRowEligible);
         for (int start = 0; start < operations.size(); start += maxBatchSize) {
             int end = Math.min(operations.size(), start + maxBatchSize);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
@@ -397,11 +443,11 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                     : flushPolicy.statementRowLimit();
             for (List<QueuedWriteOperation> distinctChunk :
                     partitionDistinctIdentityBatches(chunk, distinctLimit)) {
-                if (copyEligible && distinctChunk.size() >= flushPolicy.copyThreshold()) {
+                if (copyEligible && distinctChunk.size() >= copyThreshold) {
                     flushUpsertCopy(connection, distinctChunk);
                     continue;
                 }
-                if (flushPolicy.preferMultiRow() && config.postgresMultiRowFlushEnabled()) {
+                if (multiRowEligible) {
                     flushUpsertMultiRow(connection, distinctChunk, flushPolicy.statementRowLimit());
                     continue;
                 }
@@ -446,7 +492,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             throws SQLException {
         int rowLimit = Math.max(1, rowLimitOverride);
         boolean pg = isRealPostgres(connection);
-        int effectiveLimit = pg ? Math.max(rowLimit, 512) : rowLimit;
+        int effectiveLimit = pg ? Math.max(rowLimit, UNNEST_PREFERRED_MAX_ROWS) : rowLimit;
         for (int start = 0; start < operations.size(); start += effectiveLimit) {
             int end = Math.min(operations.size(), start + effectiveLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
@@ -507,7 +553,7 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             throws SQLException {
         int rowLimit = Math.max(1, rowLimitOverride);
         boolean pg = isRealPostgres(connection);
-        int effectiveLimit = pg ? Math.max(rowLimit, 512) : rowLimit;
+        int effectiveLimit = pg ? Math.max(rowLimit, UNNEST_PREFERRED_MAX_ROWS) : rowLimit;
         for (int start = 0; start < operations.size(); start += effectiveLimit) {
             int end = Math.min(operations.size(), start + effectiveLimit);
             List<QueuedWriteOperation> chunk = operations.subList(start, end);
@@ -1014,22 +1060,67 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
         }
     }
 
+    private static int tempRingSlot(Connection physical) {
+        int h = System.identityHashCode(physical);
+        return (h ^ (h >>> 16)) & TEMP_RING_MASK;
+    }
+
     private boolean hasSessionTempTable(Connection physical, String tableName) {
-        connectionCacheLock.lock();
-        try {
-            var set = createdTempTables.get(physical);
-            return set != null && set.contains(tableName);
-        } finally {
-            connectionCacheLock.unlock();
+        ArrayList<String> pending = pendingTxTempTables.get();
+        if (pending != null && pending.contains(tableName)) {
+            return true;
         }
+        SessionTempEntry entry = confirmedTempTables.get(tempRingSlot(physical));
+        return entry != null && entry.ref().get() == physical && entry.tables().contains(tableName);
+    }
+
+    private void recordTxTempTable(Connection physical, String tableName) {
+        ArrayList<String> pending = pendingTxTempTables.get();
+        if (pending != null) {
+            if (!pending.contains(tableName)) {
+                pending.add(tableName);
+            }
+            return;
+        }
+        markSessionTempTable(physical, tableName);
     }
 
     private void markSessionTempTable(Connection physical, String tableName) {
-        connectionCacheLock.lock();
-        try {
-            createdTempTables.computeIfAbsent(physical, ignored -> new java.util.HashSet<>()).add(tableName);
-        } finally {
-            connectionCacheLock.unlock();
+        int slot = tempRingSlot(physical);
+        for (int attempt = 0; attempt < 4; attempt++) {
+            SessionTempEntry current = confirmedTempTables.get(slot);
+            java.util.Set<String> nextTables;
+            if (current != null && current.ref().get() == physical) {
+                if (current.tables().contains(tableName)) {
+                    return;
+                }
+                java.util.HashSet<String> merged = new java.util.HashSet<>(current.tables());
+                merged.add(tableName);
+                nextTables = java.util.Set.copyOf(merged);
+            } else {
+                nextTables = java.util.Set.of(tableName);
+            }
+            SessionTempEntry updated = new SessionTempEntry(new java.lang.ref.WeakReference<>(physical), nextTables);
+            if (confirmedTempTables.compareAndSet(slot, current, updated)) {
+                return;
+            }
+        }
+    }
+
+    private void evictSessionTempTable(Connection physical, String tableName) {
+        int slot = tempRingSlot(physical);
+        SessionTempEntry current = confirmedTempTables.get(slot);
+        if (current != null && current.ref().get() == physical && current.tables().contains(tableName)) {
+            if (current.tables().size() == 1) {
+                confirmedTempTables.compareAndSet(slot, current, null);
+            } else {
+                java.util.HashSet<String> reduced = new java.util.HashSet<>(current.tables());
+                reduced.remove(tableName);
+                confirmedTempTables.compareAndSet(
+                        slot,
+                        current,
+                        new SessionTempEntry(current.ref(), java.util.Set.copyOf(reduced)));
+            }
         }
     }
 
@@ -1093,7 +1184,6 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
             throws SQLException {
         QueuedWriteOperation template = operations.get(0);
         PgShapePlan plan = cachedPgShapePlan(template);
-        List<String> columns = plan.colNames();
         String stagingTable = plan.deleteCopyStagingTable();
         Connection physical = physicalConnection(connection);
         if (!hasSessionTempTable(physical, stagingTable)) {
@@ -1109,16 +1199,23 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                                     + " BIGINT) ON COMMIT DELETE ROWS")) {
                 createStatement.executeUpdate();
             }
-            markSessionTempTable(physical, stagingTable);
+            recordTxTempTable(physical, stagingTable);
         }
-        streamDeleteCsv(connection, plan.deleteCopySql(), stagingTable, operations);
-        try (PreparedStatement statement = prepareStatement(connection, plan.deleteCopyMergeSql())) {
-            VersionGuardedWriteSupport.verifyAggregateOutcome(
-                    connection,
-                    entityRegistry,
-                    operations,
-                    statement.executeUpdate(),
-                    config.statementTimeoutSeconds());
+        try {
+            streamDeleteCsv(connection, plan.deleteCopySql(), stagingTable, operations);
+            try (PreparedStatement statement = prepareStatement(connection, plan.deleteCopyMergeSql())) {
+                VersionGuardedWriteSupport.verifyAggregateOutcome(
+                        connection,
+                        entityRegistry,
+                        operations,
+                        statement.executeUpdate(),
+                        config.statementTimeoutSeconds());
+            }
+        } catch (SQLException failure) {
+            if ("42P01".equals(failure.getSQLState())) {
+                evictSessionTempTable(physical, stagingTable);
+            }
+            throw failure;
         }
     }
 
@@ -1140,16 +1237,23 @@ public final class PostgresWriteBehindFlusher extends AbstractJdbcWriteBehindFlu
                                     + " INCLUDING DEFAULTS) ON COMMIT DELETE ROWS")) {
                 createStatement.executeUpdate();
             }
-            markSessionTempTable(physical, stagingTable);
+            recordTxTempTable(physical, stagingTable);
         }
-        streamUpsertCsv(connection, plan.upsertCopySql(), stagingTable, columns, operations);
-        try (PreparedStatement statement = prepareStatement(connection, plan.upsertCopyMergeSql())) {
-            VersionGuardedWriteSupport.verifyAggregateOutcome(
-                    connection,
-                    entityRegistry,
-                    operations,
-                    statement.executeUpdate(),
-                    config.statementTimeoutSeconds());
+        try {
+            streamUpsertCsv(connection, plan.upsertCopySql(), stagingTable, columns, operations);
+            try (PreparedStatement statement = prepareStatement(connection, plan.upsertCopyMergeSql())) {
+                VersionGuardedWriteSupport.verifyAggregateOutcome(
+                        connection,
+                        entityRegistry,
+                        operations,
+                        statement.executeUpdate(),
+                        config.statementTimeoutSeconds());
+            }
+        } catch (SQLException failure) {
+            if ("42P01".equals(failure.getSQLState())) {
+                evictSessionTempTable(physical, stagingTable);
+            }
+            throw failure;
         }
     }
 

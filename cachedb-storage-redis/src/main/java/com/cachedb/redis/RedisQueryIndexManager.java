@@ -279,6 +279,97 @@ public final class RedisQueryIndexManager<T, ID> {
             """;
 
     /**
+     * 1-RTT fused composite seek + payload/tombstone/(optional tenant) MGET when all namespace keys
+     * share the same hash-slot (or standalone). Preserves exact fence, signature, long53, probe, and byte budgets.
+     *
+     * <p>KEYS: [1..6] same as COMPOSITE_RANGE, optional [7]=long53Key, then last 2 (or 3) keys =
+     * entityPrefix, tombstonePrefix [, versionPrefix].
+     * <p>ARGV: [1..9] same as COMPOSITE_RANGE, [10]=long53Expected (or ''), [11]=tenant (or ''), [12]=hasLong53 ('1'|'0').
+     */
+    private static final String COMPOSITE_RANGE_PAYLOADS = """
+            if redis.call('EXISTS',KEYS[3])~=0 or redis.call('HLEN',KEYS[4])~=0
+              or redis.call('EXISTS',KEYS[5])~=0 or redis.call('GET',KEYS[6])~=ARGV[9] then
+              return {-1,{},{},{},{}} end
+            local hasLong53=ARGV[12]=='1'
+            local pOff=hasLong53 and 7 or 6
+            if hasLong53 then
+              if redis.call('TYPE',KEYS[7]).ok~='string' or redis.call('GET',KEYS[7])~=ARGV[10] then return {-1,{},{},{},{}} end
+            end
+            local entPrefix=KEYS[pOff+1]
+            local tombPrefix=KEYS[pOff+2]
+            local tenant=ARGV[11]
+            local hasTenant=tenant~=''
+            local verPrefix=hasTenant and KEYS[pOff+3] or ''
+            local total=redis.call('ZCARD',KEYS[1])
+            if redis.call('SCARD',KEYS[2])~=total then return {-1,{},{},{},{}} end
+            local first=0
+            if ARGV[1]~='-inf' then first=redis.call('ZCOUNT',KEYS[1],'-inf','('..ARGV[1]) end
+            local last=total-1
+            if ARGV[2]~='+inf' then last=redis.call('ZCOUNT',KEYS[1],'-inf',ARGV[2])-1 end
+            local reverse=ARGV[6]=='1'
+            if ARGV[3]=='1' then
+              local score=tonumber(ARGV[4])
+              local member=ARGV[5]
+              local lo=first
+              local hi=last+1
+              local probes=0
+              while lo<hi do
+                probes=probes+1
+                if probes>64 then return redis.error_reply('Composite seek probe budget exceeded') end
+                local mid=math.floor(lo+(hi-lo)/2)
+                local tuple=redis.call('ZRANGE',KEYS[1],mid,mid,'WITHSCORES')
+                local value=tonumber(tuple[2])
+                local before=value<score or (value==score and
+                    (tuple[1]<member or (not reverse and tuple[1]==member)))
+                if before then lo=mid+1 else hi=mid end
+              end
+              if reverse then last=lo-1 else first=lo end
+            end
+            if first>last then return {0,{},{},{},{}} end
+            local count=tonumber(ARGV[7])
+            local available=last-first+1
+            local values
+            if reverse then
+              local start=total-1-last
+              values=redis.call('ZREVRANGE',KEYS[1],start,start+math.min(count,available)-1,'WITHSCORES')
+            else
+              values=redis.call('ZRANGE',KEYS[1],first,first+math.min(count,available)-1,'WITHSCORES')
+            end
+            local maxBytes=tonumber(ARGV[8])
+            local bytes=0
+            local n=math.floor(#values/2)
+            for i=1,#values do bytes=bytes+#values[i] end
+            if bytes>maxBytes then return redis.error_reply('Composite ID reply byte budget exceeded') end
+            local payloads={}; local tombstones={}; local owners={}
+            if n>0 then
+              local stride=hasTenant and 3 or 2
+              for base=1,n,128 do
+                local finish=math.min(n,base+127)
+                local mkeys={}
+                local idx=0
+                for i=base,finish do
+                  local id=values[i*2-1]
+                  idx=idx+1; mkeys[idx]=entPrefix..id
+                  idx=idx+1; mkeys[idx]=tombPrefix..id
+                  if hasTenant then idx=idx+1; mkeys[idx]=verPrefix..id..':tenant' end
+                end
+                local vals=redis.call('MGET',unpack(mkeys))
+                local k=0
+                for i=base,finish do
+                  local p=vals[k+1]; local t=vals[k+2]; local o=hasTenant and vals[k+3] or false
+                  k=k+stride
+                  if p then bytes=bytes+#p end
+                  if t then bytes=bytes+#t end
+                  if o then bytes=bytes+#o end
+                  if bytes>maxBytes then return {-1,{},{},{},{}} end
+                  payloads[i]=p; tombstones[i]=t; if hasTenant then owners[i]=o end
+                end
+              end
+            end
+            return {available>count and 1 or 0,values,payloads,tombstones,owners}
+            """;
+
+    /**
      * Additive repository integration point. Empty means NOT a result: discard all
      * partial work and execute the complete legacy/fail-closed fallback. Admission
      * must be side-effect-free; payloads are already fetched and must not be re-read.
@@ -323,11 +414,50 @@ public final class RedisQueryIndexManager<T, ID> {
         int examined = 0;
         long[] bytes = {0};
         CompositePosition position = after;
+        String ns = metadata.redisNamespace();
+        String entPrefix = keyStrategy.entityKey(ns, "");
+        String tombPrefix = keyStrategy.tombstoneKey(ns, "");
+        String verPrefix = tenant == null ? null : keyStrategy.versionKey(ns, "");
+        boolean canFuseCompositePayloads = canFuseCompositePayloads(plan, entPrefix, tombPrefix, verPrefix);
+        try {
         for (int round = 1; round <= COMPOSITE_MAX_ROUNDS; round++) {
             compositeDeadline(query, started);
             int count = Math.min(2500, COMPOSITE_MAX_EXAMINED_IDS - examined);
             count = Math.min(count, Math.max(64, (target + 1 - accepted.size()) * 2));
             if (count < 1) return compositeFallback();
+            if (canFuseCompositePayloads) {
+                CompositePayloadBatch fused = compositeBatchWithPayloads(
+                        plan, position, count, COMPOSITE_MAX_BYTES - bytes[0], entPrefix, tombPrefix, verPrefix, tenant);
+                if (fused.blocked()) return compositeFallback();
+                List<CompositePosition> positions = fused.positions();
+                examined += positions.size();
+                for (int i = 0; i < positions.size(); i++) {
+                    CompositePosition observed = positions.get(i);
+                    bytes[0] += com.reactor.cachedb.core.codec.Utf8Length.of(observed.id()) + 32L;
+                    String payload = fused.payloads().get(i);
+                    String tomb = fused.tombstones().get(i);
+                    String owner = tenant == null ? null : fused.owners().get(i);
+                    if (payload != null) bytes[0] += com.reactor.cachedb.core.codec.Utf8Length.of(payload);
+                    if (tomb != null) bytes[0] += com.reactor.cachedb.core.codec.Utf8Length.of(tomb);
+                    if (owner != null) bytes[0] += com.reactor.cachedb.core.codec.Utf8Length.of(owner);
+                    if (bytes[0] > COMPOSITE_MAX_BYTES) return compositeFallback();
+                    position = observed;
+                    if (payload == null || tomb != null) {
+                        if (requirePayloads) throw new CompositePayloadDivergenceException();
+                        continue;
+                    }
+                    if (tenant != null && !tenant.equals(owner)) continue;
+                    T entity = codec.fromRedisValue(payload);
+                    if (!observed.id().equals(String.valueOf(metadata.idAccessor().apply(entity))))
+                        return compositeFallback();
+                    if (tenant != null && !tenant.equals(metadata.extractTenantId(entity))) continue;
+                    if (!matchesCompositeRow(entity, plan, observed, query, admission)) continue;
+                    accepted.add(new CompositeRow<>(entity, observed));
+                    if (accepted.size() > target) return compositeWindow(accepted, query, true, round, examined);
+                }
+                if (!fused.hasMore()) return compositeWindow(accepted, query, false, round, examined);
+                continue;
+            }
             CompositeBatch batch = compositeBatch(plan, position, count, COMPOSITE_MAX_BYTES - bytes[0]);
             if (batch.blocked()) return compositeFallback();
             examined += batch.positions().size();
@@ -339,9 +469,9 @@ public final class RedisQueryIndexManager<T, ID> {
                 var readKeys = new ArrayList<String>((end - base) * (tenant == null ? 2 : 3));
                 for (int i = base; i < end; i++) {
                     String id = batch.positions().get(i).id();
-                    readKeys.add(keyStrategy.entityKey(metadata.redisNamespace(), id));
-                    readKeys.add(keyStrategy.tombstoneKey(metadata.redisNamespace(), id));
-                    if (tenant != null) readKeys.add(keyStrategy.versionKey(metadata.redisNamespace(), id) + ":tenant");
+                    readKeys.add(keyStrategy.entityKey(ns, id));
+                    readKeys.add(keyStrategy.tombstoneKey(ns, id));
+                    if (tenant != null) readKeys.add(keyStrategy.versionKey(ns, id) + ":tenant");
                 }
                 if (bytes[0] >= COMPOSITE_MAX_BYTES) return compositeFallback();
                 List<String> values = jedis.boundedMget(readKeys, COMPOSITE_MAX_BYTES - bytes[0]);
@@ -362,30 +492,7 @@ public final class RedisQueryIndexManager<T, ID> {
                     if (!observed.id().equals(String.valueOf(metadata.idAccessor().apply(entity))))
                         return compositeFallback();
                     if (tenant != null && !tenant.equals(metadata.extractTenantId(entity))) continue;
-                    Object sortVal;
-                    boolean matched;
-                    if (codec.directColumnAccess()) {
-                        sortVal = codec.entityColumnValue(entity, plan.sortColumn());
-                        if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
-                                metadata.columnTypes().get(plan.sortColumn()), sortVal))
-                            return compositeFallback();
-                        Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
-                        if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
-                            return compositeFallback();
-                        matched = queryEvaluator.matches(entity, codec, query.rootGroup());
-                    } else {
-                        Map<String, Object> columns = codec.toColumns(entity);
-                        sortVal = columns.get(plan.sortColumn());
-                        if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
-                                metadata.columnTypes().get(plan.sortColumn()), sortVal))
-                            return compositeFallback();
-                        Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
-                        if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
-                            return compositeFallback();
-                        matched = queryEvaluator.matches(columns, query.rootGroup());
-                    }
-                    // Widened score bounds avoid dropping values rounded to the same double.
-                    if (!matched || !admission.test(entity)) continue;
+                    if (!matchesCompositeRow(entity, plan, observed, query, admission)) continue;
                     accepted.add(new CompositeRow<>(entity, observed));
                     if (accepted.size() > target) return compositeWindow(accepted, query, true, round, examined);
                 }
@@ -393,6 +500,129 @@ public final class RedisQueryIndexManager<T, ID> {
             if (!batch.hasMore()) return compositeWindow(accepted, query, false, round, examined);
         }
         return compositeFallback();
+        } catch (CompositeFallbackSignal fallback) {
+            return compositeFallback();
+        }
+    }
+
+    private boolean matchesCompositeRow(
+            T entity, CompositePlan plan, CompositePosition observed, QuerySpec query, java.util.function.Predicate<T> admission) {
+        Object sortVal;
+        boolean matched;
+        if (codec.directColumnAccess()) {
+            sortVal = codec.entityColumnValue(entity, plan.sortColumn());
+            if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
+                    metadata.columnTypes().get(plan.sortColumn()), sortVal))
+                throw new CompositeFallbackSignal();
+            Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
+            if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
+                throw new CompositeFallbackSignal();
+            matched = queryEvaluator.matches(entity, codec, query.rootGroup());
+        } else {
+            Map<String, Object> columns = codec.toColumns(entity);
+            sortVal = columns.get(plan.sortColumn());
+            if (!com.reactor.cachedb.core.query.RedisLexicalScoreContract.matchesRuntimeType(
+                    metadata.columnTypes().get(plan.sortColumn()), sortVal))
+                throw new CompositeFallbackSignal();
+            Double score = RedisScoreSupport.toScore(metadata.columnTypes(), plan.sortColumn(), sortVal);
+            if (score == null || !Double.isFinite(score) || Double.compare(score == 0d ? 0d : score, observed.score()) != 0)
+                throw new CompositeFallbackSignal();
+            matched = queryEvaluator.matches(columns, query.rootGroup());
+        }
+        return matched && admission.test(entity);
+    }
+
+    private static final class CompositeFallbackSignal extends RuntimeException {
+        CompositeFallbackSignal() { super(null, null, false, false); }
+    }
+
+    private boolean canFuseCompositePayloads(CompositePlan plan, String entPrefix, String tombPrefix, String verPrefix) {
+        if (!jedis.clustered()) return true;
+        int start = entPrefix.indexOf('{');
+        int end = start >= 0 ? entPrefix.indexOf('}', start + 1) : -1;
+        if (start < 0 || end <= start + 1) return false;
+        String tag = entPrefix.substring(start, end + 1);
+        if (!plan.sortKey().contains(tag) || !tombPrefix.contains(tag)) return false;
+        if (verPrefix != null && !verPrefix.contains(tag)) return false;
+        var check = verPrefix != null
+                ? List.of(plan.sortKey(), entPrefix, tombPrefix, verPrefix)
+                : List.of(plan.sortKey(), entPrefix, tombPrefix);
+        try {
+            jedis.requireSameSlot(check);
+            return true;
+        } catch (IllegalArgumentException crossSlot) {
+            return false;
+        }
+    }
+
+    private record CompositePayloadBatch(
+            List<CompositePosition> positions,
+            List<String> payloads,
+            List<String> tombstones,
+            List<String> owners,
+            boolean hasMore,
+            boolean blocked) {}
+
+    private CompositePayloadBatch compositeBatchWithPayloads(
+            CompositePlan plan,
+            CompositePosition after,
+            int count,
+            long remainingBytes,
+            String entPrefix,
+            String tombPrefix,
+            String verPrefix,
+            String tenant) {
+        if (remainingBytes < 1) throw new IllegalStateException("Composite read byte budget exhausted");
+        var fenceKeys = compositeFence.identityKeys();
+        boolean hasLong53 = plan.long53Key() != null;
+        ArrayList<String> keys = new ArrayList<>(hasLong53 ? 10 : 9);
+        keys.add(plan.sortKey());
+        keys.add(plan.exactKey());
+        keys.add(fenceKeys.get(0));
+        keys.add(fenceKeys.get(1));
+        keys.add(keyStrategy.indexDegradedKey(metadata.redisNamespace()));
+        keys.add(keyStrategy.compositeIndexSignatureKey(metadata.redisNamespace()));
+        if (hasLong53) keys.add(plan.long53Key());
+        keys.add(entPrefix);
+        keys.add(tombPrefix);
+        if (tenant != null) keys.add(verPrefix);
+        List<String> args = List.of(
+                plan.minimum(), plan.maximum(), after == null ? "0" : "1",
+                after == null ? "0" : Double.toString(after.score()), after == null ? "" : after.id(),
+                plan.descending() ? "1" : "0", Integer.toString(count), Long.toString(remainingBytes),
+                compositeSignature, hasLong53 ? RedisCompositeMigrationFence.LONG53_VERIFIED : "",
+                tenant == null ? "" : tenant, hasLong53 ? "1" : "0");
+        jedis.requireSameSlot(keys);
+        Object response = jedis.eval(COMPOSITE_RANGE_PAYLOADS, keys, args);
+        List<?> result = (List<?>) response;
+        long status = ((Number) result.get(0)).longValue();
+        if (status == -1) return new CompositePayloadBatch(List.of(), List.of(), List.of(), List.of(), false, true);
+        if (status != 0 && status != 1) throw new IllegalStateException("Invalid composite window status");
+        List<?> values = (List<?>) result.get(1);
+        if (values.size() > count * 2 || values.size() % 2 != 0)
+            throw new IllegalStateException("Invalid bounded composite response");
+        int n = values.size() / 2;
+        var positions = new ArrayList<CompositePosition>(n);
+        for (int i = 0; i < values.size(); i += 2) {
+            positions.add(new CompositePosition(Double.parseDouble(values.get(i + 1).toString()), values.get(i).toString()));
+        }
+        List<?> rawPayloads = (List<?>) result.get(2);
+        List<?> rawTombstones = (List<?>) result.get(3);
+        List<?> rawOwners = tenant == null ? List.of() : (List<?>) result.get(4);
+        var payloads = new ArrayList<String>(n);
+        var tombstones = new ArrayList<String>(n);
+        var owners = tenant == null ? List.<String>of() : new ArrayList<String>(n);
+        for (int i = 0; i < n; i++) {
+            Object p = i < rawPayloads.size() ? rawPayloads.get(i) : null;
+            Object t = i < rawTombstones.size() ? rawTombstones.get(i) : null;
+            payloads.add(p == null || Boolean.FALSE.equals(p) ? null : p.toString());
+            tombstones.add(t == null || Boolean.FALSE.equals(t) ? null : t.toString());
+            if (tenant != null) {
+                Object o = i < rawOwners.size() ? rawOwners.get(i) : null;
+                owners.add(o == null || Boolean.FALSE.equals(o) ? null : o.toString());
+            }
+        }
+        return new CompositePayloadBatch(positions, payloads, tombstones, owners, status != 0, false);
     }
 
     public static int compareCompositePositions(CompositePosition left, CompositePosition right, boolean descending) {
@@ -972,6 +1202,8 @@ public final class RedisQueryIndexManager<T, ID> {
     private final EntityMetadata<T, ID> metadata;
     private final EntityCodec<T> codec;
     private final RedisKeyStrategy keyStrategy;
+    private final RedisBinaryKeyPrefixes binaryKeyPrefixes;
+    private final ConcurrentHashMap<String, RedisBinaryKeyPrefixes> targetBinaryPrefixes = new ConcurrentHashMap<>(4);
     private final EntityRegistry entityRegistry;
     private final QueryIndexConfig config;
     private final RelationConfig relationConfig;
@@ -1066,6 +1298,7 @@ public final class RedisQueryIndexManager<T, ID> {
         com.reactor.cachedb.core.crypto.EncryptedStorageChecks.requireBound(metadata, codec);
         this.codec = com.reactor.cachedb.core.codec.PayloadEntityCodec.wrap(codec, metadata, metadata.compressionThresholdBytes());
         this.keyStrategy = keyStrategy;
+        this.binaryKeyPrefixes = RedisBinaryKeyPrefixes.forStandardLayout(keyStrategy, metadata.redisNamespace());
         this.entityRegistry = entityRegistry;
         this.config = config;
         this.relationConfig = relationConfig;
@@ -1162,6 +1395,15 @@ public final class RedisQueryIndexManager<T, ID> {
             Map<ID, Map<String, Object>> precomputedColumns,
             Map<ID, Map<String, String>> priorMetas,
             java.util.function.Consumer<AbstractPipeline> fusedWriteTail) {
+        return reindexBatchWithPriorMeta(entities, precomputedColumns, priorMetas, fusedWriteTail, false);
+    }
+
+    boolean reindexBatchWithPriorMeta(
+            Map<ID, T> entities,
+            Map<ID, Map<String, Object>> precomputedColumns,
+            Map<ID, Map<String, String>> priorMetas,
+            java.util.function.Consumer<AbstractPipeline> fusedWriteTail,
+            boolean alwaysRunTail) {
         if (entities == null || entities.isEmpty()) {
             return false;
         }
@@ -1177,7 +1419,7 @@ public final class RedisQueryIndexManager<T, ID> {
             }
         }
         try {
-            return reindexEntitiesWithPriorMeta(entities, precomputedColumns, priorMetas, fusedWriteTail);
+            return reindexEntitiesWithPriorMeta(entities, precomputedColumns, priorMetas, fusedWriteTail, alwaysRunTail);
         } catch (RuntimeException exception) {
             markIndexFeaturesDegradedSafely();
             return false;
@@ -1188,7 +1430,8 @@ public final class RedisQueryIndexManager<T, ID> {
             Map<ID, T> unique,
             Map<ID, Map<String, Object>> precomputedColumns,
             Map<ID, Map<String, String>> priorMetas,
-            java.util.function.Consumer<AbstractPipeline> fusedWriteTail) {
+            java.util.function.Consumer<AbstractPipeline> fusedWriteTail,
+            boolean alwaysRunTail) {
         if (unique.isEmpty()) return false;
         if (shouldShedIndexWrites()) {
             for (ID id : unique.keySet()) removeById(id);
@@ -1224,17 +1467,21 @@ public final class RedisQueryIndexManager<T, ID> {
             plans.add(plan);
             changed |= !plan.unchanged();
         }
-        if (!changed) {
+        if (!changed && (!alwaysRunTail || fusedWriteTail == null)) {
             return false;
         }
-        invalidatePlannerCachesForPlans(plans);
+        if (changed) {
+            invalidatePlannerCachesForPlans(plans);
+        }
         Map<String, List<String>> partitions = cachedPartitionedSorts;
         boolean tailApplied = false;
         try (AbstractPipeline write = jedis.pipeline()) {
-            RedisIndexMutationPlanner.applyBatch(
-                    write, keyStrategy, metadata, config, idStrings, columns, plans, partitions);
-            if (config.plannerStatisticsPersisted()) {
-                write.incr(keyStrategy.indexPlannerEpochKey(namespace));
+            if (changed) {
+                RedisIndexMutationPlanner.applyBatch(
+                        write, keyStrategy, metadata, config, idStrings, columns, plans, partitions);
+                if (config.plannerStatisticsPersisted()) {
+                    write.incr(keyStrategy.indexPlannerEpochKey(namespace));
+                }
             }
             if (fusedWriteTail != null) {
                 fusedWriteTail.accept(write);
@@ -1243,6 +1490,65 @@ public final class RedisQueryIndexManager<T, ID> {
             write.sync();
         }
         return tailApplied;
+    }
+
+    void appendBatchMutationsWithPriorMeta(
+            AbstractPipeline write,
+            Map<ID, T> unique,
+            Map<ID, Map<String, Object>> precomputedColumns,
+            Map<ID, Map<String, String>> priorMetas) {
+        if (unique == null || unique.isEmpty() || !hasTrackedIndexColumns()) return;
+        if (shouldShedIndexWrites()) {
+            for (ID id : unique.keySet()) removeById(id);
+            markIndexFeaturesDegraded();
+            return;
+        }
+        String namespace = metadata.redisNamespace();
+        List<ID> ids = new ArrayList<>(unique.size());
+        List<String> idStrings = new ArrayList<>(unique.size());
+        List<Map<String, Object>> columns = new ArrayList<>(unique.size());
+        boolean protectedEntity = com.reactor.cachedb.core.crypto.EncryptedStorageChecks.protectedEntity(metadata);
+        for (Map.Entry<ID, T> entry : unique.entrySet()) {
+            ID id = entry.getKey();
+            ids.add(id);
+            idStrings.add(String.valueOf(id));
+            Map<String, Object> values = protectedEntity
+                    ? codec.toIndexColumns(entry.getValue()) : precomputedColumns.get(id);
+            attestLong53(values);
+            columns.add(values);
+        }
+        List<RedisIndexMutationPlanner.Plan> plans = new ArrayList<>(ids.size());
+        boolean changed = false;
+        for (int i = 0; i < ids.size(); i++) {
+            ID id = ids.get(i);
+            Map<String, String> next = LinkedHashMap.newLinkedHashMap(indexedColumns.size() + 2);
+            Map<String, Object> rowCols = columns.get(i);
+            for (String column : indexedColumns) next.put(column, serializeValue(rowCols.get(column)));
+            RedisCompositeIndexes.append(keyStrategy, metadata, rowCols, next);
+            Map<String, String> prior = priorMetas != null ? priorMetas.get(id) : null;
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateIndexColumns(metadata, next);
+            com.reactor.cachedb.core.crypto.EncryptedStorageChecks.validateIndexColumns(metadata, prior);
+            var plan = RedisIndexMutationPlanner.plan(prior, next, false);
+            plans.add(plan);
+            changed |= !plan.unchanged();
+        }
+        if (!changed) return;
+        invalidatePlannerCachesForPlans(plans);
+        RedisIndexMutationPlanner.applyBatch(
+                write, keyStrategy, metadata, config, idStrings, columns, plans, cachedPartitionedSorts);
+        if (config.plannerStatisticsPersisted()) {
+            write.incr(keyStrategy.indexPlannerEpochKey(namespace));
+        }
+    }
+
+    void appendRemoveByIdsWithPriorMeta(
+            AbstractPipeline write, List<String> idValues, List<Map<String, String>> priorMetas) {
+        if (idValues == null || idValues.isEmpty()) return;
+        invalidateLocalPlannerStatistics();
+        appendBatchDeleteCommands(write, idValues, priorMetas);
+        if (config.plannerStatisticsPersisted()) {
+            write.incr(keyStrategy.indexPlannerEpochKey(metadata.redisNamespace()));
+        }
     }
 
     public void reindexBatchWithColumns(Map<ID, T> entities, Map<ID, Map<String, Object>> precomputedColumns) {
@@ -2269,10 +2575,13 @@ public final class RedisQueryIndexManager<T, ID> {
                     }
                 }
 
-                if (completedBoundaryCoverage) {
+                if (completedBoundaryCoverage || batch.size() < chunkSize) {
                     break;
                 }
-                rank += chunkSize;
+                rank += batch.size();
+                if (chunkSize < 1024) {
+                    chunkSize = Math.min(1024, chunkSize << 1);
+                }
             }
 
             return ordered.isEmpty() ? List.of() : List.copyOf(ordered);
@@ -2564,10 +2873,18 @@ public final class RedisQueryIndexManager<T, ID> {
         validateProtectedQuery(querySpec);
         String key = resolveOrderedWindowSortKey(querySpec);
         if (key == null) return java.util.Optional.empty();
-        return jedis.orderedPayloadWindow(key, keyStrategy.tombstoneKey(metadata.redisNamespace(), ""),
-                keyStrategy.entityKey(metadata.redisNamespace(), ""),
+        IndexQueryScope<T> scope = activeQueryScope.get();
+        String degradedKey = (scope != null && Boolean.FALSE.equals(scope.degraded))
+                ? null
+                : keyStrategy.indexDegradedKey(metadata.redisNamespace());
+        var result = jedis.orderedPayloadWindow(key, keyStrategy.tombstoneKey(metadata.redisNamespace(), ""),
+                keyStrategy.entityKey(metadata.redisNamespace(), ""), degradedKey,
                 querySpec.sorts().get(0).direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC,
                 querySpec.offset(), querySpec.limit(), includeTtl);
+        if (result.isPresent() && scope != null) {
+            scope.degraded = Boolean.FALSE;
+        }
+        return result;
     }
 
     java.util.Optional<List<RedisClientOperations.OrderedBinaryPayload>> resolveOrderedBinaryPayloadWindow(
@@ -2575,19 +2892,36 @@ public final class RedisQueryIndexManager<T, ID> {
         validateProtectedQuery(querySpec);
         String key = resolveOrderedWindowSortKey(querySpec);
         if (key == null) return java.util.Optional.empty();
-        return jedis.orderedBinaryPayloadWindow(key, keyStrategy.tombstoneKey(metadata.redisNamespace(), ""),
-                keyStrategy.entityKey(metadata.redisNamespace(), ""),
+        IndexQueryScope<T> scope = activeQueryScope.get();
+        String degradedKey = (scope != null && Boolean.FALSE.equals(scope.degraded))
+                ? null
+                : keyStrategy.indexDegradedKey(metadata.redisNamespace());
+        var result = jedis.orderedBinaryPayloadWindow(key, keyStrategy.tombstoneKey(metadata.redisNamespace(), ""),
+                keyStrategy.entityKey(metadata.redisNamespace(), ""), degradedKey,
                 querySpec.sorts().get(0).direction() == com.reactor.cachedb.core.query.QuerySortDirection.DESC,
                 querySpec.offset(), querySpec.limit(), includeTtl);
+        if (result.isPresent() && scope != null) {
+            scope.degraded = Boolean.FALSE;
+        }
+        return result;
     }
 
     private String resolveOrderedWindowSortKey(QuerySpec querySpec) {
-        if (querySpec == null || querySpec.sorts().size() != 1 || shouldBypassIndexes(querySpec))
+        if (querySpec == null || querySpec.sorts().size() != 1 || !config.rangeIndexEnabled())
+            return null;
+        if (producerGuard != null
+                && producerGuard.shouldShedQueryIndexReads(
+                        metadata.redisNamespace(), classifyQueryClasses(querySpec)))
+            return null;
+        IndexQueryScope<T> scope = activeQueryScope.get();
+        if (scope != null && Boolean.TRUE.equals(scope.degraded))
             return null;
         var plan = buildPartitionedExactSortPlan(querySpec);
         String key = plan == null ? null : plan.sortKey();
-        if (key == null && querySpec.rootGroup().nodes().isEmpty() && supportsSortedIndexScan(querySpec))
+        if (key == null && querySpec.rootGroup().nodes().isEmpty()
+                && supportsScoreOrdering(querySpec.sorts().get(0).column())) {
             key = keyStrategy.indexSortKey(metadata.redisNamespace(), querySpec.sorts().get(0).column());
+        }
         return key;
     }
 
@@ -2632,10 +2966,13 @@ public final class RedisQueryIndexManager<T, ID> {
                 }
             }
 
-            if (completedBoundaryCoverage) {
+            if (completedBoundaryCoverage || batch.size() < chunkSize) {
                 break;
             }
-            rank += chunkSize;
+            rank += batch.size();
+            if (chunkSize < 1024) {
+                chunkSize = Math.min(1024, chunkSize << 1);
+            }
         }
         return ordered.isEmpty() ? List.of() : List.copyOf(ordered);
     }
@@ -2823,12 +3160,6 @@ public final class RedisQueryIndexManager<T, ID> {
         if (querySpec.sorts().isEmpty()) {
             return false;
         }
-        if (querySpec.rootGroup().operator() != QueryGroupOperator.AND) {
-            return false;
-        }
-        if (querySpec.filters().stream().anyMatch(filter -> filter.column().contains("."))) {
-            return false;
-        }
         if (canUseLazySortedScan(querySpec)) {
             return false;
         }
@@ -2837,9 +3168,9 @@ public final class RedisQueryIndexManager<T, ID> {
 
     private int maxCandidateScoreSortSize(QuerySpec querySpec) {
         int targetCount = Math.max(1, querySpec.offset() + querySpec.limit());
-        int baseLimit = Math.max(512, Math.min(4096, targetCount * 16));
+        int baseLimit = Math.max(2048, Math.min(8192, targetCount * 32));
         if (metadata instanceof ProjectionEntityMetadata<?, ?>) {
-            return Math.max(baseLimit, 1024);
+            return Math.max(baseLimit, 4096);
         }
         return baseLimit;
     }
@@ -3024,10 +3355,18 @@ public final class RedisQueryIndexManager<T, ID> {
         IndexQueryScope<T> scope = activeQueryScope.get();
         if (codec.binaryWireCodec() && jedis.supportsBinaryTransport()) {
             byte[][] combinedKeys = new byte[count * 2][];
-            for (int i = 0; i < count; i++) {
-                String id = candidates.get(i).getElement();
-                combinedKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(namespace, id));
-                combinedKeys[count + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(namespace, id));
+            if (binaryKeyPrefixes != null) {
+                for (int i = 0; i < count; i++) {
+                    String id = candidates.get(i).getElement();
+                    combinedKeys[i] = binaryKeyPrefixes.entityKey(id);
+                    combinedKeys[count + i] = binaryKeyPrefixes.tombstoneKey(id);
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    String id = candidates.get(i).getElement();
+                    combinedKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(namespace, id));
+                    combinedKeys[count + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(namespace, id));
+                }
             }
             List<byte[]> rawValues = jedis.mgetBytes(combinedKeys);
             for (int i = 0; i < count; i++) {
@@ -3338,6 +3677,9 @@ public final class RedisQueryIndexManager<T, ID> {
 
     public boolean supportsSortedIndexScan(QuerySpec querySpec) {
         validateProtectedQuery(querySpec);
+        if (querySpec.sorts().isEmpty()) {
+            return false;
+        }
         maybeRecoverDegradedIndexes(classifyQueryClasses(querySpec));
         if (shouldBypassIndexes(querySpec)) {
             return false;
@@ -3351,6 +3693,9 @@ public final class RedisQueryIndexManager<T, ID> {
 
     public boolean shouldUsePrimarySortedScan(QuerySpec querySpec) {
         validateProtectedQuery(querySpec);
+        if (querySpec.sorts().isEmpty()) {
+            return false;
+        }
         if (buildPartitionedExactSortPlan(querySpec) != null) {
             return true;
         }
@@ -3366,10 +3711,10 @@ public final class RedisQueryIndexManager<T, ID> {
 
     public SortPlan chooseSortPlan(QuerySpec querySpec) {
         validateProtectedQuery(querySpec);
-        maybeRecoverDegradedIndexes(classifyQueryClasses(querySpec));
         if (querySpec.sorts().isEmpty()) {
             return new SortPlan("NONE", 0, false);
         }
+        maybeRecoverDegradedIndexes(classifyQueryClasses(querySpec));
         if (shouldBypassIndexes(querySpec)) {
             return new SortPlan(
                     querySpec.sorts().size() > 1 ? "IN_MEMORY_MULTI_SORT" : "IN_MEMORY_SORT",
@@ -3491,6 +3836,38 @@ public final class RedisQueryIndexManager<T, ID> {
     }
 
     private Resolution resolveAndGroup(QueryGroup group) {
+        List<QueryNode> rawChildren = group.nodes();
+        while (rawChildren.size() == 1
+                && rawChildren.get(0) instanceof QueryGroup nested
+                && nested.operator() == QueryGroupOperator.AND) {
+            group = nested;
+            rawChildren = group.nodes();
+        }
+        int childCount = rawChildren.size();
+        // Coalesce same-column range filters (e.g. BETWEEN: col >= a AND col <= b) BEFORE any
+        // Redis RTTs (degraded/composite/cardinality checks) so contradictory ranges short-circuit in 0 RTTs.
+        LinkedHashMap<String, ScoreRange> mergedRanges = null;
+        if (config.rangeIndexEnabled() && childCount >= 2) {
+            for (int i = 0; i < childCount; i++) {
+                QueryNode n = rawChildren.get(i);
+                if (n instanceof QueryFilter f && !f.column().contains(".")
+                        && isRangeOperator(f.operator()) && supportsScoreOrdering(f.column())) {
+                    Double score = RedisScoreSupport.toScore(metadata.columnTypes(), f.column(), f.value());
+                    if (score != null && Double.isFinite(score)) {
+                        if (mergedRanges == null) mergedRanges = new LinkedHashMap<>(4);
+                        ScoreRange updated = mergeScoreRange(mergedRanges.get(f.column()), f.operator(), score);
+                        mergedRanges.put(f.column(), updated);
+                    }
+                }
+            }
+            if (mergedRanges != null) {
+                for (ScoreRange r : mergedRanges.values()) {
+                    if (r.isEmpty() && (r.min() > r.max() || Math.abs(r.min()) <= 9_007_199_254_740_992.0)) {
+                        return new Resolution(Set.of(), true);
+                    }
+                }
+            }
+        }
         boolean fullyIndexed = fullyIndexed(group);
         if (config.exactIndexEnabled() && compositeIndexState() == CompositeIndexState.VERIFIED) {
             var equals = new LinkedHashMap<String, Object>();
@@ -3514,8 +3891,6 @@ public final class RedisQueryIndexManager<T, ID> {
                 return new Resolution(candidates, fullyIndexed);
             }
         }
-        List<QueryNode> rawChildren = group.nodes();
-        int childCount = rawChildren.size();
         if (childCount >= 2 && childCount <= 64) {
             ArrayList<String> pureSetKeys = new ArrayList<>(childCount);
             boolean allSingleSet = true;
@@ -3588,18 +3963,202 @@ public final class RedisQueryIndexManager<T, ID> {
             if (intersection.isPresent()) candidates = intersection.get();
             else start = 0;
         }
+        java.util.HashSet<String> evaluatedRangeColumns = mergedRanges == null ? null : new java.util.HashSet<>(4);
         for (int i = start; i < orderedChildren.size(); i++) {
             if (candidates != null && candidates.isEmpty()) return new Resolution(Set.of(), fullyIndexed);
             QueryNode child = orderedChildren.get(i);
             String key = singleSetKey(child);
-            if (candidates != null && candidates.size() <= 128 && key != null) {
-                candidates = jedis.probeMembers(key, candidates);
+            if (candidates != null && candidates.size() <= 512 && key != null) {
+                candidates = probeMembersChunked(key, candidates);
                 continue;
+            }
+            if (child instanceof QueryFilter filter && !filter.column().contains(".")) {
+                if (candidates != null && filter.operator() == QueryOperator.NE
+                        && config.exactIndexEnabled() && indexedColumns.contains(filter.column())) {
+                    String excludedKey = keyStrategy.indexExactKey(
+                            metadata.redisNamespace(),
+                            filter.column(),
+                            encodeKeyPart(serializeValue(
+                                    com.reactor.cachedb.core.crypto.EncryptedStorageChecks.indexLiteral(
+                                            metadata, codec, filter.column(), filter.value()))));
+                    candidates = antiProbeMembersChunked(excludedKey, candidates);
+                    continue;
+                }
+                if (mergedRanges != null && isRangeOperator(filter.operator())) {
+                    ScoreRange merged = mergedRanges.get(filter.column());
+                    if (merged != null) {
+                        if (!evaluatedRangeColumns.add(filter.column())) {
+                            continue;
+                        }
+                        if (candidates != null && candidates.size() <= 4096) {
+                            candidates = probeRangeByScore(filter.column(), merged, candidates);
+                        } else {
+                            Set<String> rangeMembers = membersForScoreRange(filter.column(), merged);
+                            if (rangeMembers != null) {
+                                candidates = intersect(candidates, rangeMembers);
+                            }
+                        }
+                        continue;
+                    }
+                } else if (candidates != null && candidates.size() <= 4096
+                        && config.rangeIndexEnabled()
+                        && isRangeOperator(filter.operator())
+                        && supportsScoreOrdering(filter.column())) {
+                    Double score = RedisScoreSupport.toScore(metadata.columnTypes(), filter.column(), filter.value());
+                    if (score != null && Double.isFinite(score)) {
+                        ScoreRange singleRange = mergeScoreRange(null, filter.operator(), score);
+                        candidates = probeRangeByScore(filter.column(), singleRange, candidates);
+                        continue;
+                    }
+                }
             }
             Resolution resolution = resolveIndexedCandidates(child);
             if (resolution.candidates() != null) candidates = intersect(candidates, resolution.candidates());
         }
         return new Resolution(candidates, fullyIndexed);
+    }
+
+    private Set<String> probeMembersChunked(String key, Set<String> candidates) {
+        if (candidates.size() <= 128) {
+            return jedis.probeMembers(key, candidates);
+        }
+        LinkedHashSet<String> matched = LinkedHashSet.newLinkedHashSet(candidates.size());
+        ArrayList<String> chunk = new ArrayList<>(128);
+        for (String id : candidates) {
+            chunk.add(id);
+            if (chunk.size() == 128) {
+                matched.addAll(jedis.probeMembers(key, chunk));
+                chunk.clear();
+            }
+        }
+        if (!chunk.isEmpty()) {
+            matched.addAll(jedis.probeMembers(key, chunk));
+        }
+        return matched;
+    }
+
+    private Set<String> antiProbeMembersChunked(String excludedKey, Set<String> candidates) {
+        if (candidates.isEmpty()) return candidates;
+        LinkedHashSet<String> retained = candidates instanceof LinkedHashSet<String> lhs
+                ? lhs : new LinkedHashSet<>(candidates);
+        if (retained.size() <= 128) {
+            Set<String> excluded = jedis.probeMembers(excludedKey, retained);
+            if (!excluded.isEmpty()) retained.removeAll(excluded);
+            return retained;
+        }
+        ArrayList<String> chunk = new ArrayList<>(128);
+        ArrayList<String> toRemove = null;
+        for (String id : retained) {
+            chunk.add(id);
+            if (chunk.size() == 128) {
+                Set<String> excluded = jedis.probeMembers(excludedKey, chunk);
+                if (!excluded.isEmpty()) {
+                    if (toRemove == null) toRemove = new ArrayList<>();
+                    toRemove.addAll(excluded);
+                }
+                chunk.clear();
+            }
+        }
+        if (!chunk.isEmpty()) {
+            Set<String> excluded = jedis.probeMembers(excludedKey, chunk);
+            if (!excluded.isEmpty()) {
+                if (toRemove == null) toRemove = new ArrayList<>();
+                toRemove.addAll(excluded);
+            }
+        }
+        if (toRemove != null) retained.removeAll(toRemove);
+        return retained;
+    }
+
+    private Set<String> probeRangeByScore(String column, ScoreRange range, Set<String> candidates) {
+        if (candidates.isEmpty()) return Set.of();
+        String sortKey = keyStrategy.indexSortKey(metadata.redisNamespace(), column);
+        String[] ids = candidates.toArray(String[]::new);
+        int n = ids.length;
+        LinkedHashSet<String> matched = LinkedHashSet.newLinkedHashSet(n);
+        try {
+            if (n <= 1024) {
+                List<Double> scores = jedis.commands().zmscore(sortKey, ids);
+                if (scores != null && scores.size() == n) {
+                    for (int i = 0; i < n; i++) {
+                        Double s = scores.get(i);
+                        if (s != null && range.matches(s)) matched.add(ids[i]);
+                    }
+                    return matched;
+                }
+            } else {
+                ArrayList<Response<List<Double>>> replies = new ArrayList<>((n + 1023) / 1024);
+                try (AbstractPipeline pipe = jedis.pipeline()) {
+                    for (int off = 0; off < n; off += 1024) {
+                        int end = Math.min(n, off + 1024);
+                        String[] slice = java.util.Arrays.copyOfRange(ids, off, end);
+                        replies.add(pipe.zmscore(sortKey, slice));
+                    }
+                    pipe.sync();
+                }
+                int cursor = 0;
+                boolean ok = true;
+                for (Response<List<Double>> r : replies) {
+                    List<Double> scores = r.get();
+                    if (scores == null) { ok = false; break; }
+                    for (int j = 0; j < scores.size(); j++) {
+                        Double s = scores.get(j);
+                        if (s != null && range.matches(s)) matched.add(ids[cursor + j]);
+                    }
+                    cursor += scores.size();
+                }
+                if (ok && cursor == n) return matched;
+                matched.clear();
+            }
+        } catch (RuntimeException unsupported) {
+            matched.clear();
+        }
+        ArrayList<Response<Double>> replies = new ArrayList<>(n);
+        try (AbstractPipeline pipe = jedis.pipeline()) {
+            for (int i = 0; i < n; i++) replies.add(pipe.zscore(sortKey, ids[i]));
+            pipe.sync();
+        }
+        for (int i = 0; i < n; i++) {
+            Double s = replies.get(i).get();
+            if (s != null && range.matches(s)) matched.add(ids[i]);
+        }
+        return matched;
+    }
+
+    private Set<String> membersForScoreRange(String column, ScoreRange range) {
+        if (!config.rangeIndexEnabled() || range == null) return null;
+        if (range.isEmpty()) return Set.of();
+        String min = range.minBound();
+        String max = range.maxBound();
+        String indexKey = keyStrategy.indexSortKey(metadata.redisNamespace(), column);
+        if (RedisScriptCache.supportsEvalsha(jedis.commands())) {
+            try {
+                Object raw = jedis.eval(
+                        BOUNDED_ZRANGE_BY_SCORE_SCRIPT,
+                        List.of(indexKey),
+                        List.of(min, max, String.valueOf(config.maxMaterializedCandidateIds())));
+                if (raw instanceof List<?> reply && reply.size() == 2 && reply.get(0) instanceof Long state) {
+                    if (state == -1L && reply.get(1) instanceof Number count) {
+                        enforceCandidateLimit(count.longValue(), "range index " + column);
+                    }
+                    if (state == 1L && reply.get(1) instanceof List<?> members) {
+                        LinkedHashSet<String> set = LinkedHashSet.newLinkedHashSet(members.size());
+                        for (Object member : members) {
+                            if (member != null) set.add(member.toString());
+                        }
+                        return set;
+                    }
+                }
+            } catch (redis.clients.jedis.exceptions.JedisAccessControlException
+                    | UnsupportedOperationException fallback) {
+                // Fall back to ZCOUNT + ZRANGEBYSCORE when EVAL is unavailable.
+            }
+        }
+        long cardinality = jedis.commands().zcount(indexKey, min, max);
+        enforceCandidateLimit(cardinality, "range index " + column);
+        List<String> ids = jedis.commands().zrangeByScore(indexKey, min, max);
+        enforceCandidateLimit(ids.size(), "range index " + column);
+        return new LinkedHashSet<>(ids);
     }
 
     private String exactKey(QueryNode node) {
@@ -3950,10 +4509,18 @@ public final class RedisQueryIndexManager<T, ID> {
             int slice = end - base;
             if (binary) {
                 byte[][] rawKeys = new byte[slice * 2][];
-                for (int i = 0; i < slice; i++) {
-                    String id = orderedIds.get(base + i);
-                    rawKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(ns, id));
-                    rawKeys[slice + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(ns, id));
+                if (binaryKeyPrefixes != null) {
+                    for (int i = 0; i < slice; i++) {
+                        String id = orderedIds.get(base + i);
+                        rawKeys[i] = binaryKeyPrefixes.entityKey(id);
+                        rawKeys[slice + i] = binaryKeyPrefixes.tombstoneKey(id);
+                    }
+                } else {
+                    for (int i = 0; i < slice; i++) {
+                        String id = orderedIds.get(base + i);
+                        rawKeys[i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(ns, id));
+                        rawKeys[slice + i] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.tombstoneKey(ns, id));
+                    }
                 }
                 List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
                 for (int i = 0; i < slice; i++) {
@@ -4446,10 +5013,20 @@ public final class RedisQueryIndexManager<T, ID> {
         if (jedis.supportsBinaryTransport()
                 && rawBinding.codec().binaryWireCodec()
                 && !rawBinding.codec().encryptedMapping()) {
+            RedisBinaryKeyPrefixes targetPrefixes = binaryKeyPrefixes == null
+                    ? null
+                    : targetBinaryPrefixes.computeIfAbsent(
+                            targetNs, ns -> RedisBinaryKeyPrefixes.forStandardLayout(keyStrategy, ns));
             byte[][] rawKeys = new byte[remainingIds.size()][];
             int idx = 0;
-            for (String id : remainingIds) {
-                rawKeys[idx++] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(targetNs, id));
+            if (targetPrefixes != null) {
+                for (String id : remainingIds) {
+                    rawKeys[idx++] = targetPrefixes.entityKey(id);
+                }
+            } else {
+                for (String id : remainingIds) {
+                    rawKeys[idx++] = RedisBinaryKeyPrefixes.encodeAsciiOrUtf8(keyStrategy.entityKey(targetNs, id));
+                }
             }
             List<byte[]> rawPayloads = jedis.mgetBytes(rawKeys);
             for (byte[] payload : rawPayloads) {
@@ -6027,6 +6604,10 @@ public final class RedisQueryIndexManager<T, ID> {
         private String maxBound() {
             if (Double.isInfinite(max) && max > 0) return "+inf";
             return maxInclusive ? Double.toString(max) : "(" + max;
+        }
+
+        private boolean isEmpty() {
+            return min > max || (Double.compare(min, max) == 0 && (!minInclusive || !maxInclusive));
         }
 
         private boolean matches(double score) {

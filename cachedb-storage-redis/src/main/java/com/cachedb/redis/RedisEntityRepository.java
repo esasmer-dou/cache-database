@@ -306,33 +306,47 @@ public final class RedisEntityRepository<T, ID>
     private VerifiedOwners verifiedOwners = new VerifiedOwners();
     private RedisEntityRepository<T, ID> withVerifiedOwners(VerifiedOwners owners) { verifiedOwners = owners; return this; }
     private static final class VerifiedOwners {
+        private static final long ENTRY_OVERHEAD_BYTES = 128L;
         private final java.util.concurrent.ConcurrentHashMap<String, String> owners =
                 new java.util.concurrent.ConcurrentHashMap<>(256);
         private final java.util.concurrent.atomic.AtomicLong approxBytes =
                 new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicBoolean evicting =
+                new java.util.concurrent.atomic.AtomicBoolean();
         String get(Object id) { return owners.get(String.valueOf(id)); }
+        int size() { return owners.size(); }
+        long approxBytes() { return approxBytes.get(); }
         void put(Object id, String owner) {
             String key = String.valueOf(id);
             if (key.length() > 4096) return;
-            if (owners.size() >= 16_384 || approxBytes.get() >= 4L * 1024 * 1024) {
-                if (!owners.containsKey(key)) {
+            if ((owners.size() >= 16_384 || approxBytes.get() >= 4L * 1024 * 1024)
+                    && !owners.containsKey(key)
+                    && evicting.compareAndSet(false, true)) {
+                try {
                     // Partial 25% eviction prevents a cold-cache thundering herd on :tenant GETs.
                     int toRemove = Math.max(1, owners.size() >>> 2);
                     var it = owners.entrySet().iterator();
                     long freedBytes = 0L;
                     while (toRemove-- > 0 && it.hasNext()) {
                         var entry = it.next();
-                        freedBytes += (long) (entry.getKey().length() + entry.getValue().length()) * 2L + 64L;
-                        it.remove();
+                        String evictKey = entry.getKey();
+                        String evictVal = entry.getValue();
+                        if (owners.remove(evictKey, evictVal)) {
+                            freedBytes += ENTRY_OVERHEAD_BYTES + 2L * (evictKey.length() + evictVal.length());
+                        }
                     }
-                    approxBytes.addAndGet(-freedBytes);
-                    if (approxBytes.get() < 0L) approxBytes.set(0L);
+                    if (freedBytes > 0L) {
+                        long remaining = approxBytes.addAndGet(-freedBytes);
+                        if (remaining < 0L || owners.isEmpty()) approxBytes.set(0L);
+                    }
+                } finally {
+                    evicting.set(false);
                 }
             }
             String previous = owners.put(key, owner);
-            long delta = 128L + 2L * (key.length() + owner.length());
+            long delta = ENTRY_OVERHEAD_BYTES + 2L * (key.length() + owner.length());
             if (previous != null) {
-                delta -= 128L + 2L * (key.length() + previous.length());
+                delta -= ENTRY_OVERHEAD_BYTES + 2L * (key.length() + previous.length());
             }
             if (delta != 0L) {
                 approxBytes.addAndGet(delta);
@@ -487,36 +501,49 @@ public final class RedisEntityRepository<T, ID>
             boolean duplicateMutable,
             boolean knownActive,
             boolean checkCausal) {
-        if (!knownActive && !nearCacheActive()) return null;
+        return nearAsyncRow(id, delivery, now, duplicateMutable, knownActive, checkCausal, pageCacheManager.effectiveCachePolicy());
+    }
+
+    private RedisAsyncReadWindow.Row<T> nearAsyncRow(
+            ID id,
+            RedisAsyncReadDelivery<?> delivery,
+            long now,
+            boolean duplicateMutable,
+            boolean knownActive,
+            boolean checkCausal,
+            CachePolicy servePolicy) {
+        if (!knownActive && !nearCacheActive(now)) return null;
         String identity = String.valueOf(id);
         long minVersion = checkCausal ? requiredVersion(id) : 0L;
-        var entry = nearCache.lookup(identity, minVersion, now);
-        if (entry != null) {
-            if (!nearCacheCoordinator.connected()) return null;
-            int utf8Bytes = entry.payloadUtf8Bytes();
-            delivery.charge(utf8Bytes);
-            @SuppressWarnings("unchecked") T entity =
-                    entry.decoded() != null && (entry.payload() == null || canShareNear(entry.payload()))
-                            ? (T) entry.decoded()
-                            : codec.fromRedisValue(entry.payload());
-            verifyTenant(entity);
-            if (!pageCacheManager.shouldServeCachedEntity(entity)) { invalidateNear(id); return null; }
-            if (entry.softExpired(now)) {
-                Runnable refresh = com.reactor.cachedb.core.tenant.CacheTenantContext.wrap(() -> refreshNear(id));
-                nearCacheCoordinator.refresh(nearCache, identity, refresh);
+        if (nearCache.hasHeapEntries()) {
+            var entry = nearCache.lookup(identity, minVersion, now);
+            if (entry != null) {
+                if (!nearCacheCoordinator.connected(now)) return null;
+                int utf8Bytes = entry.payloadUtf8Bytes();
+                delivery.charge(utf8Bytes);
+                @SuppressWarnings("unchecked") T entity =
+                        entry.decoded() != null && (entry.payload() == null || canShareNear(entry.payload()))
+                                ? (T) entry.decoded()
+                                : codec.fromRedisValue(entry.payload());
+                verifyTenant(entity);
+                if (!pageCacheManager.shouldServeCachedEntity(entity, servePolicy)) { invalidateNear(id); return null; }
+                if (entry.softExpired(now)) {
+                    Runnable refresh = com.reactor.cachedb.core.tenant.CacheTenantContext.wrap(() -> refreshNear(id));
+                    nearCacheCoordinator.refresh(nearCache, identity, refresh);
+                }
+                observationTier(Tier.L1);
+                return new RedisAsyncReadWindow.Row<>(entity, utf8Bytes, false, entry.payload());
             }
-            observationTier(Tier.L1);
-            return new RedisAsyncReadWindow.Row<>(entity, utf8Bytes, false, entry.payload());
         }
         OffHeapNearCacheSlab offHeap = nearCache.offHeapSlab();
         if (offHeap != null) {
             RedisAsyncReadWindow.Row<T> row = offHeap.lookupDecoded(identity, minVersion, now,
                     (buf, off, len, version, softExpired) -> {
-                        if (!nearCacheCoordinator.connected()) return null;
+                        if (!nearCacheCoordinator.connected(now)) return null;
                         delivery.charge(len);
                         T entity = codec.fromWireBytes(buf, off, len);
                         verifyTenant(entity);
-                        if (!pageCacheManager.shouldServeCachedEntity(entity)) {
+                        if (!pageCacheManager.shouldServeCachedEntity(entity, servePolicy)) {
                             invalidateNear(id);
                             return null;
                         }
@@ -583,7 +610,7 @@ public final class RedisEntityRepository<T, ID>
 
         private java.util.concurrent.CompletableFuture<HotLookup<T>> hot(ID id) {
             long started = System.nanoTime();
-            boolean local = nearCacheActive();
+            boolean local = nearCacheActive(started);
             if (local) {
                 T cached = nearValue(id, started, true);
                 if (cached != null) {
@@ -800,9 +827,10 @@ public final class RedisEntityRepository<T, ID>
                 batchRows(List<ID> batch, RedisAsyncReadDelivery<?> delivery, boolean duplicateMutable) {
             delivery.checkActive();
             int size = batch.size();
-            boolean local = nearCacheActive();
-            long now = local ? System.nanoTime() : 0L;
+            long now = nearCache != null ? System.nanoTime() : 0L;
+            boolean local = nearCache != null && nearCacheActive(now);
             boolean hasCausal = local && com.reactor.cachedb.core.causal.CacheCausalContext.hasRequirements(metadata.redisNamespace());
+            CachePolicy servePolicy = local ? pageCacheManager.effectiveCachePolicy() : null;
             @SuppressWarnings("unchecked")
             RedisAsyncReadWindow.Row<T>[] resolved = new RedisAsyncReadWindow.Row[size];
             ArrayList<Integer> missPositions = null;
@@ -811,7 +839,7 @@ public final class RedisEntityRepository<T, ID>
             for (int i = 0; i < size; i++) {
                 ID id = batch.get(i);
                 if (local) {
-                    var cached = nearAsyncRow(id, delivery, now, duplicateMutable, true, hasCausal);
+                    var cached = nearAsyncRow(id, delivery, now, duplicateMutable, true, hasCausal, servePolicy);
                     if (cached != null) {
                         resolved[i] = cached;
                         continue;
@@ -1095,6 +1123,12 @@ public final class RedisEntityRepository<T, ID>
                 && (route == null || !route.tenantQuota().bounded());
     }
 
+    private boolean nearCacheActive(long nowNanos) {
+        var route = RouteCacheContext.currentContract();
+        return nearCache != null && nearCacheCoordinator.connected(nowNanos)
+                && (route == null || !route.tenantQuota().bounded());
+    }
+
     private void invalidateNear(ID id) { if (nearCache != null) nearCache.invalidate(String.valueOf(id)); }
     private T nearValue(ID id) {
         return nearValue(id, System.nanoTime(), false);
@@ -1103,23 +1137,27 @@ public final class RedisEntityRepository<T, ID>
         return nearValue(id, nowNanos, false);
     }
     private T nearValue(ID id, long nowNanos, boolean knownActive) {
-        return nearValue(id, nowNanos, knownActive, true);
+        return nearValue(id, nowNanos, knownActive, true, pageCacheManager.effectiveCachePolicy());
     }
 
     private T nearValue(ID id, long nowNanos, boolean knownActive, boolean checkCausal) {
-        if (!knownActive && !nearCacheActive()) return null;
+        return nearValue(id, nowNanos, knownActive, checkCausal, pageCacheManager.effectiveCachePolicy());
+    }
+
+    private T nearValue(ID id, long nowNanos, boolean knownActive, boolean checkCausal, CachePolicy servePolicy) {
+        if (!knownActive && !nearCacheActive(nowNanos)) return null;
         String identity = String.valueOf(id);
         long minVersion = checkCausal ? requiredVersion(id) : 0L;
         if (nearCache.hasHeapEntries()) {
             var entry = nearCache.lookup(identity, minVersion, nowNanos);
             if (entry != null) {
-                if (!nearCacheCoordinator.connected()) return null;
+                if (!nearCacheCoordinator.connected(nowNanos)) return null;
                 @SuppressWarnings("unchecked") T entity =
                         entry.decoded() != null && (entry.payload() == null || canShareNear(entry.payload()))
                                 ? (T) entry.decoded()
                                 : codec.fromRedisValue(entry.payload());
                 verifyTenant(entity);
-                if (!pageCacheManager.shouldServeCachedEntity(entity)) { invalidateNear(id); return null; }
+                if (!pageCacheManager.shouldServeCachedEntity(entity, servePolicy)) { invalidateNear(id); return null; }
                 if (entry.softExpired(nowNanos)) {
                     Runnable refresh = com.reactor.cachedb.core.tenant.CacheTenantContext.wrap(() -> refreshNear(id));
                     nearCacheCoordinator.refresh(nearCache, identity, refresh);
@@ -1131,10 +1169,10 @@ public final class RedisEntityRepository<T, ID>
         OffHeapNearCacheSlab offHeap = nearCache.offHeapSlab();
         if (offHeap != null) {
             T entity = offHeap.lookupDecoded(identity, minVersion, nowNanos, (buf, off, len, version, softExpired) -> {
-                if (!nearCacheCoordinator.connected()) return null;
+                if (!nearCacheCoordinator.connected(nowNanos)) return null;
                 T decoded = codec.fromWireBytes(buf, off, len);
                 verifyTenant(decoded);
-                if (!pageCacheManager.shouldServeCachedEntity(decoded)) {
+                if (!pageCacheManager.shouldServeCachedEntity(decoded, servePolicy)) {
                     invalidateNear(id);
                     return null;
                 }
@@ -1153,19 +1191,23 @@ public final class RedisEntityRepository<T, ID>
     }
 
     private T nearValueByRawId(String identity, long nowNanos, boolean checkCausal) {
+        return nearValueByRawId(identity, nowNanos, checkCausal, pageCacheManager.effectiveCachePolicy());
+    }
+
+    private T nearValueByRawId(String identity, long nowNanos, boolean checkCausal, CachePolicy servePolicy) {
         long minVersion = checkCausal
                 ? com.reactor.cachedb.core.causal.CacheCausalContext.requiredVersion(metadata.redisNamespace(), identity)
                 : 0L;
         if (nearCache.hasHeapEntries()) {
             var entry = nearCache.lookup(identity, minVersion, nowNanos);
             if (entry != null) {
-                if (!nearCacheCoordinator.connected()) return null;
+                if (!nearCacheCoordinator.connected(nowNanos)) return null;
                 @SuppressWarnings("unchecked") T entity =
                         entry.decoded() != null && (entry.payload() == null || canShareNear(entry.payload()))
                                 ? (T) entry.decoded()
                                 : codec.fromRedisValue(entry.payload());
                 verifyTenant(entity);
-                if (!pageCacheManager.shouldServeCachedEntity(entity)) {
+                if (!pageCacheManager.shouldServeCachedEntity(entity, servePolicy)) {
                     nearCache.invalidate(identity);
                     return null;
                 }
@@ -1176,10 +1218,10 @@ public final class RedisEntityRepository<T, ID>
         OffHeapNearCacheSlab offHeap = nearCache.offHeapSlab();
         if (offHeap != null) {
             T entity = offHeap.lookupDecoded(identity, minVersion, nowNanos, (buf, off, len, version, softExpired) -> {
-                if (!nearCacheCoordinator.connected()) return null;
+                if (!nearCacheCoordinator.connected(nowNanos)) return null;
                 T decoded = codec.fromWireBytes(buf, off, len);
                 verifyTenant(decoded);
-                if (!pageCacheManager.shouldServeCachedEntity(decoded)) {
+                if (!pageCacheManager.shouldServeCachedEntity(decoded, servePolicy)) {
                     nearCache.invalidate(identity);
                     return null;
                 }
@@ -1518,7 +1560,7 @@ public final class RedisEntityRepository<T, ID>
                 || metadata.tenantPurgeEnabled()
                 || functionExecutor == null
                 || !functionExecutor.supportsInLuaHotSet()
-                || !pageCacheManager.canFuseWriteAccess(policy)
+                || !pageCacheManager.canFuseGlobalHotSet(policy)
                 || policy.hotEntityLimit() == CachePolicy.DISABLED
                 || (jedis.clustered() && !keyStrategy.sameSlotPerNamespace())) {
             return null;
@@ -2234,8 +2276,8 @@ public final class RedisEntityRepository<T, ID>
         if (metadata.tenantPurgeEnabled()) return protectedPointReads().findById(activeTenant(), id, requiredVersion(id));
         activeTenant();
         if (pointReads != null) pointReads.ensureOpen();
-        boolean local = nearCacheActive();
-        long startedAt = performanceCollector != null || local ? System.nanoTime() : 0L;
+        long startedAt = performanceCollector != null || nearCache != null ? System.nanoTime() : 0L;
+        boolean local = nearCache != null && nearCacheActive(startedAt);
         try {
             if (local) {
                 T cached = nearValue(id, startedAt, true);
@@ -2333,11 +2375,11 @@ public final class RedisEntityRepository<T, ID>
             var found = LinkedHashMap.<ID, T>newLinkedHashMap(ids.size());
             for (ID id : ids) if (id != null) found.putIfAbsent(id, null);
             var missing = new ArrayList<ID>(found.size());
-            boolean nearActive = nearCacheActive();
-            long nearNow = nearActive ? System.nanoTime() : 0L;
+            boolean nearActive = nearCache != null && nearCacheActive(startedAt);
             boolean hasCausal = com.reactor.cachedb.core.causal.CacheCausalContext.hasRequirements(metadata.redisNamespace());
+            CachePolicy servePolicy = nearActive ? pageCacheManager.effectiveCachePolicy() : null;
             for (ID id : found.keySet()) {
-                T value = nearActive ? nearValue(id, nearNow, true, hasCausal) : null;
+                T value = nearActive ? nearValue(id, startedAt, true, hasCausal, servePolicy) : null;
                 if (value == null) missing.add(id); else found.put(id, value);
             }
             List<ID> accessed = new ArrayList<>(missing.size());
@@ -2404,8 +2446,8 @@ public final class RedisEntityRepository<T, ID>
                     }
                 }
                 long elapsedMillis = local ? (System.nanoTime() - fetched + 999_999L) / 1_000_000L : 0L;
-                CachePolicy servePolicy = effectiveCachePolicy();
-                boolean evictRejected = servePolicy.hotPolicy().evictWhenRejected();
+                CachePolicy batchServePolicy = servePolicy != null ? servePolicy : effectiveCachePolicy();
+                boolean evictRejected = batchServePolicy.hotPolicy().evictWhenRejected();
                 for (int i = 0; i < batch.size(); i++) {
                     ID id = batch.get(i);
                     String version = causal ? values.get(batch.size() * 2 + i) : null;
@@ -2413,7 +2455,7 @@ public final class RedisEntityRepository<T, ID>
                     String encoded = values.get(i);
                     if (encoded == null || values.get(batch.size() + i) != null) continue;
                     T entity = codec.fromRedisValue(encoded); verifyTenant(entity);
-                    if (pageCacheManager.shouldServeCachedEntity(entity, servePolicy)) {
+                    if (pageCacheManager.shouldServeCachedEntity(entity, batchServePolicy)) {
                         found.put(id, entity); accessed.add(id);
                         if (local && nearCacheCoordinator.connected()) {
                             long ttl = ttls.get(i).get();
@@ -2855,11 +2897,11 @@ public final class RedisEntityRepository<T, ID>
                 }
             }
             boolean pipelineIndexValues = indexValues && tenant == null;
+            var live = new ArrayList<redis.clients.jedis.Response<Boolean>>(batch.size());
+            var deleted = new ArrayList<redis.clients.jedis.Response<Boolean>>(batch.size());
+            var groups = pipelineIndexValues ? new ArrayList<redis.clients.jedis.Response<String>>(batch.size()) : List.<redis.clients.jedis.Response<String>>of();
+            var values = (pipelineIndexValues && field) ? new ArrayList<redis.clients.jedis.Response<String>>(batch.size()) : List.<redis.clients.jedis.Response<String>>of();
             try (var pipeline = jedis.pipeline()) {
-                var live = new ArrayList<redis.clients.jedis.Response<Boolean>>();
-                var deleted = new ArrayList<redis.clients.jedis.Response<Boolean>>();
-                var groups = new ArrayList<redis.clients.jedis.Response<String>>();
-                var values = new ArrayList<redis.clients.jedis.Response<String>>();
                 for (String id : batch) {
                     live.add(pipeline.exists(keyStrategy.entityKey(metadata.redisNamespace(), id)));
                     deleted.add(pipeline.exists(keyStrategy.tombstoneKey(metadata.redisNamespace(), id)));
@@ -2870,41 +2912,64 @@ public final class RedisEntityRepository<T, ID>
                     }
                 }
                 pipeline.sync();
-                List<String> boundedPayloads = !pipelineIndexValues ? jedis.boundedMget(batch.stream()
-                        .map(id -> keyStrategy.entityKey(metadata.redisNamespace(), id)).toList(), 16L * 1024 * 1024) : List.of();
-                var ambiguous = new LinkedHashMap<Integer, String>();
-                if (pipelineIndexValues) {
-                    var positions = new ArrayList<Integer>();
-                    for (int i = 0; i < batch.size(); i++) if ("__NULL__".equals(groups.get(i).get())
-                            || count && field && "__NULL__".equals(values.get(i).get())) positions.add(i);
-                    if (!positions.isEmpty()) {
-                        var raw = jedis.boundedMget(positions.stream().map(i -> keyStrategy.entityKey(metadata.redisNamespace(), batch.get(i))).toList(), 16L * 1024 * 1024);
-                        for (int i = 0; i < positions.size(); i++) ambiguous.put(positions.get(i), raw.get(i));
-                    }
-                }
+            }
+            // Pipeline connection is now released before borrowing a connection for boundedMget.
+            var boundedPayloadsByIdx = !pipelineIndexValues ? java.util.HashMap.<Integer, String>newHashMap(batch.size()) : Map.<Integer, String>of();
+            if (!pipelineIndexValues) {
+                var livePositions = new ArrayList<Integer>(batch.size());
+                var liveKeys = new ArrayList<String>(batch.size());
                 for (int i = 0; i < batch.size(); i++) {
-                    if (!Boolean.TRUE.equals(live.get(i).get()) || Boolean.TRUE.equals(deleted.get(i).get())) continue;
-                    Object groupValue, value;
-                    if (pipelineIndexValues && !ambiguous.containsKey(i)) {
-                        String raw = groups.get(i).get(), numeric = field ? values.get(i).get() : "__NULL__";
-                        if (raw == null || numeric == null) throw new IllegalStateException("Facet index metadata is incomplete; rebuild indexes");
-                        bytes += 2L * (raw.length() + numeric.length());
-                        groupValue = raw.equals("__NULL__") ? null : raw;
-                        value = numeric.equals("__NULL__") ? null : count ? numeric : indexNumber(numeric);
-                    } else {
-                        String raw = pipelineIndexValues ? ambiguous.get(i) : boundedPayloads.get(i);
-                        if (raw == null) continue;
-                        bytes += 2L * raw.length();
-                        if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Facet byte budget exceeded");
-                        T row = codec.fromRedisValue(raw);
-                        if (!pageCacheManager.shouldServeCachedEntity(row) || !queryEvaluator.matches(row, codec, query.rootGroup())) continue;
-                        verifyTenant(row);
-                        groupValue = codec.entityColumnValue(row, group);
-                        value = field ? codec.entityColumnValue(row, spec.fieldName()) : null;
+                    if (Boolean.TRUE.equals(live.get(i).get()) && !Boolean.TRUE.equals(deleted.get(i).get())) {
+                        livePositions.add(i);
+                        liveKeys.add(keyStrategy.entityKey(metadata.redisNamespace(), batch.get(i)));
                     }
-                    if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Facet byte budget exceeded");
-                    result.add(groupValue, value, count && field);
                 }
+                if (!liveKeys.isEmpty()) {
+                    List<String> fetched = jedis.boundedMget(liveKeys, 16L * 1024 * 1024);
+                    for (int k = 0; k < livePositions.size(); k++) {
+                        boundedPayloadsByIdx.put(livePositions.get(k), fetched.get(k));
+                    }
+                }
+            }
+            var ambiguous = new LinkedHashMap<Integer, String>();
+            if (pipelineIndexValues) {
+                var positions = new ArrayList<Integer>();
+                var ambKeys = new ArrayList<String>();
+                for (int i = 0; i < batch.size(); i++) {
+                    if (Boolean.TRUE.equals(live.get(i).get()) && !Boolean.TRUE.equals(deleted.get(i).get())
+                            && ("__NULL__".equals(groups.get(i).get())
+                            || count && field && "__NULL__".equals(values.get(i).get()))) {
+                        positions.add(i);
+                        ambKeys.add(keyStrategy.entityKey(metadata.redisNamespace(), batch.get(i)));
+                    }
+                }
+                if (!positions.isEmpty()) {
+                    var raw = jedis.boundedMget(ambKeys, 16L * 1024 * 1024);
+                    for (int i = 0; i < positions.size(); i++) ambiguous.put(positions.get(i), raw.get(i));
+                }
+            }
+            for (int i = 0; i < batch.size(); i++) {
+                if (!Boolean.TRUE.equals(live.get(i).get()) || Boolean.TRUE.equals(deleted.get(i).get())) continue;
+                Object groupValue, value;
+                if (pipelineIndexValues && !ambiguous.containsKey(i)) {
+                    String raw = groups.get(i).get(), numeric = field ? values.get(i).get() : "__NULL__";
+                    if (raw == null || numeric == null) throw new IllegalStateException("Facet index metadata is incomplete; rebuild indexes");
+                    bytes += 2L * (raw.length() + numeric.length());
+                    groupValue = raw.equals("__NULL__") ? null : raw;
+                    value = numeric.equals("__NULL__") ? null : count ? numeric : indexNumber(numeric);
+                } else {
+                    String raw = pipelineIndexValues ? ambiguous.get(i) : boundedPayloadsByIdx.get(i);
+                    if (raw == null) continue;
+                    bytes += 2L * raw.length();
+                    if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Facet byte budget exceeded");
+                    T row = codec.fromRedisValue(raw);
+                    if (!pageCacheManager.shouldServeCachedEntity(row) || !queryEvaluator.matches(row, codec, query.rootGroup())) continue;
+                    verifyTenant(row);
+                    groupValue = codec.entityColumnValue(row, group);
+                    value = field ? codec.entityColumnValue(row, spec.fieldName()) : null;
+                }
+                if (bytes > 16L * 1024 * 1024) throw new IllegalStateException("Facet byte budget exceeded");
+                result.add(groupValue, value, count && field);
             }
         }
         return result.result();
@@ -3076,10 +3141,12 @@ public final class RedisEntityRepository<T, ID>
                             completeSortOrderResolved,
                             requiresResidualEvaluation);
 
-            List<T> entities = new ArrayList<>(payloadIds.size());
+            int initialCap = Math.min(payloadIds.size(),
+                    Math.max(16, (int) Math.min(Integer.MAX_VALUE, (long) querySpec.offset() + querySpec.limit())));
+            List<T> entities = new ArrayList<>(initialCap);
             List<String> staleIndexIds = new ArrayList<>();
             Map<T, Map<String, Object>> resolvedColumns = codec.directColumnAccess()
-                    ? null : new IdentityHashMap<>(Math.max(16, payloadIds.size()));
+                    ? null : new IdentityHashMap<>(Math.max(16, initialCap));
             boolean canReusePreloaded = preloadedResidual != null && !preloadedResidual.isEmpty();
             if (canReusePreloaded) {
                 for (String id : payloadIds) {
@@ -3113,6 +3180,7 @@ public final class RedisEntityRepository<T, ID>
                 boolean useNearInQuery = compositeCandidates.isEmpty() && nearCacheActive();
                 boolean hasCausalForQuery = useNearInQuery
                         && com.reactor.cachedb.core.causal.CacheCausalContext.hasRequirements(metadata.redisNamespace());
+                CachePolicy queryServePolicy = pageCacheManager.effectiveCachePolicy();
                 if (useBinaryWire() && compositeCandidates.isEmpty()) {
                     for (int chunkStart = 0; chunkStart < count; chunkStart += chunkSize) {
                         int chunkEnd = Math.min(count, chunkStart + chunkSize);
@@ -3125,7 +3193,7 @@ public final class RedisEntityRepository<T, ID>
                             long nearNow = System.nanoTime();
                             int hitsFound = 0;
                             for (int i = 0; i < chunkLen; i++) {
-                                T hit = nearValueByRawId(payloadIds.get(chunkStart + i), nearNow, hasCausalForQuery);
+                                T hit = nearValueByRawId(payloadIds.get(chunkStart + i), nearNow, hasCausalForQuery, queryServePolicy);
                                 if (hit != null) {
                                     if (nearHitsArr == null) {
                                         @SuppressWarnings("unchecked")
@@ -3173,8 +3241,8 @@ public final class RedisEntityRepository<T, ID>
                                 }
                                 entity = codec.fromWireBytes(payloadBytes);
                                 verifyTenant(entity);
-                                if (!pageCacheManager.shouldServeCachedEntity(entity)) {
-                                    if (effectiveCachePolicy().hotPolicy().evictWhenRejected()) {
+                                if (!pageCacheManager.shouldServeCachedEntity(entity, queryServePolicy)) {
+                                    if (queryServePolicy.hotPolicy().evictWhenRejected()) {
                                         pageCacheManager.removeEntity((ID) pid);
                                     }
                                     continue;
@@ -3628,8 +3696,8 @@ public final class RedisEntityRepository<T, ID>
         if (metadata.tenantPurgeEnabled()) return protectedPointReads().findHotById(activeTenant(), id, requiredVersion(id));
         activeTenant();
         if (pointReads != null) pointReads.ensureOpen();
-        boolean local = nearCacheActive();
-        long startedAt = performanceCollector != null || local ? System.nanoTime() : 0L;
+        long startedAt = performanceCollector != null || nearCache != null ? System.nanoTime() : 0L;
+        boolean local = nearCache != null && nearCacheActive(startedAt);
         try {
             if (local) {
                 T cached = nearValue(id, startedAt, true);
@@ -4452,8 +4520,12 @@ public final class RedisEntityRepository<T, ID>
                 queuedColumnsList.add(queuedColumns);
                 policyAdmitted[i] = effectivePolicy.shouldAdmit(columns, CacheAdmissionSource.WRITE);
             }
-            boolean[] admittedArr = resolveBatchAdmission(
+            int[] admitStatusArr = resolveBatchAdmissionDetailed(
                     ids, columnsByEntity, payloadBytes, policyAdmitted, CacheAdmissionSource.WRITE);
+            boolean[] admittedArr = new boolean[entityCount];
+            for (int i = 0; i < entityCount; i++) {
+                admittedArr[i] = admitStatusArr[i] != RedisPageCacheManager.TENANT_DENIED;
+            }
             Instant now = Instant.now();
             for (int i = 0; i < entityCount; i++) {
                 ID id = ids.get(i);
@@ -4500,12 +4572,16 @@ public final class RedisEntityRepository<T, ID>
                     metaKeys.add(admittedArr[index] ? keyStrategy.indexMetaKey(ns, ids.get(index)) : null);
                 }
             }
+            FusedProjectionPlan<ID> fusedProj = prepareFusedProjections(entities, ids);
             RedisFunctionExecutor.HotSetFusion hotSetFusion = buildInLuaHotSetFusion(effectivePolicy, true);
-            var batchResult = functionExecutor.upsertBatchWithMeta(requests, metaKeys, hotSetFusion);
+            var batchResult = functionExecutor.upsertBatchWithMeta(
+                    requests, metaKeys, hotSetFusion, fusedProj == null ? null : fusedProj.metaKeys());
             List<Long> versions = batchResult.versions();
             Map<ID, T> indexedEntities = new LinkedHashMap<>();
             Map<ID, Map<String, Object>> indexedColumns = new LinkedHashMap<>();
             Map<ID, Long> indexedBytes = new LinkedHashMap<>();
+            Map<ID, Map<String, Object>> tenantTouchCols = null;
+            Map<ID, Long> tenantTouchBytes = null;
             Map<ID, Map<String, String>> priorMetas = batchResult.metaLoaded() ? new LinkedHashMap<>() : null;
             ArrayList<ID> rejectedToEvict = null;
             ArrayList<WriteReceipt<T, ID>> receipts = new ArrayList<>(entityCount);
@@ -4515,6 +4591,14 @@ public final class RedisEntityRepository<T, ID>
                     indexedEntities.put(id, entities.get(index));
                     indexedColumns.put(id, columnsByEntity.get(index));
                     indexedBytes.put(id, payloadBytes.get(index));
+                    if (admitStatusArr[index] == RedisPageCacheManager.TENANT_ADMITTED_NEEDS_TOUCH) {
+                        if (tenantTouchCols == null) {
+                            tenantTouchCols = new LinkedHashMap<>();
+                            tenantTouchBytes = new LinkedHashMap<>();
+                        }
+                        tenantTouchCols.put(id, columnsByEntity.get(index));
+                        tenantTouchBytes.put(id, payloadBytes.get(index));
+                    }
                     if (priorMetas != null && index < batchResult.priorMetas().size()) {
                         priorMetas.put(id, batchResult.priorMetas().get(index));
                     }
@@ -4534,34 +4618,60 @@ public final class RedisEntityRepository<T, ID>
             if (rejectedToEvict != null) {
                 pageCacheManager.removeEntitiesBatch(rejectedToEvict);
             }
+            boolean canFuseProj = fusedProj != null && (fusedProj.metaKeys().isEmpty() || batchResult.extraMetaLoaded());
+            boolean projFused = false;
             if (!indexedEntities.isEmpty()) {
                 boolean hotSetDoneInLua = batchResult.hotSetApplied();
                 if (hotSetDoneInLua) {
                     pageCacheManager.completeInLuaHotSet(indexedColumns.keySet(), batchResult.hotSetEvicted(), effectivePolicy);
                 }
                 if (priorMetas != null) {
-                    boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseWriteAccess(effectivePolicy);
+                    boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseGlobalHotSet(effectivePolicy);
                     RedisHotSetManager.PipelinedAccessHandle[] handleBox = canFuseHotSet
                             ? new RedisHotSetManager.PipelinedAccessHandle[1] : null;
-                    boolean hotSetFused = queryIndexManager.reindexBatchWithPriorMeta(
+                    boolean hasTail = canFuseHotSet || canFuseProj;
+                    boolean tailRan = queryIndexManager.reindexBatchWithPriorMeta(
                             indexedEntities,
                             indexedColumns,
                             priorMetas,
-                            canFuseHotSet
-                                    ? pipe -> handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(pipe, indexedColumns.keySet(), effectivePolicy)
-                                    : null);
-                    if (!hotSetDoneInLua
-                            && (!hotSetFused || !pageCacheManager.completeFusedWriteAccess(handleBox[0], indexedColumns.keySet(), effectivePolicy))) {
+                            hasTail ? pipe -> {
+                                if (canFuseHotSet) {
+                                    handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(
+                                            pipe, indexedColumns.keySet(), effectivePolicy);
+                                }
+                                if (canFuseProj) {
+                                    fusedProj.appendToPipeline(pipe, batchResult.extraPriorMetas());
+                                }
+                            } : null,
+                            canFuseProj);
+                    boolean globalHotDone = hotSetDoneInLua
+                            || (tailRan && canFuseHotSet
+                                    && pageCacheManager.completeFusedWriteAccess(handleBox[0], indexedColumns.keySet(), effectivePolicy));
+                    if (tailRan && canFuseProj) {
+                        fusedProj.complete();
+                        projFused = true;
+                    }
+                    if (!globalHotDone) {
                         pageCacheManager.recordEntityAccessBatch(indexedColumns, indexedBytes);
+                    } else if (tenantTouchCols != null) {
+                        pageCacheManager.recordTenantAccessBatchOnly(tenantTouchCols, tenantTouchBytes);
                     }
                 } else {
                     queryIndexManager.reindexBatchWithColumns(indexedEntities, indexedColumns);
                     if (!hotSetDoneInLua) {
                         pageCacheManager.recordEntityAccessBatch(indexedColumns, indexedBytes);
+                    } else if (tenantTouchCols != null) {
+                        pageCacheManager.recordTenantAccessBatchOnly(tenantTouchCols, tenantTouchBytes);
                     }
                 }
             }
-            syncProjectionPayloadsBatch(entities, false);
+            if (!projFused) {
+                if (canFuseProj) {
+                    flushFusedProjections(fusedProj, batchResult.extraPriorMetas());
+                } else {
+                    syncProjectionPayloadsBatch(entities, false);
+                }
+            }
             return List.copyOf(receipts);
         } finally {
             if (metadata.tenantPurgeEnabled())
@@ -4597,8 +4707,12 @@ public final class RedisEntityRepository<T, ID>
             rawPayloads.add(rawPayload);
             policyAdmitted[i] = effectivePolicy.shouldAdmit(columns, CacheAdmissionSource.WRITE);
         }
-        boolean[] admittedArr = resolveBatchAdmission(
+        int[] admitStatusArr = resolveBatchAdmissionDetailed(
                 ids, columnsByEntity, payloadBytes, policyAdmitted, CacheAdmissionSource.WRITE);
+        boolean[] admittedArr = new boolean[entityCount];
+        for (int i = 0; i < entityCount; i++) {
+            admittedArr[i] = admitStatusArr[i] != RedisPageCacheManager.TENANT_DENIED;
+        }
         for (int i = 0; i < entityCount; i++) {
             ID id = ids.get(i);
             boolean cacheEntity = admittedArr[i];
@@ -4625,12 +4739,16 @@ public final class RedisEntityRepository<T, ID>
                 metaKeys.add(admittedArr[index] ? keyStrategy.indexMetaKey(ns, ids.get(index)) : null);
             }
         }
+        FusedProjectionPlan<ID> fusedProj = prepareFusedProjections(entities, ids);
         RedisFunctionExecutor.HotSetFusion hotSetFusion = buildInLuaHotSetFusion(effectivePolicy, true);
-        var batchResult = functionExecutor.upsertBatchBinaryWithMeta(requests, metaKeys, hotSetFusion);
+        var batchResult = functionExecutor.upsertBatchBinaryWithMeta(
+                requests, metaKeys, hotSetFusion, fusedProj == null ? null : fusedProj.metaKeys());
         List<Long> versions = batchResult.versions();
         Map<ID, T> indexedEntities = new LinkedHashMap<>();
         Map<ID, Map<String, Object>> indexedColumns = new LinkedHashMap<>();
         Map<ID, Long> indexedBytes = new LinkedHashMap<>();
+        Map<ID, Map<String, Object>> tenantTouchCols = null;
+        Map<ID, Long> tenantTouchBytes = null;
         Map<ID, Map<String, String>> priorMetas = batchResult.metaLoaded() ? new LinkedHashMap<>() : null;
         ArrayList<ID> rejectedToEvict = null;
         ArrayList<WriteReceipt<T, ID>> receipts = new ArrayList<>(entityCount);
@@ -4640,6 +4758,14 @@ public final class RedisEntityRepository<T, ID>
                 indexedEntities.put(id, entities.get(index));
                 indexedColumns.put(id, columnsByEntity.get(index));
                 indexedBytes.put(id, payloadBytes.get(index));
+                if (admitStatusArr[index] == RedisPageCacheManager.TENANT_ADMITTED_NEEDS_TOUCH) {
+                    if (tenantTouchCols == null) {
+                        tenantTouchCols = new LinkedHashMap<>();
+                        tenantTouchBytes = new LinkedHashMap<>();
+                    }
+                    tenantTouchCols.put(id, columnsByEntity.get(index));
+                    tenantTouchBytes.put(id, payloadBytes.get(index));
+                }
                 if (priorMetas != null && index < batchResult.priorMetas().size()) {
                     priorMetas.put(id, batchResult.priorMetas().get(index));
                 }
@@ -4658,34 +4784,60 @@ public final class RedisEntityRepository<T, ID>
         if (rejectedToEvict != null) {
             pageCacheManager.removeEntitiesBatch(rejectedToEvict);
         }
+        boolean canFuseProj = fusedProj != null && (fusedProj.metaKeys().isEmpty() || batchResult.extraMetaLoaded());
+        boolean projFused = false;
         if (!indexedEntities.isEmpty()) {
             boolean hotSetDoneInLua = batchResult.hotSetApplied();
             if (hotSetDoneInLua) {
                 pageCacheManager.completeInLuaHotSet(indexedColumns.keySet(), batchResult.hotSetEvicted(), effectivePolicy);
             }
             if (priorMetas != null) {
-                boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseWriteAccess(effectivePolicy);
+                boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseGlobalHotSet(effectivePolicy);
                 RedisHotSetManager.PipelinedAccessHandle[] handleBox = canFuseHotSet
                         ? new RedisHotSetManager.PipelinedAccessHandle[1] : null;
-                boolean hotSetFused = queryIndexManager.reindexBatchWithPriorMeta(
+                boolean hasTail = canFuseHotSet || canFuseProj;
+                boolean tailRan = queryIndexManager.reindexBatchWithPriorMeta(
                         indexedEntities,
                         indexedColumns,
                         priorMetas,
-                        canFuseHotSet
-                                ? pipe -> handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(pipe, indexedColumns.keySet(), effectivePolicy)
-                                : null);
-                if (!hotSetDoneInLua
-                        && (!hotSetFused || !pageCacheManager.completeFusedWriteAccess(handleBox[0], indexedColumns.keySet(), effectivePolicy))) {
+                        hasTail ? pipe -> {
+                            if (canFuseHotSet) {
+                                handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(
+                                        pipe, indexedColumns.keySet(), effectivePolicy);
+                            }
+                            if (canFuseProj) {
+                                fusedProj.appendToPipeline(pipe, batchResult.extraPriorMetas());
+                            }
+                        } : null,
+                        canFuseProj);
+                boolean globalHotDone = hotSetDoneInLua
+                        || (tailRan && canFuseHotSet
+                                && pageCacheManager.completeFusedWriteAccess(handleBox[0], indexedColumns.keySet(), effectivePolicy));
+                if (tailRan && canFuseProj) {
+                    fusedProj.complete();
+                    projFused = true;
+                }
+                if (!globalHotDone) {
                     pageCacheManager.recordEntityAccessBatch(indexedColumns, indexedBytes);
+                } else if (tenantTouchCols != null) {
+                    pageCacheManager.recordTenantAccessBatchOnly(tenantTouchCols, tenantTouchBytes);
                 }
             } else {
                 queryIndexManager.reindexBatchWithColumns(indexedEntities, indexedColumns);
                 if (!hotSetDoneInLua) {
                     pageCacheManager.recordEntityAccessBatch(indexedColumns, indexedBytes);
+                } else if (tenantTouchCols != null) {
+                    pageCacheManager.recordTenantAccessBatchOnly(tenantTouchCols, tenantTouchBytes);
                 }
             }
         }
-        syncProjectionPayloadsBatch(entities, false);
+        if (!projFused) {
+            if (canFuseProj) {
+                flushFusedProjections(fusedProj, batchResult.extraPriorMetas());
+            } else {
+                syncProjectionPayloadsBatch(entities, false);
+            }
+        }
         return List.copyOf(receipts);
     }
 
@@ -4700,8 +4852,9 @@ public final class RedisEntityRepository<T, ID>
         queryIndexManager.validateCompositeValues(columns);
         byte[] rawPayload = codec.toWireBytes(entity);
         long estimatedPayloadBytes = (rawPayload == null ? 0L : rawPayload.length) + 128L;
-        boolean cacheEntity = shouldCacheEntity(
+        int admitStatus = shouldCacheEntityDetailed(
                 id, columns, CacheAdmissionSource.WRITE, effectiveCachePolicy, estimatedPayloadBytes);
+        boolean cacheEntity = admitStatus != RedisPageCacheManager.TENANT_DENIED;
         Instant now = Instant.now();
         WriteOperation<T, ID> operation = new WriteOperation<>(
                 OperationType.UPSERT, metadata, id, columns, "", 0L, now, dependency);
@@ -4716,43 +4869,71 @@ public final class RedisEntityRepository<T, ID>
                 binaryKeyPrefixes.compactionStatsKey());
         String indexMetaKey = cacheEntity && queryIndexManager.canPrefetchPriorMeta()
                 ? keyStrategy.indexMetaKey(metadata.redisNamespace(), id) : null;
+        FusedProjectionPlan<ID> fusedProj = prepareFusedProjections(List.of(entity), List.of(id));
         RedisFunctionExecutor.HotSetFusion hotSetFusion = buildInLuaHotSetFusion(effectiveCachePolicy, cacheEntity);
         var upsertResult = functionExecutor.upsertBinaryWithMeta(
-                keys, rawPayload, operation, effectiveCachePolicy, cacheEntity, expectedVersion, indexMetaKey, hotSetFusion);
+                keys, rawPayload, operation, effectiveCachePolicy, cacheEntity, expectedVersion, indexMetaKey,
+                hotSetFusion, fusedProj == null ? null : fusedProj.metaKeys());
         long version = upsertResult.version();
+        boolean canFuseProj = fusedProj != null && (fusedProj.metaKeys().isEmpty() || upsertResult.extraMetaLoaded());
+        boolean projFused = false;
         if (cacheEntity) {
             boolean hotSetDoneInLua = upsertResult.hotSetApplied();
             if (hotSetDoneInLua) {
                 pageCacheManager.completeInLuaHotSet(List.of(id), upsertResult.hotSetEvicted(), effectiveCachePolicy);
             }
+            boolean needsTenantTouch = admitStatus == RedisPageCacheManager.TENANT_ADMITTED_NEEDS_TOUCH;
             if (upsertResult.metaLoaded()) {
-                boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseWriteAccess(effectiveCachePolicy);
+                boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseGlobalHotSet(effectiveCachePolicy);
                 List<ID> singleId = List.of(id);
                 Map<ID, Map<String, String>> priorMap = new java.util.HashMap<>(2);
                 priorMap.put(id, upsertResult.priorMeta());
                 RedisHotSetManager.PipelinedAccessHandle[] handleBox = canFuseHotSet
                         ? new RedisHotSetManager.PipelinedAccessHandle[1] : null;
-                boolean hotSetFused = queryIndexManager.reindexBatchWithPriorMeta(
+                boolean hasTail = canFuseHotSet || canFuseProj;
+                boolean tailRan = queryIndexManager.reindexBatchWithPriorMeta(
                         Map.of(id, entity),
                         Map.of(id, columns),
                         priorMap,
-                        canFuseHotSet
-                                ? pipe -> handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(pipe, singleId, effectiveCachePolicy)
-                                : null);
-                if (!hotSetDoneInLua
-                        && (!hotSetFused || !pageCacheManager.completeFusedWriteAccess(handleBox[0], singleId, effectiveCachePolicy))) {
+                        hasTail ? pipe -> {
+                            if (canFuseHotSet) {
+                                handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(pipe, singleId, effectiveCachePolicy);
+                            }
+                            if (canFuseProj) {
+                                fusedProj.appendToPipeline(pipe, upsertResult.extraPriorMetas());
+                            }
+                        } : null,
+                        canFuseProj);
+                boolean globalHotDone = hotSetDoneInLua
+                        || (tailRan && canFuseHotSet
+                                && pageCacheManager.completeFusedWriteAccess(handleBox[0], singleId, effectiveCachePolicy));
+                if (tailRan && canFuseProj) {
+                    fusedProj.complete();
+                    projFused = true;
+                }
+                if (!globalHotDone) {
                     pageCacheManager.recordEntityAccess(id, columns, estimatedPayloadBytes);
+                } else if (needsTenantTouch) {
+                    pageCacheManager.recordTenantAccessOnly(id, columns, estimatedPayloadBytes);
                 }
             } else {
                 queryIndexManager.reindexBatchWithColumns(Map.of(id, entity), Map.of(id, columns));
                 if (!hotSetDoneInLua) {
                     pageCacheManager.recordEntityAccess(id, columns, estimatedPayloadBytes);
+                } else if (needsTenantTouch) {
+                    pageCacheManager.recordTenantAccessOnly(id, columns, estimatedPayloadBytes);
                 }
             }
         } else if (effectiveCachePolicy.hotPolicy().evictWhenRejected()) {
             pageCacheManager.removeEntity(id);
         }
-        syncProjectionPayloads(entity, false);
+        if (!projFused) {
+            if (canFuseProj) {
+                flushFusedProjections(fusedProj, upsertResult.extraPriorMetas());
+            } else {
+                syncProjectionPayloads(entity, false);
+            }
+        }
         return new WriteReceipt<>(entity, id, metadata.redisNamespace(), OperationType.UPSERT, version, now);
     }
 
@@ -4830,13 +5011,14 @@ public final class RedisEntityRepository<T, ID>
                 queuedColumns = columns;
             }
             long estimatedPayloadBytes = estimatePayloadBytes(encoded);
-            boolean cacheEntity =
-                    shouldCacheEntity(
+            int admitStatus =
+                    shouldCacheEntityDetailed(
                             id,
                             columns,
                             CacheAdmissionSource.WRITE,
                             effectiveCachePolicy,
                             estimatedPayloadBytes);
+            boolean cacheEntity = admitStatus != RedisPageCacheManager.TENANT_DENIED;
             if (protectedMapping)
                 com.reactor.cachedb.core.crypto.EncryptedStorageChecks.preparedBytes(0, encoded, queuedColumns);
             WriteOperation<T, ID> operation =
@@ -4851,10 +5033,12 @@ public final class RedisEntityRepository<T, ID>
                             dependency);
 
             long version;
+            boolean projFused = false;
 
             if (functionExecutor != null && functionExecutor.enabled()) {
                 String indexMetaKey = cacheEntity && queryIndexManager.canPrefetchPriorMeta()
                         ? keyStrategy.indexMetaKey(metadata.redisNamespace(), id) : null;
+                FusedProjectionPlan<ID> fusedProj = prepareFusedProjections(List.of(entity), List.of(id));
                 RedisFunctionExecutor.HotSetFusion hotSetFusion = buildInLuaHotSetFusion(effectiveCachePolicy, cacheEntity);
                 var upsertResult =
                         functionExecutor.upsertWithMeta(
@@ -4871,39 +5055,64 @@ public final class RedisEntityRepository<T, ID>
                                 cacheEntity,
                                 expectedVersion,
                                 indexMetaKey,
-                                hotSetFusion);
+                                hotSetFusion,
+                                fusedProj == null ? null : fusedProj.metaKeys());
                 version = upsertResult.version();
+                boolean canFuseProj = fusedProj != null && (fusedProj.metaKeys().isEmpty() || upsertResult.extraMetaLoaded());
                 if (cacheEntity) {
                     boolean hotSetDoneInLua = upsertResult.hotSetApplied();
                     if (hotSetDoneInLua) {
                         pageCacheManager.completeInLuaHotSet(List.of(id), upsertResult.hotSetEvicted(), effectiveCachePolicy);
                     }
+                    boolean needsTenantTouch = admitStatus == RedisPageCacheManager.TENANT_ADMITTED_NEEDS_TOUCH;
                     if (upsertResult.metaLoaded()) {
-                        boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseWriteAccess(effectiveCachePolicy);
+                        boolean canFuseHotSet = !hotSetDoneInLua && pageCacheManager.canFuseGlobalHotSet(effectiveCachePolicy);
                         List<ID> singleId = List.of(id);
                         Map<ID, Map<String, String>> priorMap = new java.util.HashMap<>(2);
                         priorMap.put(id, upsertResult.priorMeta());
                         RedisHotSetManager.PipelinedAccessHandle[] handleBox = canFuseHotSet
                                 ? new RedisHotSetManager.PipelinedAccessHandle[1] : null;
-                        boolean hotSetFused = queryIndexManager.reindexBatchWithPriorMeta(
+                        boolean hasTail = canFuseHotSet || canFuseProj;
+                        boolean tailRan = queryIndexManager.reindexBatchWithPriorMeta(
                                 Map.of(id, entity),
                                 Map.of(id, columns),
                                 priorMap,
-                                canFuseHotSet
-                                        ? pipe -> handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(pipe, singleId, effectiveCachePolicy)
-                                        : null);
-                        if (!hotSetDoneInLua
-                                && (!hotSetFused || !pageCacheManager.completeFusedWriteAccess(handleBox[0], singleId, effectiveCachePolicy))) {
+                                hasTail ? pipe -> {
+                                    if (canFuseHotSet) {
+                                        handleBox[0] = pageCacheManager.appendFusedWriteAccessHandle(
+                                                pipe, singleId, effectiveCachePolicy);
+                                    }
+                                    if (canFuseProj) {
+                                        fusedProj.appendToPipeline(pipe, upsertResult.extraPriorMetas());
+                                    }
+                                } : null,
+                                canFuseProj);
+                        boolean globalHotDone = hotSetDoneInLua
+                                || (tailRan && canFuseHotSet
+                                        && pageCacheManager.completeFusedWriteAccess(handleBox[0], singleId, effectiveCachePolicy));
+                        if (tailRan && canFuseProj) {
+                            fusedProj.complete();
+                            projFused = true;
+                        }
+                        if (!globalHotDone) {
                             pageCacheManager.recordEntityAccess(id, columns, estimatedPayloadBytes);
+                        } else if (needsTenantTouch) {
+                            pageCacheManager.recordTenantAccessOnly(id, columns, estimatedPayloadBytes);
                         }
                     } else {
                         queryIndexManager.reindexBatchWithColumns(Map.of(id, entity), Map.of(id, columns));
                         if (!hotSetDoneInLua) {
                             pageCacheManager.recordEntityAccess(id, columns, estimatedPayloadBytes);
+                        } else if (needsTenantTouch) {
+                            pageCacheManager.recordTenantAccessOnly(id, columns, estimatedPayloadBytes);
                         }
                     }
                 } else if (effectiveCachePolicy.hotPolicy().evictWhenRejected()) {
                     pageCacheManager.removeEntity(id);
+                }
+                if (!projFused && canFuseProj) {
+                    flushFusedProjections(fusedProj, upsertResult.extraPriorMetas());
+                    projFused = true;
                 }
             } else {
                 if (expectedVersion >= 0) {
@@ -4933,7 +5142,9 @@ public final class RedisEntityRepository<T, ID>
                                 operation.createdAt(),
                                 dependency));
             }
-            syncProjectionPayloads(entity, false);
+            if (!projFused) {
+                syncProjectionPayloads(entity, false);
+            }
             if (watched != null) notifyWatchers(id, watched.payload(), encoded);
             return new WriteReceipt<>(
                     entity,
@@ -5074,9 +5285,7 @@ public final class RedisEntityRepository<T, ID>
                 }
                 pageCacheManager.removeEntitiesBatch(batchEvictIds);
                 if (entityRegistry != null && !entityRegistry.projections(metadata.entityName()).isEmpty()) {
-                    for (int i = 0; i < batchEvictIds.size(); i++) {
-                        deleteProjectionPayloads(batchEvictIds.get(i), false);
-                    }
+                    deleteProjectionPayloadsBatch(batchEvictIds, false);
                 }
             }
         } while (!"0".equals(nextCursor) && inspectedRows < maxRows);
@@ -5362,8 +5571,8 @@ public final class RedisEntityRepository<T, ID>
         if (!projections.isEmpty()) {
             safeProjectionWarmUpsertBatch(support.refreshRuntime(), projections);
         }
-        for (ID deleteId : deleteIds) {
-            applyProjectionDelete(support, deleteId, true);
+        if (!deleteIds.isEmpty()) {
+            applyProjectionDeleteBatch(support, deleteIds, true);
         }
     }
 
@@ -5835,11 +6044,21 @@ public final class RedisEntityRepository<T, ID>
             CacheAdmissionSource source,
             CachePolicy effectiveCachePolicy,
             long estimatedPayloadBytes) {
-        boolean admitted =
-                effectiveCachePolicy.shouldAdmit(columns, source)
-                        && pageCacheManager.allowTenantQuota(id, columns, estimatedPayloadBytes);
-        recordCacheAdmission(source, admitted);
-        return admitted;
+        return shouldCacheEntityDetailed(id, columns, source, effectiveCachePolicy, estimatedPayloadBytes)
+                != RedisPageCacheManager.TENANT_DENIED;
+    }
+
+    private int shouldCacheEntityDetailed(
+            ID id,
+            Map<String, Object> columns,
+            CacheAdmissionSource source,
+            CachePolicy effectiveCachePolicy,
+            long estimatedPayloadBytes) {
+        int status = effectiveCachePolicy.shouldAdmit(columns, source)
+                ? pageCacheManager.allowTenantQuotaDetailed(id, columns, estimatedPayloadBytes)
+                : RedisPageCacheManager.TENANT_DENIED;
+        recordCacheAdmission(source, status != RedisPageCacheManager.TENANT_DENIED);
+        return status;
     }
 
     private boolean[] resolveBatchAdmission(
@@ -5848,12 +6067,30 @@ public final class RedisEntityRepository<T, ID>
             List<Long> payloadBytesList,
             boolean[] policyAdmitted,
             CacheAdmissionSource source) {
+        int[] detailed = resolveBatchAdmissionDetailed(ids, columnsList, payloadBytesList, policyAdmitted, source);
+        boolean[] out = new boolean[detailed.length];
+        for (int i = 0; i < detailed.length; i++) {
+            out[i] = detailed[i] != RedisPageCacheManager.TENANT_DENIED;
+        }
+        return out;
+    }
+
+    private int[] resolveBatchAdmissionDetailed(
+            List<ID> ids,
+            List<Map<String, Object>> columnsList,
+            List<Long> payloadBytesList,
+            boolean[] policyAdmitted,
+            CacheAdmissionSource source) {
         int n = ids.size();
+        int[] statuses = new int[n];
         if (!pageCacheManager.isTenantQuotaBounded()) {
             for (int i = 0; i < n; i++) {
                 recordCacheAdmission(source, policyAdmitted[i]);
+                statuses[i] = policyAdmitted[i]
+                        ? RedisPageCacheManager.TENANT_ADMITTED_EXACT
+                        : RedisPageCacheManager.TENANT_DENIED;
             }
-            return policyAdmitted;
+            return statuses;
         }
         ArrayList<Integer> candidates = new ArrayList<>(n);
         ArrayList<ID> candIds = new ArrayList<>(n);
@@ -5867,17 +6104,16 @@ public final class RedisEntityRepository<T, ID>
                 candBytes.add(payloadBytesList.get(i));
             }
         }
-        boolean[] finalAdmitted = new boolean[n];
         if (!candidates.isEmpty()) {
-            boolean[] quotaResults = pageCacheManager.allowTenantQuotaBatch(candIds, candCols, candBytes);
+            int[] quotaResults = pageCacheManager.allowTenantQuotaBatchDetailed(candIds, candCols, candBytes);
             for (int j = 0; j < candidates.size(); j++) {
-                finalAdmitted[candidates.get(j)] = quotaResults[j];
+                statuses[candidates.get(j)] = quotaResults[j];
             }
         }
         for (int i = 0; i < n; i++) {
-            recordCacheAdmission(source, finalAdmitted[i]);
+            recordCacheAdmission(source, statuses[i] != RedisPageCacheManager.TENANT_DENIED);
         }
-        return finalAdmitted;
+        return statuses;
     }
 
     private long estimatePayloadBytes(String encoded) {
@@ -6376,6 +6612,139 @@ public final class RedisEntityRepository<T, ID>
         }
     }
 
+    private final class FusedProjectionPlan<PID> {
+        private record SyncSlice<P, PID>(
+                RedisProjectionRuntime<P, PID> runtime,
+                List<PID> ids,
+                List<P> projections,
+                int metaOffset) {
+            void append(redis.clients.jedis.AbstractPipeline pipe, List<Map<String, String>> allExtraMetas) {
+                int count = ids.size();
+                List<Map<String, String>> sliceMetas = allExtraMetas != null && allExtraMetas.size() >= metaOffset + count
+                        ? allExtraMetas.subList(metaOffset, metaOffset + count)
+                        : List.of();
+                runtime.appendFusedSyncWrite(pipe, ids, projections, sliceMetas);
+            }
+            void complete() {
+                runtime.completeFusedSyncWrite();
+            }
+        }
+
+        private final List<SyncSlice<?, PID>> syncSlices;
+        private final List<String> asyncProjectionNames;
+        private final List<PID> asyncIds;
+        private final List<String> metaKeys;
+
+        private FusedProjectionPlan(
+                List<SyncSlice<?, PID>> syncSlices,
+                List<String> asyncProjectionNames,
+                List<PID> asyncIds,
+                List<String> metaKeys) {
+            this.syncSlices = syncSlices;
+            this.asyncProjectionNames = asyncProjectionNames;
+            this.asyncIds = asyncIds;
+            this.metaKeys = metaKeys;
+        }
+
+        List<String> metaKeys() { return metaKeys; }
+
+        void appendToPipeline(redis.clients.jedis.AbstractPipeline pipe, List<Map<String, String>> extraPriorMetas) {
+            for (int i = 0; i < syncSlices.size(); i++) {
+                syncSlices.get(i).append(pipe, extraPriorMetas);
+            }
+            if (!asyncProjectionNames.isEmpty() && projectionRefreshQueue != null) {
+                projectionRefreshQueue.appendBatchToPipeline(
+                        pipe, "UPSERT", metadata.entityName(), asyncProjectionNames, asyncIds);
+            }
+        }
+
+        void complete() {
+            for (int i = 0; i < syncSlices.size(); i++) {
+                syncSlices.get(i).complete();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private FusedProjectionPlan<ID> prepareFusedProjections(List<T> entities, List<ID> ids) {
+        if (entityRegistry == null
+                || entities == null
+                || entities.isEmpty()
+                || metadata.tenantPurgeEnabled()
+                || !jedis.supportsBatchUpsertPipeline()) {
+            return null;
+        }
+        Collection<com.reactor.cachedb.core.projection.EntityProjectionBinding<?, ?, ?>> bindings =
+                entityRegistry.projections(metadata.entityName());
+        if (bindings.isEmpty()) {
+            return null;
+        }
+        ArrayList<FusedProjectionPlan.SyncSlice<?, ID>> syncSlices = new ArrayList<>(bindings.size());
+        ArrayList<String> asyncNames = new ArrayList<>();
+        ArrayList<String> metaKeys = new ArrayList<>(bindings.size() * entities.size());
+        for (com.reactor.cachedb.core.projection.EntityProjectionBinding<?, ?, ?> rawBinding : bindings) {
+            if (rawBinding.projection().refreshMode().isAsync()) {
+                if (projectionRefreshQueue == null) {
+                    return null;
+                }
+                asyncNames.add(rawBinding.projection().name());
+                continue;
+            }
+            EntityProjectionBinding<T, Object, ID> binding = (EntityProjectionBinding<T, Object, ID>) rawBinding;
+            ProjectionSupport<T, ID, Object> support = projectionSupport(binding);
+            RedisProjectionRuntime<Object, ID> runtime = support.readRuntime();
+            if (!runtime.canFuseSyncWrite()) {
+                return null;
+            }
+            int offset = metaKeys.size();
+            ArrayList<Object> projected = new ArrayList<>(entities.size());
+            for (int i = 0, n = entities.size(); i < n; i++) {
+                projected.add(binding.projection().projector().apply(entities.get(i)));
+                metaKeys.add(runtime.indexMetaKey(ids.get(i)));
+            }
+            syncSlices.add(new FusedProjectionPlan.SyncSlice<>(runtime, ids, projected, offset));
+        }
+        if (syncSlices.isEmpty() && asyncNames.isEmpty()) {
+            return null;
+        }
+        return new FusedProjectionPlan<>(syncSlices, asyncNames, ids, metaKeys);
+    }
+
+    private void flushFusedProjections(FusedProjectionPlan<ID> plan, List<Map<String, String>> extraPriorMetas) {
+        try (redis.clients.jedis.AbstractPipeline pipe = jedis.pipeline()) {
+            plan.appendToPipeline(pipe, extraPriorMetas);
+            pipe.sync();
+        }
+        plan.complete();
+    }
+
+    private void deleteProjectionPayloadsBatch(List<ID> ids, boolean forceImmediateRefresh) {
+        if (ids == null || ids.isEmpty() || entityRegistry == null) {
+            return;
+        }
+        Collection<com.reactor.cachedb.core.projection.EntityProjectionBinding<?, ?, ?>> bindings =
+                entityRegistry.projections(metadata.entityName());
+        if (bindings.isEmpty()) {
+            return;
+        }
+        ArrayList<String> asyncNames = null;
+        for (com.reactor.cachedb.core.projection.EntityProjectionBinding<?, ?, ?> rawBinding : bindings) {
+            if (!forceImmediateRefresh
+                    && rawBinding.projection().refreshMode().isAsync()
+                    && projectionRefreshQueue != null) {
+                if (asyncNames == null) asyncNames = new ArrayList<>();
+                asyncNames.add(rawBinding.projection().name());
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            EntityProjectionBinding<T, Object, ID> binding = (EntityProjectionBinding<T, Object, ID>) rawBinding;
+            applyProjectionDeleteBatch(projectionSupport(binding), ids, forceImmediateRefresh);
+        }
+        if (asyncNames != null) {
+            projectionRefreshQueue.enqueueDeleteBatch(metadata.entityName(), asyncNames, ids);
+        }
+    }
+
     private void deleteProjectionPayloads(Object id, boolean forceImmediateRefresh) {
         if (entityRegistry == null) {
             return;
@@ -6446,9 +6815,25 @@ public final class RedisEntityRepository<T, ID>
             }
         }
         applyProjectionUpsertBatch(support, projections, forceImmediateRefresh);
-        for (ID deleteId : deleteIds) {
-            applyProjectionDelete(support, deleteId, forceImmediateRefresh);
+        if (!deleteIds.isEmpty()) {
+            applyProjectionDeleteBatch(support, deleteIds, forceImmediateRefresh);
         }
+    }
+
+    private <P> void applyProjectionDeleteBatch(
+            ProjectionSupport<T, ID, P> support, Collection<ID> ids, boolean forceImmediateRefresh) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        if (!forceImmediateRefresh && support.binding().projection().refreshMode().isAsync()) {
+            throw new IllegalStateException(
+                    "Async projection "
+                            + support.binding().projection().name()
+                            + " requires the durable projection refresh queue");
+        }
+        RedisProjectionRuntime<P, ID> runtime =
+                forceImmediateRefresh ? support.refreshRuntime() : support.readRuntime();
+        runtime.deleteBatch(ids);
     }
 
     @SuppressWarnings("unchecked")

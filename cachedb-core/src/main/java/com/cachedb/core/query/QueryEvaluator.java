@@ -192,51 +192,189 @@ public final class QueryEvaluator {
             return;
         }
         if (sortCount == 1) {
-            Comparable[] keys = new Comparable[n];
-            Integer[] idx = new Integer[n];
+            Comparable[] k0 = new Comparable[n];
+            int[] idx = new int[n];
             int ord = ordinals[0];
             String name = names[0];
             for (int i = 0; i < n; i++) {
                 T row = entities.get(i);
                 Object v = ord >= 0 ? codec.entityColumnValueAt(row, ord) : codec.entityColumnValue(row, name);
-                keys[i] = comparableValue(v);
+                k0[i] = comparableValue(v);
                 idx[i] = i;
             }
-            boolean d = desc[0];
-            java.util.Arrays.sort(idx, (a, b) -> {
-                Comparable ka = d ? keys[b] : keys[a];
-                Comparable kb = d ? keys[a] : keys[b];
-                if (ka == null) return kb == null ? 0 : 1;
-                return kb == null ? -1 : ka.compareTo(kb);
-            });
-            Object[] copy = entities.toArray();
-            for (int i = 0; i < n; i++) {
-                entities.set(i, (T) copy[idx[i]]);
-            }
+            int[] tmp = new int[n];
+            mergeSort1(idx, tmp, 0, n, k0, desc[0]);
+            applyPermutation(entities, idx);
             return;
         }
-        Comparable[][] keys = new Comparable[n][sortCount];
-        Integer[] idx = new Integer[n];
+        if (sortCount == 2) {
+            Comparable[] k0 = new Comparable[n];
+            Comparable[] k1 = new Comparable[n];
+            int[] idx = new int[n];
+            int ord0 = ordinals[0], ord1 = ordinals[1];
+            String n0 = names[0], n1 = names[1];
+            for (int i = 0; i < n; i++) {
+                T row = entities.get(i);
+                k0[i] = comparableValue(ord0 >= 0 ? codec.entityColumnValueAt(row, ord0) : codec.entityColumnValue(row, n0));
+                k1[i] = comparableValue(ord1 >= 0 ? codec.entityColumnValueAt(row, ord1) : codec.entityColumnValue(row, n1));
+                idx[i] = i;
+            }
+            int[] tmp = new int[n];
+            mergeSort2(idx, tmp, 0, n, k0, desc[0], k1, desc[1]);
+            applyPermutation(entities, idx);
+            return;
+        }
+        Comparable[] flat = new Comparable[n * sortCount];
+        int[] idx = new int[n];
         for (int i = 0; i < n; i++) {
             T row = entities.get(i);
-            Comparable[] rowKeys = keys[i];
+            int base = i * sortCount;
             for (int s = 0; s < sortCount; s++) {
                 Object v = ordinals[s] >= 0 ? codec.entityColumnValueAt(row, ordinals[s]) : codec.entityColumnValue(row, names[s]);
-                rowKeys[s] = comparableValue(v);
+                flat[base + s] = comparableValue(v);
             }
             idx[i] = i;
         }
-        java.util.Arrays.sort(idx, (a, b) -> {
-            Comparable[] ka = keys[a];
-            Comparable[] kb = keys[b];
-            for (int s = 0; s < sortCount; s++) {
-                Comparable va = desc[s] ? kb[s] : ka[s];
-                Comparable vb = desc[s] ? ka[s] : kb[s];
-                int c = va == null ? (vb == null ? 0 : 1) : (vb == null ? -1 : va.compareTo(vb));
-                if (c != 0) return c;
+        int[] tmp = new int[n];
+        mergeSortN(idx, tmp, 0, n, flat, sortCount, desc);
+        applyPermutation(entities, idx);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static int cmpComparable(Comparable a, Comparable b, boolean desc) {
+        Comparable va = desc ? b : a;
+        Comparable vb = desc ? a : b;
+        if (va == null) return vb == null ? 0 : 1;
+        return vb == null ? -1 : va.compareTo(vb);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static void mergeSort1(int[] idx, int[] tmp, int lo, int hi, Comparable[] k0, boolean d0) {
+        int len = hi - lo;
+        if (len <= 16) {
+            for (int i = lo + 1; i < hi; i++) {
+                int v = idx[i];
+                Comparable kv = k0[v];
+                int j = i - 1;
+                while (j >= lo && cmpComparable(k0[idx[j]], kv, d0) > 0) {
+                    idx[j + 1] = idx[j];
+                    j--;
+                }
+                idx[j + 1] = v;
             }
-            return 0;
-        });
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        mergeSort1(idx, tmp, lo, mid, k0, d0);
+        mergeSort1(idx, tmp, mid, hi, k0, d0);
+        if (cmpComparable(k0[idx[mid - 1]], k0[idx[mid]], d0) <= 0) return;
+        System.arraycopy(idx, lo, tmp, lo, len);
+        int l = lo, r = mid, o = lo;
+        while (l < mid && r < hi) {
+            if (cmpComparable(k0[tmp[l]], k0[tmp[r]], d0) <= 0) idx[o++] = tmp[l++];
+            else idx[o++] = tmp[r++];
+        }
+        while (l < mid) idx[o++] = tmp[l++];
+        while (r < hi) idx[o++] = tmp[r++];
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static int cmp2(int a, int b, Comparable[] k0, boolean d0, Comparable[] k1, boolean d1) {
+        int c = cmpComparable(k0[a], k0[b], d0);
+        return c != 0 ? c : cmpComparable(k1[a], k1[b], d1);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static void mergeSort2(int[] idx, int[] tmp, int lo, int hi, Comparable[] k0, boolean d0, Comparable[] k1, boolean d1) {
+        int len = hi - lo;
+        if (len <= 16) {
+            for (int i = lo + 1; i < hi; i++) {
+                int v = idx[i];
+                int j = i - 1;
+                while (j >= lo && cmp2(idx[j], v, k0, d0, k1, d1) > 0) {
+                    idx[j + 1] = idx[j];
+                    j--;
+                }
+                idx[j + 1] = v;
+            }
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        mergeSort2(idx, tmp, lo, mid, k0, d0, k1, d1);
+        mergeSort2(idx, tmp, mid, hi, k0, d0, k1, d1);
+        if (cmp2(idx[mid - 1], idx[mid], k0, d0, k1, d1) <= 0) return;
+        System.arraycopy(idx, lo, tmp, lo, len);
+        int l = lo, r = mid, o = lo;
+        while (l < mid && r < hi) {
+            if (cmp2(tmp[l], tmp[r], k0, d0, k1, d1) <= 0) idx[o++] = tmp[l++];
+            else idx[o++] = tmp[r++];
+        }
+        while (l < mid) idx[o++] = tmp[l++];
+        while (r < hi) idx[o++] = tmp[r++];
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static int cmpN(int a, int b, Comparable[] flat, int stride, boolean[] desc) {
+        int ba = a * stride, bb = b * stride;
+        for (int s = 0; s < stride; s++) {
+            int c = cmpComparable(flat[ba + s], flat[bb + s], desc[s]);
+            if (c != 0) return c;
+        }
+        return 0;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static void mergeSortN(int[] idx, int[] tmp, int lo, int hi, Comparable[] flat, int stride, boolean[] desc) {
+        int len = hi - lo;
+        if (len <= 16) {
+            for (int i = lo + 1; i < hi; i++) {
+                int v = idx[i];
+                int j = i - 1;
+                while (j >= lo && cmpN(idx[j], v, flat, stride, desc) > 0) {
+                    idx[j + 1] = idx[j];
+                    j--;
+                }
+                idx[j + 1] = v;
+            }
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        mergeSortN(idx, tmp, lo, mid, flat, stride, desc);
+        mergeSortN(idx, tmp, mid, hi, flat, stride, desc);
+        if (cmpN(idx[mid - 1], idx[mid], flat, stride, desc) <= 0) return;
+        System.arraycopy(idx, lo, tmp, lo, len);
+        int l = lo, r = mid, o = lo;
+        while (l < mid && r < hi) {
+            if (cmpN(tmp[l], tmp[r], flat, stride, desc) <= 0) idx[o++] = tmp[l++];
+            else idx[o++] = tmp[r++];
+        }
+        while (l < mid) idx[o++] = tmp[l++];
+        while (r < hi) idx[o++] = tmp[r++];
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void applyPermutation(List<T> entities, int[] idx) {
+        int n = idx.length;
+        if (entities instanceof java.util.RandomAccess) {
+            // In-place cycle decomposition: zero entities.toArray() allocation.
+            for (int i = 0; i < n; i++) {
+                int src = idx[i];
+                if (src < 0 || src == i) continue;
+                T saved = entities.get(i);
+                int cur = i;
+                while (true) {
+                    int next = idx[cur];
+                    idx[cur] = ~next;
+                    if (next == i) {
+                        entities.set(cur, saved);
+                        break;
+                    }
+                    entities.set(cur, entities.get(next));
+                    cur = next;
+                }
+            }
+            return;
+        }
         Object[] copy = entities.toArray();
         for (int i = 0; i < n; i++) {
             entities.set(i, (T) copy[idx[i]]);

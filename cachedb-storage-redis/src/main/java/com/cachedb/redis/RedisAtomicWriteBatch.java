@@ -212,32 +212,56 @@ end
 local result={}
 local receiptFields={}
 local rfLen=0
+local msetArgs={}
+local msetLen=0
+local delKeys={}
+local delLen=0
+local hotAdds={}
+local hotAddOrder={}
+local hotRems={}
+local hotRemOrder={}
+local hotTrim={}
+local hotTrimOrder={}
 for i,item in ipairs(items) do
   local base=item[1]
-  if item[11]~='' then redis.call('SET',KEYS[base+6],item[11]) end
+  if item[11]~='' then
+    msetLen=msetLen+1; msetArgs[msetLen]=KEYS[base+6]
+    msetLen=msetLen+1; msetArgs[msetLen]=item[11]
+  end
   local version=redis.call('INCR',KEYS[base+1])
   -- Lua tostring may use scientific notation even for exact, safe integer versions.
   local versionText=version < 100000000000000 and tostring(version) or string.format('%.0f',version)
+  local hotKey=KEYS[base+3]
   if item[4] == 'DELETE' then
-    redis.call('DEL',KEYS[base])
-    redis.call('SET',KEYS[base+2],versionText)
-    redis.call('ZREM',KEYS[base+3],item[2])
+    delLen=delLen+1; delKeys[delLen]=KEYS[base]
+    msetLen=msetLen+1; msetArgs[msetLen]=KEYS[base+2]
+    msetLen=msetLen+1; msetArgs[msetLen]=versionText
+    local rem=hotRems[hotKey]
+    if not rem then rem={}; hotRems[hotKey]=rem; hotRemOrder[#hotRemOrder+1]=hotKey end
+    rem[#rem+1]=item[2]
   else
-    redis.call('DEL',KEYS[base+2])
+    delLen=delLen+1; delKeys[delLen]=KEYS[base+2]
     if item[6] == '1' then
       local ttl=tonumber(item[5])
       if ttl > 0 then redis.call('SETEX',KEYS[base],ttl,item[3])
-      else redis.call('SET',KEYS[base],item[3]) end
-      redis.call('ZADD',KEYS[base+3],ARGV[4],item[2])
-      local limit=tonumber(item[8])
-      if limit > 0 then
-        local excess=redis.call('ZCARD',KEYS[base+3])-limit
-        if excess > 0 then
-          local evicted=redis.call('ZRANGE',KEYS[base+3],0,excess-1)
-          for _,id in ipairs(evicted) do redis.call('DEL',item[9]..id) redis.call('ZREM',KEYS[base+3],id) end
-        end
+      else
+        msetLen=msetLen+1; msetArgs[msetLen]=KEYS[base]
+        msetLen=msetLen+1; msetArgs[msetLen]=item[3]
       end
-    else redis.call('DEL',KEYS[base]) redis.call('ZREM',KEYS[base+3],item[2]) end
+      local add=hotAdds[hotKey]
+      if not add then add={}; hotAdds[hotKey]=add; hotAddOrder[#hotAddOrder+1]=hotKey end
+      add[#add+1]=ARGV[4]; add[#add+1]=item[2]
+      local limit=tonumber(item[8])
+      if limit > 0 and not hotTrim[hotKey] then
+        hotTrim[hotKey]={limit, item[9]}
+        hotTrimOrder[#hotTrimOrder+1]=hotKey
+      end
+    else
+      delLen=delLen+1; delKeys[delLen]=KEYS[base]
+      local rem=hotRems[hotKey]
+      if not rem then rem={}; hotRems[hotKey]=rem; hotRemOrder[#hotRemOrder+1]=hotKey end
+      rem[#rem+1]=item[2]
+    end
   end
   local prefix='b'..(i-1)
   fLen=fLen+1; fields[fLen]=prefix..':version'
@@ -251,12 +275,35 @@ end
 for _,view in ipairs(views) do
   local base=view[1]
   if view[3] == 'DELETE' or view[5] ~= '1' then
-    redis.call('DEL',KEYS[base]) redis.call('SET',KEYS[base+1],'1')
+    delLen=delLen+1; delKeys[delLen]=KEYS[base]
+    msetLen=msetLen+1; msetArgs[msetLen]=KEYS[base+1]
+    msetLen=msetLen+1; msetArgs[msetLen]='1'
   else
     local vttl=tonumber(view[4])
     if vttl > 0 then redis.call('SETEX',KEYS[base],vttl,view[2])
-    else redis.call('SET',KEYS[base],view[2]) end
-    redis.call('DEL',KEYS[base+1])
+    else
+      msetLen=msetLen+1; msetArgs[msetLen]=KEYS[base]
+      msetLen=msetLen+1; msetArgs[msetLen]=view[2]
+    end
+    delLen=delLen+1; delKeys[delLen]=KEYS[base+1]
+  end
+end
+if msetLen > 0 then redis.call('MSET',unpack(msetArgs)) end
+if delLen > 0 then redis.call('DEL',unpack(delKeys)) end
+for _,hk in ipairs(hotAddOrder) do redis.call('ZADD',hk,unpack(hotAdds[hk])) end
+for _,hk in ipairs(hotRemOrder) do redis.call('ZREM',hk,unpack(hotRems[hk])) end
+for _,hk in ipairs(hotTrimOrder) do
+  local spec=hotTrim[hk]
+  local excess=redis.call('ZCARD',hk)-spec[1]
+  if excess > 0 then
+    local evicted=redis.call('ZRANGE',hk,0,excess-1)
+    if #evicted > 0 then
+      local evDel={}
+      local pfx=spec[2]
+      for k=1,#evicted do evDel[k]=pfx..evicted[k] end
+      redis.call('DEL',unpack(evDel))
+      redis.call('ZREM',hk,unpack(evicted))
+    end
   end
 end
 local stream=redis.call('XADD',KEYS[1],'*',unpack(fields))
@@ -1052,28 +1099,77 @@ return result
         return HexFormat.of().formatHex(hash.digest());
     }
 
+    private static final ThreadLocal<byte[]> DIGEST_SCRATCH = ThreadLocal.withInitial(() -> new byte[2048]);
+
+    private static void updateUtf8(MessageDigest hash, String value, byte[] scratch) {
+        int len = value.length();
+        int pos = 0;
+        int limit = scratch.length - 4;
+        for (int i = 0; i < len; i++) {
+            if (pos > limit) {
+                hash.update(scratch, 0, pos);
+                pos = 0;
+            }
+            char c = value.charAt(i);
+            if (c < 0x80) {
+                scratch[pos++] = (byte) c;
+            } else if (c < 0x800) {
+                scratch[pos++] = (byte) (0xc0 | (c >>> 6));
+                scratch[pos++] = (byte) (0x80 | (c & 0x3f));
+            } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(value.charAt(i + 1))) {
+                int cp = Character.toCodePoint(c, value.charAt(++i));
+                scratch[pos++] = (byte) (0xf0 | (cp >>> 18));
+                scratch[pos++] = (byte) (0x80 | ((cp >>> 12) & 0x3f));
+                scratch[pos++] = (byte) (0x80 | ((cp >>> 6) & 0x3f));
+                scratch[pos++] = (byte) (0x80 | (cp & 0x3f));
+            } else if (Character.isSurrogate(c)) {
+                scratch[pos++] = (byte) '?';
+            } else {
+                scratch[pos++] = (byte) (0xe0 | (c >>> 12));
+                scratch[pos++] = (byte) (0x80 | ((c >>> 6) & 0x3f));
+                scratch[pos++] = (byte) (0x80 | (c & 0x3f));
+            }
+        }
+        if (pos > 0) {
+            hash.update(scratch, 0, pos);
+        }
+    }
+
     /** A negative length represents null; embedded NULs cannot alias field boundaries. */
     private static void frame(MessageDigest hash, String value) {
-        byte[] bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
-        int length = bytes == null ? -1 : bytes.length;
-        hash.update((byte) (length >>> 24)); hash.update((byte) (length >>> 16));
-        hash.update((byte) (length >>> 8)); hash.update((byte) length);
-        if (bytes != null) hash.update(bytes);
+        if (value == null) {
+            byte[] s = DIGEST_SCRATCH.get();
+            s[0] = -1; s[1] = -1; s[2] = -1; s[3] = -1;
+            hash.update(s, 0, 4);
+            return;
+        }
+        int length = (int) com.reactor.cachedb.core.codec.Utf8Length.of(value);
+        byte[] s = DIGEST_SCRATCH.get();
+        s[0] = (byte) (length >>> 24);
+        s[1] = (byte) (length >>> 16);
+        s[2] = (byte) (length >>> 8);
+        s[3] = (byte) length;
+        hash.update(s, 0, 4);
+        if (length > 0) {
+            updateUtf8(hash, value, s);
+        }
     }
 
     private static String fingerprint(List<String> keys, List<String> args, int streamFieldsStart) {
         var hash = newSha256();
-        for (String key : keys) {
-            hash.update(key.getBytes(StandardCharsets.UTF_8));
+        byte[] scratch = DIGEST_SCRATCH.get();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            updateUtf8(hash, keys.get(i), scratch);
             hash.update((byte) 0);
         }
-        for (int i = 1; i < args.size(); i++) {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            String arg = args.get(i);
             if (i >= streamFieldsStart && (i - streamFieldsStart) % 2 == 0
-                    && (args.get(i).equals("traceMetadata") || args.get(i).endsWith(":traceMetadata")
-                        || args.get(i).equals("nearInvalidationChannel") || args.get(i).endsWith(":nearInvalidation"))) { i++; continue; }
+                    && (arg.equals("traceMetadata") || arg.endsWith(":traceMetadata")
+                        || arg.equals("nearInvalidationChannel") || arg.endsWith(":nearInvalidation"))) { i++; continue; }
             if (i == 3) continue; // Acceptance clock is not part of the retry identity.
             if (i > 0 && args.get(i - 1).endsWith("createdAt")) continue;
-            hash.update(args.get(i).getBytes(StandardCharsets.UTF_8));
+            updateUtf8(hash, arg, scratch);
             hash.update((byte) 0);
         }
         return HexFormat.of().formatHex(hash.digest());

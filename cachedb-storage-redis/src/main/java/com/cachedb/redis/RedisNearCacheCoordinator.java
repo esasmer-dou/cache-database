@@ -100,6 +100,7 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
     }
 
     public boolean connected() { return !closed && invalidation.ready(); }
+    boolean connected(long nowNanos) { return !closed && invalidation.ready(nowNanos); }
 
     public void refresh(Store store, String id, Runnable task) {
         if (!connected()) return;
@@ -255,13 +256,35 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 return r;
             }
         }
+        private static final int KEY_EPOCH_STRIPES = 1024;
+        private static final int KEY_EPOCH_MASK = KEY_EPOCH_STRIPES - 1;
+        private static final java.lang.invoke.VarHandle KEY_EPOCHS_VH =
+                java.lang.invoke.MethodHandles.arrayElementVarHandle(long[].class);
+
         private final NearCachePolicy policy;
         private final Segment[] segments;
+        private final long[] keyEpochs = new long[KEY_EPOCH_STRIPES];
         private final AtomicLong epoch = new AtomicLong();
         private final AtomicLong clearEpoch = new AtomicLong();
         private volatile boolean legacyEpochObserved;
         private volatile boolean heapPopulated;
         private volatile OffHeapNearCacheSlab offHeapSlab;
+
+        private static int epochSlot(int hashCode) {
+            int h = hashCode;
+            h ^= (h >>> 16);
+            h *= 0x85ebca6b;
+            h ^= (h >>> 13);
+            return h & KEY_EPOCH_MASK;
+        }
+
+        private long keyEpoch(int slot) {
+            return (long) KEY_EPOCHS_VH.getVolatile(keyEpochs, slot);
+        }
+
+        private void incrementKeyEpoch(int slot) {
+            KEY_EPOCHS_VH.getAndAdd(keyEpochs, slot, 1L);
+        }
 
         public Store attachOffHeap(com.reactor.cachedb.core.cache.OffHeapNearCacheConfig config) {
             Objects.requireNonNull(config, "config");
@@ -292,13 +315,13 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         boolean putOffHeap(String id, byte[] payload, long redisTtlMillis, Stamp stamp, long version) {
             OffHeapNearCacheSlab slab = this.offHeapSlab;
             if (slab == null || payload == null) return false;
-            var segment = segment(id);
-            if (stamp != null && (clearEpoch.get() != stamp.clearEpoch() || segment.epoch != stamp.segmentEpoch())) {
+            int eSlot = epochSlot(id.hashCode());
+            if (stamp != null && (clearEpoch.get() != stamp.clearEpoch() || keyEpoch(eSlot) != stamp.segmentEpoch())) {
                 return false;
             }
             boolean stored = slab.put(id, payload, redisTtlMillis, version);
             if (stored && stamp != null
-                    && (clearEpoch.get() != stamp.clearEpoch() || segment.epoch != stamp.segmentEpoch())) {
+                    && (clearEpoch.get() != stamp.clearEpoch() || keyEpoch(eSlot) != stamp.segmentEpoch())) {
                 slab.invalidate(id);
                 return false;
             }
@@ -331,21 +354,23 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         public record Stamp(long clearEpoch, long segmentEpoch) {}
         public record Snapshot(long clearEpoch, long[] segmentEpochs) {
             public Stamp stampFor(String id) {
-                return new Stamp(clearEpoch, segmentEpochs[id.hashCode() & (segmentEpochs.length - 1)]);
+                int slot = segmentEpochs.length == KEY_EPOCH_STRIPES
+                        ? epochSlot(id.hashCode())
+                        : (id.hashCode() & (segmentEpochs.length - 1));
+                return new Stamp(clearEpoch, segmentEpochs[slot]);
             }
         }
         public Snapshot captureAll() {
             long cEpoch = clearEpoch.get();
-            long[] sEpochs = new long[segments.length];
-            for (int i = 0; i < segments.length; i++) {
-                sEpochs[i] = segments[i].epoch;
+            long[] sEpochs = new long[KEY_EPOCH_STRIPES];
+            for (int i = 0; i < KEY_EPOCH_STRIPES; i++) {
+                sEpochs[i] = keyEpoch(i);
             }
             return new Snapshot(cEpoch, sEpochs);
         }
         public Stamp capture(String id) {
             if (id == null || id.length() > 4096) throw new IllegalArgumentException("Invalid near-cache identity");
-            var segment = segment(id);
-            return new Stamp(clearEpoch.get(), segment.epoch);
+            return new Stamp(clearEpoch.get(), keyEpoch(epochSlot(id.hashCode())));
         }
         public Entry lookup(String id, long minVersion) {
             return lookup(id, minVersion, System.nanoTime());
@@ -422,10 +447,12 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             }
             var segment = segment(id);
             if (bytes > segment.maxBytes) return;
+            int eSlot = epochSlot(id.hashCode());
             segment.lock.lock();
+            segment.beginPut();
             try {
                 if (stamp == null ? epoch.get() != observedEpoch
-                        : clearEpoch.get() != stamp.clearEpoch() || segment.epoch != stamp.segmentEpoch()) return;
+                        : clearEpoch.get() != stamp.clearEpoch() || keyEpoch(eSlot) != stamp.segmentEpoch()) return;
                 var previous = segment.entries.get(id);
                 if (previous != null && previous.version > version) return;
                 if (previous != null) {
@@ -451,6 +478,7 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 segment.bytes += bytes;
                 if (!heapPopulated) heapPopulated = true;
             } finally {
+                segment.endPut();
                 segment.lock.unlock();
             }
             if (stamp == null && epoch.get() != observedEpoch) {
@@ -463,13 +491,14 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             if (legacyEpochObserved) {
                 epoch.incrementAndGet();
             }
-            var segment = segment(id);
-            segment.incrementEpoch();
+            int hash = id.hashCode();
+            incrementKeyEpoch(epochSlot(hash));
             OffHeapNearCacheSlab slab = this.offHeapSlab;
             if (slab != null) {
                 slab.invalidate(id);
             }
-            if (!heapPopulated || segment.entries.isEmpty()) {
+            var segment = segments[hash & segmentMask];
+            if (segment.activePuts == 0 && (!heapPopulated || segment.entries.isEmpty() || !segment.entries.containsKey(id))) {
                 return;
             }
             segment.lock.lock();
@@ -494,16 +523,19 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 hash = 31 * hash + b;
             }
             if (ascii) {
-                var segment = segments[hash & segmentMask];
-                segment.incrementEpoch();
+                incrementKeyEpoch(epochSlot(hash));
                 OffHeapNearCacheSlab slab = this.offHeapSlab;
                 if (slab != null) {
                     slab.invalidateSlice(buf, offset, length);
                 }
-                if (!heapPopulated || segment.entries.isEmpty()) {
+                var segment = segments[hash & segmentMask];
+                if (segment.activePuts == 0 && (!heapPopulated || segment.entries.isEmpty())) {
                     return;
                 }
                 String id = new String(buf, offset, length, StandardCharsets.ISO_8859_1);
+                if (segment.activePuts == 0 && !segment.entries.containsKey(id)) {
+                    return;
+                }
                 segment.lock.lock();
                 try {
                     segment.removeLocked(id);
@@ -513,13 +545,14 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
                 return;
             }
             String id = new String(buf, offset, length, StandardCharsets.UTF_8);
-            var segment = segment(id);
-            segment.incrementEpoch();
+            int uHash = id.hashCode();
+            incrementKeyEpoch(epochSlot(uHash));
             OffHeapNearCacheSlab slab = this.offHeapSlab;
             if (slab != null) {
                 slab.invalidateSlice(buf, offset, length);
             }
-            if (!heapPopulated || segment.entries.isEmpty()) {
+            var segment = segments[uHash & segmentMask];
+            if (segment.activePuts == 0 && (!heapPopulated || segment.entries.isEmpty() || !segment.entries.containsKey(id))) {
                 return;
             }
             segment.lock.lock();
@@ -540,7 +573,6 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             for (var segment : segments) {
                 segment.lock.lock();
                 try {
-                    segment.incrementEpoch();
                     segment.entries.clear();
                     segment.head = null;
                     segment.tail = null;
@@ -554,11 +586,11 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
         }
         private static final class Segment {
             private static final int MAX_EVICT_PROMOTIONS = 16;
-            private static final java.lang.invoke.VarHandle EPOCH_VH;
+            private static final java.lang.invoke.VarHandle ACTIVE_PUTS_VH;
             static {
                 try {
-                    EPOCH_VH = java.lang.invoke.MethodHandles.lookup()
-                            .findVarHandle(Segment.class, "epoch", long.class);
+                    ACTIVE_PUTS_VH = java.lang.invoke.MethodHandles.lookup()
+                            .findVarHandle(Segment.class, "activePuts", int.class);
                 } catch (ReflectiveOperationException impossible) {
                     throw new ExceptionInInitializerError(impossible);
                 }
@@ -572,9 +604,12 @@ public final class RedisNearCacheCoordinator implements AutoCloseable {
             long bytes;
             final long[] frequencies;
             int samples;
-            volatile long epoch;
-            void incrementEpoch() {
-                EPOCH_VH.getAndAdd(this, 1L);
+            volatile int activePuts;
+            void beginPut() {
+                ACTIVE_PUTS_VH.getAndAdd(this, 1);
+            }
+            void endPut() {
+                ACTIVE_PUTS_VH.getAndAdd(this, -1);
             }
             Segment(int capacity, long maxBytes) {
                 this.capacity = capacity;

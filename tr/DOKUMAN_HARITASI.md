@@ -6,9 +6,9 @@ Bu sayfa, Türkçe dokümanların giriş kapısıdır. Amaç dosya adlarını ez
 değil, kullanıcının sorduğu soruya göre doğru belgeye hızlı gitmesini
 sağlamaktır.
 
-## 0.19.11 Sürümü
+## 0.19.12 Sürümü
 
-`0.19.11`, Java 21 `0.19.x` hattının en güncel sürümüdür. [v0.19.11 Sürüm Notları](docs/releases/v0.19.11.md), [v0.19.10 Sürüm Notları](docs/releases/v0.19.10.md), [CacheDB 0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
+`0.19.12`, Java 21 `0.19.x` hattının en güncel sürümüdür. [v0.19.12 Sürüm Notları](docs/releases/v0.19.12.md), [v0.19.11 Sürüm Notları](docs/releases/v0.19.11.md), [CacheDB 0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
 
 ## İlk Kez Gelen Kullanıcı
 

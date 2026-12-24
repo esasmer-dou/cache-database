@@ -30,14 +30,32 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     record Snapshot(long reservedBytes, long limitBytes, int deliveries, int expiryWorkers) {}
     private static final System.Logger LOG = System.getLogger(RedisAsyncReadBudget.class.getName());
 
+    private static final int MAX_STRIPES = 16;
+
+    private static final class PaddedDeliveryCounter {
+        @SuppressWarnings("unused")
+        long p0, p1, p2, p3, p4, p5, p6, p7;
+        final int quota;
+        volatile int active;
+        @SuppressWarnings("unused")
+        long q0, q1, q2, q3, q4, q5, q6, q7;
+        static final VarHandle ACTIVE_VH;
+        static {
+            try {
+                ACTIVE_VH = MethodHandles.lookup().findVarHandle(PaddedDeliveryCounter.class, "active", int.class);
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+        PaddedDeliveryCounter(int quota) { this.quota = quota; }
+    }
+
     private static final VarHandle RESERVED_BYTES_VH;
-    private static final VarHandle ACTIVE_DELIVERIES_VH;
     private static final VarHandle CLOSED_VH;
     static {
         try {
             MethodHandles.Lookup lookup = MethodHandles.lookup();
             RESERVED_BYTES_VH = lookup.findVarHandle(RedisAsyncReadBudget.class, "reservedBytes", long.class);
-            ACTIVE_DELIVERIES_VH = lookup.findVarHandle(RedisAsyncReadBudget.class, "activeDeliveries", int.class);
             CLOSED_VH = lookup.findVarHandle(RedisAsyncReadBudget.class, "closed", boolean.class);
         } catch (ReflectiveOperationException impossible) {
             throw new ExceptionInInitializerError(impossible);
@@ -50,7 +68,10 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     private final long wheelTickNanos;
     private final long wheelOriginNanos = System.nanoTime();
     private final int deliveryLimit;
-    private final Set<Lease> activeLeases = ConcurrentHashMap.newKeySet(256);
+    private final PaddedDeliveryCounter[] deliveryStripes;
+    private final int stripeMask;
+    @SuppressWarnings("unchecked")
+    private final Set<Lease>[] leaseStripes;
     @SuppressWarnings("unchecked")
     private final Set<Lease>[] deadlineWheel = new Set[WHEEL_BUCKETS];
     private final AtomicInteger activeDeadlineCount = new AtomicInteger();
@@ -58,13 +79,13 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     private final AtomicReference<Thread> deadlineSweeper = new AtomicReference<>();
     private final AtomicInteger expiryWorkers = new AtomicInteger();
     private volatile long reservedBytes;
-    private volatile int activeDeliveries;
     private volatile boolean closed;
 
     RedisAsyncReadBudget(RedisReadCoalescingConfig config) {
         this(Math.min(config.maxLiveReplyBytes(), HARD_RESULT_BYTES), config.timeoutMillis(), HARD_DELIVERIES);
     }
 
+    @SuppressWarnings("unchecked")
     RedisAsyncReadBudget(long byteLimit, long timeoutMillis, int deliveryLimit) {
         if (byteLimit < 1 || byteLimit > HARD_RESULT_BYTES || timeoutMillis < 1 || timeoutMillis > 300000
                 || deliveryLimit < 1 || deliveryLimit > HARD_DELIVERIES)
@@ -72,6 +93,16 @@ final class RedisAsyncReadBudget implements AutoCloseable {
         this.byteLimit = byteLimit;
         this.timeoutMillis = timeoutMillis;
         this.deliveryLimit = deliveryLimit;
+        int stripes = deliveryLimit >= MAX_STRIPES ? MAX_STRIPES : Integer.highestOneBit(deliveryLimit);
+        this.deliveryStripes = new PaddedDeliveryCounter[stripes];
+        this.leaseStripes = new Set[stripes];
+        this.stripeMask = stripes - 1;
+        int base = deliveryLimit / stripes;
+        int rem = deliveryLimit % stripes;
+        for (int i = 0; i < stripes; i++) {
+            this.deliveryStripes[i] = new PaddedDeliveryCounter(base + (i < rem ? 1 : 0));
+            this.leaseStripes[i] = ConcurrentHashMap.newKeySet(32);
+        }
         this.wheelTickNanos = Math.max(
                 1_000_000L,
                 Math.min(20_000_000L, TimeUnit.MILLISECONDS.toNanos(Math.max(4L, timeoutMillis)) / 4L));
@@ -84,38 +115,58 @@ final class RedisAsyncReadBudget implements AutoCloseable {
     Lease reserveWorker() { return reserve(WORKER_BYTES); }
     Lease reserveBulk() { return reserve(BULK_BYTES); }
 
+    private int acquireDeliveryStripe() {
+        long tid = Thread.currentThread().threadId();
+        int start = ((int) (tid ^ (tid >>> 5))) & stripeMask;
+        int stripes = deliveryStripes.length;
+        for (int i = 0; i < stripes; i++) {
+            int idx = (start + i) & stripeMask;
+            PaddedDeliveryCounter counter = deliveryStripes[idx];
+            for (;;) {
+                int cur = counter.active;
+                if (cur >= counter.quota) break;
+                if (PaddedDeliveryCounter.ACTIVE_VH.compareAndSet(counter, cur, cur + 1)) {
+                    return idx;
+                }
+            }
+        }
+        throw new RejectedExecutionException("Native read result/delivery admission is full");
+    }
+
+    private void releaseDeliveryStripe(int stripe) {
+        PaddedDeliveryCounter.ACTIVE_VH.getAndAdd(deliveryStripes[stripe], -1);
+    }
+
     private Lease reserve(long charge) {
         if (closed) throw new RejectedExecutionException("Native read runtime is closed");
-        for (;;) {
-            int cur = activeDeliveries;
-            if (cur >= deliveryLimit) {
-                throw new RejectedExecutionException("Native read result/delivery admission is full");
-            }
-            if (ACTIVE_DELIVERIES_VH.compareAndSet(this, cur, cur + 1)) break;
-        }
+        int stripe = acquireDeliveryStripe();
         if (charge > 0L) {
             for (;;) {
                 long cur = reservedBytes;
                 if (charge > byteLimit - cur) {
-                    ACTIVE_DELIVERIES_VH.getAndAdd(this, -1);
+                    releaseDeliveryStripe(stripe);
                     throw new RejectedExecutionException("Native read result/delivery admission is full");
                 }
                 if (RESERVED_BYTES_VH.compareAndSet(this, cur, cur + charge)) break;
             }
         }
-        Lease lease = new Lease(charge);
-        activeLeases.add(lease);
+        Lease lease = new Lease(charge, stripe);
+        leaseStripes[stripe].add(lease);
         if (closed) {
-            activeLeases.remove(lease);
+            leaseStripes[stripe].remove(lease);
             if (charge > 0L) RESERVED_BYTES_VH.getAndAdd(this, -charge);
-            ACTIVE_DELIVERIES_VH.getAndAdd(this, -1);
+            releaseDeliveryStripe(stripe);
             throw new RejectedExecutionException("Native read runtime is closed");
         }
         return lease;
     }
 
     Snapshot snapshot() {
-        return new Snapshot(reservedBytes, byteLimit, activeDeliveries, expiryWorkers.get());
+        int totalDeliveries = 0;
+        for (PaddedDeliveryCounter counter : deliveryStripes) {
+            totalDeliveries += counter.active;
+        }
+        return new Snapshot(reservedBytes, byteLimit, totalDeliveries, expiryWorkers.get());
     }
 
     private int wheelBucketFor(long deadlineNanos) {
@@ -225,11 +276,12 @@ final class RedisAsyncReadBudget implements AutoCloseable {
         }
 
         private final long charge;
+        private final int stripe;
         private final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         private volatile int state;
         private volatile Consumer<Throwable> failureDelivery;
 
-        Lease(long charge) { this.charge = charge; }
+        Lease(long charge, int stripe) { this.charge = charge; this.stripe = stripe; }
 
         boolean isAlarmStoppedOrClosed() {
             return (state & (FLAG_CLOSE_REQUESTED | ALARM_DISPATCHED | ALARM_DONE)) != 0;
@@ -316,16 +368,18 @@ final class RedisAsyncReadBudget implements AutoCloseable {
                 if (STATE_VH.compareAndSet(this, s, s | FLAG_RETURNED)) break;
             }
             failureDelivery = null;
-            activeLeases.remove(this);
+            leaseStripes[stripe].remove(this);
             if (charge > 0L) RESERVED_BYTES_VH.getAndAdd(RedisAsyncReadBudget.this, -charge);
-            ACTIVE_DELIVERIES_VH.getAndAdd(RedisAsyncReadBudget.this, -1);
+            releaseDeliveryStripe(stripe);
         }
     }
 
     @Override public void close() {
         if (!CLOSED_VH.compareAndSet(this, false, true)) return;
-        for (Lease lease : activeLeases) {
-            lease.rejectOnClose();
+        for (Set<Lease> stripeSet : leaseStripes) {
+            for (Lease lease : stripeSet) {
+                lease.rejectOnClose();
+            }
         }
         Thread sweeper = deadlineSweeper.get();
         if (sweeper != null) {

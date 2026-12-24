@@ -29,6 +29,11 @@ public final class DefaultEntityRegistry implements EntityRegistry {
     private final Map<String,EntityBinding<?,?>> protectedBindings=new LinkedHashMap<>();
     private final Map<String, Map<String, EntityProjectionBinding<?, ?, ?>>> projectionBindings = new LinkedHashMap<>();
     private volatile RegistrySnapshot snapshot = RegistrySnapshot.EMPTY;
+    private volatile int snapshotVersion;
+
+    public int snapshotVersion() {
+        return snapshotVersion;
+    }
 
     private static final class RegistrySnapshot {
         static final RegistrySnapshot EMPTY = new RegistrySnapshot(
@@ -110,6 +115,7 @@ public final class DefaultEntityRegistry implements EntityRegistry {
         }
         snapshot = new RegistrySnapshot(
                 byNameCopy, byTypeCopy, allCopy, protectedCopy, hasEncrypted, projByEntity, projLists);
+        snapshotVersion++;
     }
 
     @Override

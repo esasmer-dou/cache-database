@@ -177,21 +177,35 @@ public final class RedisGenerationBarrier {
             return 0
             """,fencedKeys(lease),fencedArgs(lease,1));
     }
-    /** Capture BEFORE an asynchronous source read; reuse this stamp for its delayed fill. */
-    public Generation captureOpen(ProtectionKey key) {
-        String allocator=keys.namespacePrefix(namespace)+":security:version:"+key.tenantToken();
-        var capturedKeys=new ArrayList<>(List.of(generationKey(key),allocator,allocator+":next"));
-        String membership="";
-        if(admission!=null) {
-            capturedKeys.add(admission.key);
-            membership=admission.prelude(capturedKeys.size());
-        }
-        Object value=redis.eval(RedisTenantVersionAllocator.library()+membership+"""
+    private static final String CAPTURE_OPEN_BODY = """
             if redis.call('HGET',KEYS[1],'state')~='OPEN' then return redis.error_reply('TENANT_GENERATION_REJECTED') end
             local generation=redis.call('HGET',KEYS[1],'generation')
             cachedb_version_assert(KEYS[1],KEYS[2],KEYS[3],generation,cachedb_version_run_id())
             return generation
-            """,capturedKeys,List.of());
+            """;
+    private static final String EVAL_OPEN_PRELUDE = """
+            if redis.call('HGET',KEYS[1],'state')~='OPEN' or redis.call('HGET',KEYS[1],'generation')~=ARGV[1]
+               or redis.call('GET',KEYS[2])~=ARGV[2] then return redis.error_reply('TENANT_GENERATION_REJECTED') end
+            cachedb_version_assert(KEYS[1],KEYS[#KEYS-1],KEYS[#KEYS],ARGV[1],cachedb_version_run_id())
+            """;
+    private volatile String cachedCaptureOpenScript;
+    private final java.util.concurrent.ConcurrentHashMap<String, String> evalOpenScriptCache =
+            new java.util.concurrent.ConcurrentHashMap<>(16);
+
+    /** Capture BEFORE an asynchronous source read; reuse this stamp for its delayed fill. */
+    public Generation captureOpen(ProtectionKey key) {
+        String allocator=keys.namespacePrefix(namespace)+":security:version:"+key.tenantToken();
+        var capturedKeys=new ArrayList<>(List.of(generationKey(key),allocator,allocator+":next"));
+        if(admission!=null) {
+            capturedKeys.add(admission.key);
+        }
+        String script = cachedCaptureOpenScript;
+        if (script == null) {
+            String membership = admission == null ? "" : admission.prelude(capturedKeys.size());
+            script = RedisTenantVersionAllocator.library() + membership + CAPTURE_OPEN_BODY;
+            cachedCaptureOpenScript = script;
+        }
+        Object value=redis.eval(script,capturedKeys,List.of());
         try{return new Generation(key,Long.parseLong((String)value));}
         catch(RuntimeException invalid){throw new ProtectionException(ProtectionException.Code.GENERATION_MISMATCH);}
     }
@@ -211,17 +225,29 @@ public final class RedisGenerationBarrier {
         String allocator=keys.namespacePrefix(namespace)+":security:version:"+generation.key().tenantToken();
         allKeys.add(allocator);allKeys.add(allocator+":next");
         var args=new ArrayList<String>(List.of(Long.toString(generation.value()),expectedOwner));args.addAll(mutationArgs);
-        String membership="";
-        if(admission!=null) {
+        String program;
+        if (admission == null) {
+            program = evalOpenScriptCache.get(body);
+            if (program == null) {
+                program = RedisTenantVersionAllocator.library() + EVAL_OPEN_PRELUDE + body;
+                if (evalOpenScriptCache.size() < 64) {
+                    evalOpenScriptCache.putIfAbsent(body, program);
+                }
+            }
+        } else {
             allKeys.add(admission.key);
-            // Preserve the publication body's existing KEYS indices and allocator tail contract.
-            membership=admission.prelude(allKeys.size())+"table.remove(KEYS)\n";
+            int admIdx = allKeys.size();
+            String cacheKey = admIdx + "|" + body;
+            program = evalOpenScriptCache.get(cacheKey);
+            if (program == null) {
+                // Preserve the publication body's existing KEYS indices and allocator tail contract.
+                String membership = admission.prelude(admIdx) + "table.remove(KEYS)\n";
+                program = RedisTenantVersionAllocator.library() + membership + EVAL_OPEN_PRELUDE + body;
+                if (evalOpenScriptCache.size() < 128) {
+                    evalOpenScriptCache.putIfAbsent(cacheKey, program);
+                }
+            }
         }
-        String program=RedisTenantVersionAllocator.library()+membership+"""
-            if redis.call('HGET',KEYS[1],'state')~='OPEN' or redis.call('HGET',KEYS[1],'generation')~=ARGV[1]
-               or redis.call('GET',KEYS[2])~=ARGV[2] then return redis.error_reply('TENANT_GENERATION_REJECTED') end
-            cachedb_version_assert(KEYS[1],KEYS[#KEYS-1],KEYS[#KEYS],ARGV[1],cachedb_version_run_id())
-            """+body;
         RedisProtectionArguments.validate(program,allKeys,args);
         return redis.eval(program,allKeys,args);
     }

@@ -36,12 +36,14 @@ final class RedisTrackingCoordinator implements AutoCloseable {
             Supplier<Map<String, RedisNearCacheCoordinator.Store>> stores, Runnable clearStores) {
         this.redis = redis; this.keys = keys; this.config = config; this.stores = stores; this.clearStores = clearStores;
     }
-    boolean ready() { return ready(false); }
-    private boolean ready(boolean trackingRequired) {
+    boolean ready() { return ready(false, System.nanoTime()); }
+    boolean ready(long nowNanos) { return ready(false, nowNanos); }
+    private boolean ready(boolean trackingRequired) { return ready(trackingRequired, System.nanoTime()); }
+    private boolean ready(boolean trackingRequired, long nowNanos) {
         Epoch epoch = active;
         long until = readyUntil;
         boolean healthy = !closed && !cleanupFailed && epoch != null && !epoch.failed.get()
-                && epoch.revision == revision.get() && until != 0 && until - System.nanoTime() > 0 && epoch == active;
+                && epoch.revision == revision.get() && until != 0 && until - nowNanos > 0 && epoch == active;
         if (healthy) return !trackingRequired || epoch.tracking;
         if (until != 0) down(epoch);
         return false;

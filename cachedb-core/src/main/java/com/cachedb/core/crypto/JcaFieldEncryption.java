@@ -40,13 +40,16 @@ public final class JcaFieldEncryption {
     private static final int REUSABLE_WORK_BYTES = NONCE_BYTES + REUSABLE_CLEAR_BYTES + TAG_BYTES;
     private static final int AAD_PREFIX_MAX_BYTES = MAX_NAMESPACE_BYTES + MAX_ID_BYTES + 2;
     private static final int HMAC_SHA256_BYTES = 32;
-    private static final int POOL_SLOTS = 64;
+    private static final int POOL_SLOTS = 256;
     private static final int POOL_MASK = POOL_SLOTS - 1;
     private static final int POOL_STRIDE_SHIFT = 4;
+    private static final int POOL_PROBES = 8;
+    private static final int MAX_PERMIT_STRIPES = 16;
 
     private static final class PaddedPermitCounter {
         @SuppressWarnings("unused")
         long p0, p1, p2, p3, p4, p5, p6, p7;
+        final int quota;
         volatile int permits;
         @SuppressWarnings("unused")
         long q0, q1, q2, q3, q4, q5, q6, q7;
@@ -58,12 +61,15 @@ public final class JcaFieldEncryption {
                 throw new ExceptionInInitializerError(e);
             }
         }
+        PaddedPermitCounter(int quota) {
+            this.quota = quota;
+        }
     }
 
     private static final class CryptoSlot {
-        final Cipher cipher;
-        final Mac mac;
-        final SecureRandom random;
+        private Cipher cipher;
+        private Mac mac;
+        private SecureRandom random;
         final byte[] nonce = new byte[NONCE_BYTES];
         final byte[] aadPrefixBuf = new byte[AAD_PREFIX_MAX_BYTES];
         final byte[] scratch = new byte[1024];
@@ -76,24 +82,53 @@ public final class JcaFieldEncryption {
         int workDirty;
         boolean nonceDirty;
         int poolStripe = -1;
+        boolean threadLocalOwned;
+        boolean threadLocalInUse;
 
-        CryptoSlot() throws GeneralSecurityException {
-            this.cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            this.mac = Mac.getInstance("HmacSHA256");
-            this.random = new SecureRandom();
+        CryptoSlot() {}
+
+        Cipher cipher() throws GeneralSecurityException {
+            Cipher c = this.cipher;
+            if (c == null) {
+                c = Cipher.getInstance("AES/GCM/NoPadding");
+                this.cipher = c;
+            }
+            return c;
         }
 
-        void initMacIfNeeded(javax.crypto.SecretKey key) throws GeneralSecurityException {
+        Mac mac() throws GeneralSecurityException {
+            Mac m = this.mac;
+            if (m == null) {
+                m = Mac.getInstance("HmacSHA256");
+                this.mac = m;
+            }
+            return m;
+        }
+
+        SecureRandom random() {
+            SecureRandom r = this.random;
+            if (r == null) {
+                r = new SecureRandom();
+                this.random = r;
+            }
+            return r;
+        }
+
+        Mac initMacIfNeeded(javax.crypto.SecretKey key) throws GeneralSecurityException {
+            Mac m = mac();
             if (lastMacKey != key) {
-                mac.init(key);
+                m.init(key);
                 lastMacKey = key;
             }
+            return m;
         }
     }
 
     private final CacheKeyProvider provider;
     private final int maxConcurrent;
-    private final PaddedPermitCounter permitCounter = new PaddedPermitCounter();
+    private final PaddedPermitCounter[] permitStripes;
+    private final int permitStripeMask;
+    private final ThreadLocal<CryptoSlot> platformSlot = new ThreadLocal<>();
     private final AtomicReferenceArray<CryptoSlot> slotPool =
             new AtomicReferenceArray<>(POOL_SLOTS << POOL_STRIDE_SHIFT);
 
@@ -105,6 +140,16 @@ public final class JcaFieldEncryption {
         }
         this.provider = provider;
         this.maxConcurrent = maxConcurrent;
+        int stripes = maxConcurrent >= MAX_PERMIT_STRIPES
+                ? MAX_PERMIT_STRIPES
+                : Integer.highestOneBit(maxConcurrent);
+        this.permitStripes = new PaddedPermitCounter[stripes];
+        this.permitStripeMask = stripes - 1;
+        int base = maxConcurrent / stripes;
+        int rem = maxConcurrent % stripes;
+        for (int i = 0; i < stripes; i++) {
+            this.permitStripes[i] = new PaddedPermitCounter(base + (i < rem ? 1 : 0));
+        }
     }
 
     private static int poolStripe() {
@@ -116,22 +161,40 @@ public final class JcaFieldEncryption {
         return (((stripe >>> POOL_STRIDE_SHIFT) + 1) & POOL_MASK) << POOL_STRIDE_SHIFT;
     }
 
-    private CryptoSlot borrowSlot() throws GeneralSecurityException {
-        int stripe = poolStripe();
-        CryptoSlot slot = slotPool.getOpaque(stripe) != null ? slotPool.getAndSet(stripe, null) : null;
-        if (slot != null) {
-            slot.poolStripe = stripe;
-            return slot;
+    private CryptoSlot borrowSlot() {
+        if (!Thread.currentThread().isVirtual()) {
+            CryptoSlot local = platformSlot.get();
+            if (local == null) {
+                local = new CryptoSlot();
+                local.threadLocalOwned = true;
+                local.threadLocalInUse = true;
+                platformSlot.set(local);
+                return local;
+            }
+            if (!local.threadLocalInUse) {
+                local.threadLocalInUse = true;
+                return local;
+            }
         }
-        int alt = nextPoolStripe(stripe);
-        slot = slotPool.getOpaque(alt) != null ? slotPool.getAndSet(alt, null) : null;
-        if (slot != null) {
-            slot.poolStripe = alt;
-            return slot;
+        int start = poolStripe();
+        int stripe = start;
+        for (int p = 0; p < POOL_PROBES; p++) {
+            CryptoSlot slot = slotPool.getOpaque(stripe) != null ? slotPool.getAndSet(stripe, null) : null;
+            if (slot != null) {
+                slot.poolStripe = stripe;
+                return slot;
+            }
+            stripe = nextPoolStripe(stripe);
         }
-        slot = new CryptoSlot();
-        slot.poolStripe = stripe;
-        return slot;
+        CryptoSlot fresh = new CryptoSlot();
+        fresh.poolStripe = start;
+        return fresh;
+    }
+
+    private void discardBrokenSlot(CryptoSlot slot) {
+        if (slot != null && slot.threadLocalOwned) {
+            platformSlot.remove();
+        }
     }
 
     private void releaseSlot(CryptoSlot slot) {
@@ -156,11 +219,18 @@ public final class JcaFieldEncryption {
                 Arrays.fill(slot.workBuf, 0, slot.workDirty, (byte) 0);
                 slot.workDirty = 0;
             }
+            if (slot.threadLocalOwned) {
+                slot.threadLocalInUse = false;
+                return;
+            }
             int stripe = slot.poolStripe;
             slot.poolStripe = -1;
             if (stripe >= 0) {
-                if (!slotPool.compareAndSet(stripe, null, slot)) {
-                    slotPool.compareAndSet(nextPoolStripe(stripe), null, slot);
+                for (int p = 0; p < POOL_PROBES; p++) {
+                    if (slotPool.getOpaque(stripe) == null && slotPool.compareAndSet(stripe, null, slot)) {
+                        return;
+                    }
+                    stripe = nextPoolStripe(stripe);
                 }
             }
         }
@@ -175,20 +245,38 @@ public final class JcaFieldEncryption {
     public BatchSession openSession(String namespace, String rowId) {
         CryptoSupport.component(namespace, MAX_NAMESPACE_BYTES);
         CryptoSupport.component(rowId, MAX_ID_BYTES);
-        return new BatchSession(namespace, rowId);
+        return new BatchSession(namespace, null, rowId);
+    }
+
+    /**
+     * Opens a row-scoped multi-tenant encryption/decryption session encoding
+     * {@code baseNamespace:tenant:<base64url(tenant)>|rowId|} directly into the slot's reusable
+     * AAD byte buffer with zero intermediate {@code String} or {@code byte[]} allocations.
+     */
+    public BatchSession openTenantSession(String baseNamespace, String tenant, String rowId) {
+        EncryptedCodecSupport.validateTenantNamespace(baseNamespace, tenant);
+        CryptoSupport.component(rowId, MAX_ID_BYTES);
+        return new BatchSession(baseNamespace, tenant, rowId);
     }
 
     /** Opens a row-scoped blind-index session reusing one permit, Mac slot, and key lookup across columns. */
     public BatchSession openBlindIndexSession(String namespace) {
         CryptoSupport.component(namespace, MAX_NAMESPACE_BYTES);
-        return new BatchSession(namespace, null);
+        return new BatchSession(namespace, null, null);
+    }
+
+    /** Opens a zero-String multi-tenant blind-index session. */
+    public BatchSession openTenantBlindIndexSession(String baseNamespace, String tenant) {
+        EncryptedCodecSupport.validateTenantNamespace(baseNamespace, tenant);
+        return new BatchSession(baseNamespace, tenant, null);
     }
 
     /** Row-scoped reusable crypto context for multi-column encrypted entity codecs. */
     public final class BatchSession implements AutoCloseable {
         private final String namespace;
+        private final String tenant;
         private final String rowId;
-        private boolean permitHeld;
+        private int permitStripe = -1;
         private CryptoSlot slot;
         private int aadPrefixLen;
         private String cachedCurrentRing;
@@ -198,20 +286,28 @@ public final class JcaFieldEncryption {
         private KeyMaterial cachedByIdKey;
         private boolean closed;
 
-        private BatchSession(String namespace, String rowId) {
+        private BatchSession(String namespace, String tenant, String rowId) {
             this.namespace = namespace;
+            this.tenant = tenant;
             this.rowId = rowId;
         }
 
-        private CryptoSlot ensureSlot() throws GeneralSecurityException {
+        private CryptoSlot ensureSlot() {
             if (closed) throw new IllegalStateException("BatchSession is closed");
             if (slot == null) {
-                if (!permitHeld) {
-                    acquire();
-                    permitHeld = true;
+                if (permitStripe < 0) {
+                    permitStripe = acquirePermit();
                 }
                 CryptoSlot borrowed = borrowSlot();
-                if (rowId != null) {
+                if (tenant != null) {
+                    long packed = rowId != null
+                            ? CryptoSupport.encodeTenantAadPrefix(namespace, tenant, rowId, borrowed.aadPrefixBuf, borrowed.scratch)
+                            : CryptoSupport.encodeTenantNamespaceInto(namespace, tenant, borrowed.aadPrefixBuf, borrowed.scratch);
+                    int scratchUsed = (int) (packed >>> 32);
+                    this.aadPrefixLen = (int) packed;
+                    borrowed.aadPrefixDirty = this.aadPrefixLen;
+                    borrowed.scratchDirty = Math.max(borrowed.scratchDirty, scratchUsed);
+                } else if (rowId != null) {
                     this.aadPrefixLen = CryptoSupport.encodeAadPrefix(namespace, rowId, borrowed.aadPrefixBuf);
                     borrowed.aadPrefixDirty = this.aadPrefixLen;
                 }
@@ -254,7 +350,7 @@ public final class JcaFieldEncryption {
                 CryptoSlot s = ensureSlot();
                 KeyMaterial key = resolveCurrent(keyRing);
                 if (byteLength > maxPlaintextBytes(key.keyId())) throw new CacheEncryptionException(FIELD_LIMIT);
-                s.random.nextBytes(s.nonce);
+                s.random().nextBytes(s.nonce);
                 s.nonceDirty = true;
                 int packedLen = NONCE_BYTES + byteLength + TAG_BYTES;
                 byte[] clear;
@@ -271,11 +367,12 @@ public final class JcaFieldEncryption {
                     packed = new byte[packedLen];
                 }
                 System.arraycopy(s.nonce, 0, packed, 0, NONCE_BYTES);
-                s.cipher.init(Cipher.ENCRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, s.nonce));
-                s.cipher.updateAAD(s.aadPrefixBuf, 0, aadPrefixLen);
+                Cipher cipher = s.cipher();
+                cipher.init(Cipher.ENCRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, s.nonce));
+                cipher.updateAAD(s.aadPrefixBuf, 0, aadPrefixLen);
                 s.scratchDirty = Math.max(s.scratchDirty,
-                        CryptoSupport.updateAadColumn(s.cipher, column, s.scratch));
-                int written = s.cipher.doFinal(clear, 0, byteLength, packed, NONCE_BYTES);
+                        CryptoSupport.updateAadColumn(cipher, column, s.scratch));
+                int written = cipher.doFinal(clear, 0, byteLength, packed, NONCE_BYTES);
                 if (written != byteLength + TAG_BYTES) throw new CacheEncryptionException(CRYPTO_FAILURE);
                 String keyId = key.keyId();
                 int b64Len = (packedLen * 4 + 2) / 3;
@@ -298,6 +395,7 @@ public final class JcaFieldEncryption {
                 CryptoSupport.encodeBase64Url(packed, 0, packedLen, out, prefixLen);
                 return new String(out, StandardCharsets.US_ASCII);
             } catch (GeneralSecurityException | java.security.ProviderException failure) {
+                discardBrokenSlot(this.slot);
                 this.slot = null;
                 throw new CacheEncryptionException(CRYPTO_FAILURE);
             } finally {
@@ -349,16 +447,17 @@ public final class JcaFieldEncryption {
                     CryptoSupport.decodeCanonicalBase64UrlInto(envelope, separator + 1, packed);
                 }
                 KeyMaterial key = cachedKey != null ? cachedKey : resolveById(keyRing, envelope.substring(PREFIX.length(), separator));
-                s.cipher.init(Cipher.DECRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, packed, 0, NONCE_BYTES));
-                s.cipher.updateAAD(s.aadPrefixBuf, 0, aadPrefixLen);
+                Cipher cipher = s.cipher();
+                cipher.init(Cipher.DECRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, packed, 0, NONCE_BYTES));
+                cipher.updateAAD(s.aadPrefixBuf, 0, aadPrefixLen);
                 s.scratchDirty = Math.max(s.scratchDirty,
-                        CryptoSupport.updateAadColumn(s.cipher, column, s.scratch));
+                        CryptoSupport.updateAadColumn(cipher, column, s.scratch));
                 if (reusable) {
-                    int written = s.cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES, clear, 0);
+                    int written = cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES, clear, 0);
                     s.clearDirty = Math.max(s.clearDirty, written);
                     return decodeStrictUtf8(clear, written);
                 } else {
-                    heapClear = s.cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES);
+                    heapClear = cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES);
                     return decodeStrictUtf8(heapClear, heapClear.length);
                 }
             } catch (AEADBadTagException failure) {
@@ -368,6 +467,7 @@ public final class JcaFieldEncryption {
             } catch (IllegalArgumentException invalid) {
                 throw new CacheEncryptionException(INVALID_ENVELOPE);
             } catch (GeneralSecurityException | java.security.ProviderException failure) {
+                discardBrokenSlot(this.slot);
                 this.slot = null;
                 throw new CacheEncryptionException(CRYPTO_FAILURE);
             } finally {
@@ -385,12 +485,14 @@ public final class JcaFieldEncryption {
             try {
                 CryptoSlot s = ensureSlot();
                 KeyMaterial key = resolveCurrent(keyRing);
-                s.initMacIfNeeded(key.blindIndexKey());
+                Mac mac = s.initMacIfNeeded(key.blindIndexKey());
+                int domainUsed = tenant != null
+                        ? CryptoSupport.updateBlindDomainBytes(mac, keyRing, s.aadPrefixBuf, aadPrefixLen, column, s.scratch)
+                        : CryptoSupport.updateBlindDomain(mac, keyRing, namespace, column, s.scratch);
+                s.scratchDirty = Math.max(s.scratchDirty, domainUsed);
                 s.scratchDirty = Math.max(s.scratchDirty,
-                        CryptoSupport.updateBlindDomain(s.mac, keyRing, namespace, column, s.scratch));
-                s.scratchDirty = Math.max(s.scratchDirty,
-                        CryptoSupport.updateMacUtf8(s.mac, plaintext, s.scratch));
-                s.mac.doFinal(s.scratch, 0);
+                        CryptoSupport.updateMacUtf8(mac, plaintext, s.scratch));
+                mac.doFinal(s.scratch, 0);
                 int outLen = 4 + ((HMAC_SHA256_BYTES * 4 + 2) / 3);
                 int outOff = HMAC_SHA256_BYTES;
                 byte[] scratch = s.scratch;
@@ -399,6 +501,7 @@ public final class JcaFieldEncryption {
                 s.scratchDirty = Math.max(s.scratchDirty, outOff + outLen);
                 return new String(scratch, outOff, outLen, StandardCharsets.US_ASCII);
             } catch (GeneralSecurityException | java.security.ProviderException failure) {
+                discardBrokenSlot(this.slot);
                 this.slot = null;
                 throw new CacheEncryptionException(CRYPTO_FAILURE);
             }
@@ -411,9 +514,10 @@ public final class JcaFieldEncryption {
             CryptoSlot s = this.slot;
             this.slot = null;
             releaseSlot(s);
-            if (permitHeld) {
-                permitHeld = false;
-                releasePermit();
+            if (permitStripe >= 0) {
+                int st = permitStripe;
+                permitStripe = -1;
+                releasePermit(st);
             }
         }
     }
@@ -430,14 +534,14 @@ public final class JcaFieldEncryption {
         CryptoSupport.context(namespace, id, column);
         if (plaintext == null) return null;
         int byteLength = CryptoSupport.textLength(plaintext, MAX_FIELD_BYTES);
-        acquire();
+        int permitStripe = acquirePermit();
         byte[] heapClear = null;
         CryptoSlot slot = null;
         try {
             KeyMaterial key = current(keyRing);
             if (byteLength > maxPlaintextBytes(key.keyId())) throw new CacheEncryptionException(FIELD_LIMIT);
             slot = borrowSlot();
-            slot.random.nextBytes(slot.nonce);
+            slot.random().nextBytes(slot.nonce);
             slot.nonceDirty = true;
             int packedLen = NONCE_BYTES + byteLength + TAG_BYTES;
             byte[] clear;
@@ -454,10 +558,11 @@ public final class JcaFieldEncryption {
                 packed = new byte[packedLen];
             }
             System.arraycopy(slot.nonce, 0, packed, 0, NONCE_BYTES);
-            slot.cipher.init(Cipher.ENCRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, slot.nonce));
+            Cipher cipher = slot.cipher();
+            cipher.init(Cipher.ENCRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, slot.nonce));
             slot.scratchDirty = Math.max(slot.scratchDirty,
-                    CryptoSupport.updateAad(slot.cipher, namespace, id, column, slot.scratch));
-            int written = slot.cipher.doFinal(clear, 0, byteLength, packed, NONCE_BYTES);
+                    CryptoSupport.updateAad(cipher, namespace, id, column, slot.scratch));
+            int written = cipher.doFinal(clear, 0, byteLength, packed, NONCE_BYTES);
             if (written != byteLength + TAG_BYTES) throw new CacheEncryptionException(CRYPTO_FAILURE);
             String keyId = key.keyId();
             int b64Len = (packedLen * 4 + 2) / 3;
@@ -480,12 +585,13 @@ public final class JcaFieldEncryption {
             CryptoSupport.encodeBase64Url(packed, 0, packedLen, out, prefixLen);
             return new String(out, StandardCharsets.US_ASCII);
         } catch (GeneralSecurityException | java.security.ProviderException failure) {
+            discardBrokenSlot(slot);
             slot = null;
             throw new CacheEncryptionException(CRYPTO_FAILURE);
         } finally {
             if (heapClear != null) Arrays.fill(heapClear, (byte) 0);
             releaseSlot(slot);
-            releasePermit();
+            releasePermit(permitStripe);
         }
     }
 
@@ -505,7 +611,7 @@ public final class JcaFieldEncryption {
         int packedLen = CryptoSupport.decodedBase64UrlLength(envelope, separator + 1);
         if (packedLen < NONCE_BYTES + TAG_BYTES) throw new CacheEncryptionException(INVALID_ENVELOPE);
         int plainLen = packedLen - NONCE_BYTES - TAG_BYTES;
-        acquire();
+        int permitStripe = acquirePermit();
         byte[] heapClear = null;
         CryptoSlot slot = null;
         try {
@@ -524,15 +630,16 @@ public final class JcaFieldEncryption {
                 CryptoSupport.decodeCanonicalBase64UrlInto(envelope, separator + 1, packed);
             }
             KeyMaterial key = byId(keyRing, keyId);
-            slot.cipher.init(Cipher.DECRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, packed, 0, NONCE_BYTES));
+            Cipher cipher = slot.cipher();
+            cipher.init(Cipher.DECRYPT_MODE, key.encryptionKey(), new GCMParameterSpec(TAG_BITS, packed, 0, NONCE_BYTES));
             slot.scratchDirty = Math.max(slot.scratchDirty,
-                    CryptoSupport.updateAad(slot.cipher, namespace, id, column, slot.scratch));
+                    CryptoSupport.updateAad(cipher, namespace, id, column, slot.scratch));
             if (reusable) {
-                int written = slot.cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES, clear, 0);
+                int written = cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES, clear, 0);
                 slot.clearDirty = Math.max(slot.clearDirty, written);
                 return decodeStrictUtf8(clear, written);
             } else {
-                heapClear = slot.cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES);
+                heapClear = cipher.doFinal(packed, NONCE_BYTES, packedLen - NONCE_BYTES);
                 return decodeStrictUtf8(heapClear, heapClear.length);
             }
         } catch (AEADBadTagException failure) {
@@ -542,12 +649,13 @@ public final class JcaFieldEncryption {
         } catch (IllegalArgumentException invalid) {
             throw new CacheEncryptionException(INVALID_ENVELOPE);
         } catch (GeneralSecurityException | java.security.ProviderException failure) {
+            discardBrokenSlot(slot);
             slot = null;
             throw new CacheEncryptionException(CRYPTO_FAILURE);
         } finally {
             if (heapClear != null) Arrays.fill(heapClear, (byte) 0);
             releaseSlot(slot);
-            releasePermit();
+            releasePermit(permitStripe);
         }
     }
 
@@ -571,17 +679,17 @@ public final class JcaFieldEncryption {
         CryptoSupport.component(column, MAX_COLUMN_BYTES);
         if (plaintext == null) return null;
         CryptoSupport.textLength(plaintext, MAX_FIELD_BYTES);
-        acquire();
+        int permitStripe = acquirePermit();
         CryptoSlot slot = null;
         try {
             KeyMaterial key = current(keyRing);
             slot = borrowSlot();
-            slot.initMacIfNeeded(key.blindIndexKey());
+            Mac mac = slot.initMacIfNeeded(key.blindIndexKey());
             slot.scratchDirty = Math.max(slot.scratchDirty,
-                    CryptoSupport.updateBlindDomain(slot.mac, keyRing, namespace, column, slot.scratch));
+                    CryptoSupport.updateBlindDomain(mac, keyRing, namespace, column, slot.scratch));
             slot.scratchDirty = Math.max(slot.scratchDirty,
-                    CryptoSupport.updateMacUtf8(slot.mac, plaintext, slot.scratch));
-            slot.mac.doFinal(slot.scratch, 0);
+                    CryptoSupport.updateMacUtf8(mac, plaintext, slot.scratch));
+            mac.doFinal(slot.scratch, 0);
             int outLen = 4 + ((HMAC_SHA256_BYTES * 4 + 2) / 3);
             int outOff = HMAC_SHA256_BYTES;
             byte[] scratch = slot.scratch;
@@ -590,11 +698,12 @@ public final class JcaFieldEncryption {
             slot.scratchDirty = Math.max(slot.scratchDirty, outOff + outLen);
             return new String(scratch, outOff, outLen, StandardCharsets.US_ASCII);
         } catch (GeneralSecurityException | java.security.ProviderException failure) {
+            discardBrokenSlot(slot);
             slot = null;
             throw new CacheEncryptionException(CRYPTO_FAILURE);
         } finally {
             releaseSlot(slot);
-            releasePermit();
+            releasePermit(permitStripe);
         }
     }
 
@@ -607,7 +716,7 @@ public final class JcaFieldEncryption {
         CryptoSupport.component(namespace, MAX_NAMESPACE_BYTES);
         CryptoSupport.name(purpose);
         if (parts == null || parts.size() > MAX_INTENT_PARTS) throw new CacheEncryptionException(FIELD_LIMIT);
-        acquire();
+        int permitStripe = acquirePermit();
         CryptoSlot slot = null;
         try {
             KeyMaterial material;
@@ -616,16 +725,16 @@ public final class JcaFieldEncryption {
             if (material == null || material.blindIndexKey() == null)
                 throw new CacheEncryptionException(INTENT_KEY_UNAVAILABLE);
             slot = borrowSlot();
-            slot.initMacIfNeeded(material.blindIndexKey());
+            Mac mac = slot.initMacIfNeeded(material.blindIndexKey());
             slot.scratchDirty = slot.scratch.length;
-            int bytes = intentPart(slot.mac, "cachedb:protected-intent:v1", 0, slot.scratch);
-            bytes = intentPart(slot.mac, ring, bytes, slot.scratch);
-            bytes = intentPart(slot.mac, namespace, bytes, slot.scratch);
-            bytes = intentPart(slot.mac, purpose, bytes, slot.scratch);
-            intentLength(slot.mac, parts.size(), slot.scratch);
+            int bytes = intentPart(mac, "cachedb:protected-intent:v1", 0, slot.scratch);
+            bytes = intentPart(mac, ring, bytes, slot.scratch);
+            bytes = intentPart(mac, namespace, bytes, slot.scratch);
+            bytes = intentPart(mac, purpose, bytes, slot.scratch);
+            intentLength(mac, parts.size(), slot.scratch);
             bytes += 4;
-            for (String part : parts) bytes = intentPart(slot.mac, part, bytes, slot.scratch);
-            slot.mac.doFinal(slot.scratch, 0);
+            for (String part : parts) bytes = intentPart(mac, part, bytes, slot.scratch);
+            mac.doFinal(slot.scratch, 0);
             int outLen = 4 + ((HMAC_SHA256_BYTES * 4 + 2) / 3);
             int outOff = HMAC_SHA256_BYTES;
             byte[] scratch = slot.scratch;
@@ -634,12 +743,13 @@ public final class JcaFieldEncryption {
             return new String(scratch, outOff, outLen, StandardCharsets.US_ASCII);
         } catch (CacheEncryptionException safe) { throw safe; }
         catch (GeneralSecurityException | java.security.ProviderException unsafe) {
+            discardBrokenSlot(slot);
             slot = null;
             throw new CacheEncryptionException(INTENT_KEY_UNAVAILABLE);
         } catch (RuntimeException unsafe) { throw new CacheEncryptionException(INVALID_TEXT); }
         finally {
             releaseSlot(slot);
-            releasePermit();
+            releasePermit(permitStripe);
         }
     }
 
@@ -660,16 +770,28 @@ public final class JcaFieldEncryption {
         mac.update(scratch, 0, 4);
     }
 
-    private void acquire() {
-        while (true) {
-            int current = permitCounter.permits;
-            if (current >= maxConcurrent) throw new CacheEncryptionException(SATURATED);
-            if (PaddedPermitCounter.PERMITS.compareAndSet(permitCounter, current, current + 1)) return;
+    private int acquirePermit() {
+        long tid = Thread.currentThread().threadId();
+        int start = ((int) (tid ^ (tid >>> 5))) & permitStripeMask;
+        int stripes = permitStripes.length;
+        for (int i = 0; i < stripes; i++) {
+            int idx = (start + i) & permitStripeMask;
+            PaddedPermitCounter counter = permitStripes[idx];
+            while (true) {
+                int current = counter.permits;
+                if (current >= counter.quota) {
+                    break;
+                }
+                if (PaddedPermitCounter.PERMITS.compareAndSet(counter, current, current + 1)) {
+                    return idx;
+                }
+            }
         }
+        throw new CacheEncryptionException(SATURATED);
     }
 
-    private void releasePermit() {
-        PaddedPermitCounter.PERMITS.getAndAdd(permitCounter, -1);
+    private void releasePermit(int stripe) {
+        PaddedPermitCounter.PERMITS.getAndAdd(permitStripes[stripe], -1);
     }
 
     private KeyMaterial current(String ring) {

@@ -229,12 +229,14 @@ public final class RedisProjectionRepository<T, ID, P> implements ProjectionRepo
             }
             observationTier(Tier.REDIS);
             try (var indexScope = readRuntime.queryIndexManager().openQueryScope()) {
-                readRuntime.queryIndexManager().warm(querySpec);
                 Optional<List<P>> rankedWindowResult = queryViaRankedProjectionWindow(querySpec);
                 if (rankedWindowResult.isPresent()) {
                     List<P> result = rankedWindowResult.get();
                     cacheHotQuery(hotQueryCacheKey, result);
                     return result;
+                }
+                if (readRuntime.queryIndexManager().needsSynchronousWarm(querySpec)) {
+                    readRuntime.queryIndexManager().warm(querySpec);
                 }
                 boolean sortedIndexScan = readRuntime.queryIndexManager().supportsSortedIndexScan(querySpec);
                 boolean primarySortedScan =

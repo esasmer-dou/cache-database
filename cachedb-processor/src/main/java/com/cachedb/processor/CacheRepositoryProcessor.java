@@ -2188,7 +2188,14 @@ public final class CacheRepositoryProcessor extends AbstractProcessor {
         if (!route.query().redisCompositeIndex().isEmpty()) {
             out.append("        return ").append(renderDirectBaseQuery(route, sortsConstant(route), "window.limit()")).append(";\n    }\n\n");
         } else {
-            String baseExpr = isAllConstantQuery(route.query())
+            boolean allConst = isAllConstantQuery(route.query());
+            if (!allConst) {
+                out.append("        if (window == null || window.after() == null) {\n")
+                        .append("            int cachedb$ql = window == null ? 101 : window.queryLimit();\n")
+                        .append("            return ").append(renderDirectBaseQuery(route, sortsConstant(route), "cachedb$ql")).append(";\n")
+                        .append("        }\n");
+            }
+            String baseExpr = allConst
                     ? baseQueryConstant(route)
                     : renderDirectBaseQuery(route, "java.util.List.of()", "100");
             out.append("        com.reactor.cachedb.core.query.QuerySpec base = ").append(baseExpr).append(";\n");
