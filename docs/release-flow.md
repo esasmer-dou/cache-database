@@ -46,3 +46,15 @@ immutable.
 
 `main` is the public integration branch. Use short-lived feature branches when
 needed, delete them after merge, and never publish internal `codex/*` branches.
+
+## Release Notes & Commit Standard
+
+Every release MUST follow this permanent bilingual standard:
+
+- **Commit message:** Single short line only (e.g., `Release 1.0.0`).
+- **GitHub Release body:**
+  1. 1–2 sentence plain English summary (no `# CacheDB X.Y.Z` banner or `## English` heading).
+  2. `### Highlights` — short, user-facing bullets (avoid internal script/test paths).
+  3. `### Upgrade` — concise upgrade steps + link to `docs/releases/vX.Y.Z.md`.
+  4. `---` separator followed by `## Türkçe`, matching summary, `### Öne Çıkanlar`, and `### Geçiş` linking to `tr/docs/releases/vX.Y.Z.md`.
+- **Encoding:** UTF-8 without BOM and accurate Turkish diacritics (`ç, ğ, ı, İ, ö, ş, ü`).

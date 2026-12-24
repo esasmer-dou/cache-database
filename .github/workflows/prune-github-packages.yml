@@ -1,0 +1,84 @@
+name: Prune Old GitHub Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      keepVersion:
+        description: Exact Maven package version to retain across all CacheDB packages
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Delete obsolete Maven package versions (keep only keepVersion)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          KEEP_VERSION: ${{ inputs.keepVersion }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:KEEP_VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            throw "keepVersion must be a stable semantic version: $($env:KEEP_VERSION)"
+          }
+          $packages = @(
+            'com.reactor.cachedb.cache-database',
+            'com.reactor.cachedb.cachedb-bom',
+            'com.reactor.cachedb.cachedb-annotations',
+            'com.reactor.cachedb.cachedb-processor',
+            'com.reactor.cachedb.cachedb-core',
+            'com.reactor.cachedb.cachedb-json',
+            'com.reactor.cachedb.cachedb-storage-redis',
+            'com.reactor.cachedb.cachedb-storage-jdbc',
+            'com.reactor.cachedb.cachedb-storage-postgres',
+            'com.reactor.cachedb.cachedb-storage-mssql',
+            'com.reactor.cachedb.cachedb-storage-oracle',
+            'com.reactor.cachedb.cachedb-starter',
+            'com.reactor.cachedb.cachedb-spring-boot-starter',
+            'com.reactor.cachedb.cachedb-reactor',
+            'com.reactor.cachedb.cachedb-spring-data',
+            'com.reactor.cachedb.cachedb-spring-boot-starter-postgres',
+            'com.reactor.cachedb.cachedb-spring-boot-starter-mssql',
+            'com.reactor.cachedb.cachedb-spring-boot-starter-oracle',
+            'com.reactor.cachedb.cachedb-spring-boot-starter-admin',
+            'com.reactor.cachedb.cachedb-spring-boot-test',
+            'com.reactor.cachedb.cachedb-maven-plugin',
+            'com.reactor.cachedb.cachedb-migration-recipes',
+            'com.reactor.cachedb.cachedb-examples'
+          )
+          $deleted = 0
+          $kept = 0
+          $missing = 0
+          foreach ($pkg in $packages) {
+            $versionsJson = gh api --paginate "/users/$($env:OWNER)/packages/maven/$pkg/versions?per_page=100" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              if ($versionsJson -match '404') {
+                Write-Host "Package not found (skipping): $pkg"
+                $missing++
+                continue
+              }
+              throw "Failed listing versions for $pkg : $versionsJson"
+            }
+            $versions = $versionsJson | ConvertFrom-Json
+            foreach ($v in @($versions)) {
+              if ($v.name -eq $env:KEEP_VERSION) {
+                $kept++
+                continue
+              }
+              Write-Host "Deleting $pkg version $($v.name) (id=$($v.id))..."
+              gh api -X DELETE "/users/$($env:OWNER)/packages/maven/$pkg/versions/$($v.id)"
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed deleting $pkg version $($v.name)"
+              }
+              $deleted++
+            }
+          }
+          Write-Host "Package prune complete: kept=$kept (version=$($env:KEEP_VERSION)), deleted=$deleted, missing=$missing"

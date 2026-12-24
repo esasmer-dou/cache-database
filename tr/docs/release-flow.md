@@ -49,3 +49,15 @@ kalır.
 `main`, herkese açık entegrasyon branch'idir. Gerektiğinde kısa ömürlü feature
 branch kullan, merge sonrasında sil ve iç çalışma için kullanılan `codex/*`
 branch'lerini remote'a gönderme.
+
+## Sürüm Notları ve Commit Standardı
+
+Her sürümde aşağıdaki iki dilli standart kalıcı olarak uygulanır:
+
+- **Commit mesajı:** Yalnızca kısa tek satır (ör. `Release 1.0.0`).
+- **GitHub Release metni:**
+  1. 1–2 cümlelik sade İngilizce özet (`# CacheDB X.Y.Z` üst başlığı veya `## English` olmadan).
+  2. `### Highlights` — kısa, kullanıcı odaklı maddeler (iç betik/test yolları olmadan).
+  3. `### Upgrade` — kısa geçiş adımı ve `docs/releases/vX.Y.Z.md` bağlantısı.
+  4. `---` ayracı ardından `## Türkçe`, eşdeğer Türkçe özet, `### Öne Çıkanlar` ve `tr/docs/releases/vX.Y.Z.md` bağlantılı `### Geçiş`.
+- **Kodlama:** BOM'suz UTF-8 ve eksiksiz Türkçe karakterler (`ç, ğ, ı, İ, ö, ş, ü`).
