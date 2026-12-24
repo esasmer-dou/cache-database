@@ -109,14 +109,25 @@ class Faz6ComparativeBenchmarkTest {
         long cNewAlloc = (allocBytes() - cNewA0) / obsIters;
 
         // 8-thread contention measurement on collector (v0.19.6 LongAccumulator cell scan vs v0.19.7 AtomicLong opaque)
+        // Warm up + take best-of-3 to suppress single-shot OS scheduler / CI VM preemption jitter.
         int threads = 8;
         int perThread = 50_000;
-        long oldParNs = runConcurrent(threads, () -> {
-            for (int i = 0; i < perThread; i++) v196Collector.record("orders.findById", 120L);
+        runConcurrent(threads, () -> {
+            for (int i = 0; i < 5_000; i++) v196Collector.record("orders.findById", 120L);
         });
-        long newParNs = runConcurrent(threads, () -> {
-            for (int i = 0; i < perThread; i++) v197Collector.recordRedisRead("orders.findById", 120L);
+        runConcurrent(threads, () -> {
+            for (int i = 0; i < 5_000; i++) v197Collector.recordRedisRead("orders.findById", 120L);
         });
+        long oldParNs = Long.MAX_VALUE;
+        long newParNs = Long.MAX_VALUE;
+        for (int round = 0; round < 3; round++) {
+            oldParNs = Math.min(oldParNs, runConcurrent(threads, () -> {
+                for (int i = 0; i < perThread; i++) v196Collector.record("orders.findById", 120L);
+            }));
+            newParNs = Math.min(newParNs, runConcurrent(threads, () -> {
+                for (int i = 0; i < perThread; i++) v197Collector.recordRedisRead("orders.findById", 120L);
+            }));
+        }
 
         // 1b. Zero-box QueryEvaluator Long range matching vs BigDecimal.valueOf baseline
         QueryEvaluator evaluator = new QueryEvaluator();

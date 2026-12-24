@@ -4,13 +4,14 @@ English | [Türkçe](../tr/docs/surum-gecmisi.md) · [Changelog](../CHANGELOG.md
 
 All published CacheDB artifacts are available without authentication from the public Maven repository (`https://esasmer-dou.github.io/cache-database/maven2`) and on [GitHub Releases](https://github.com/esasmer-dou/cache-database/releases).
 
-- **Java 21+ applications:** Use the **`0.19.x`** line (latest: **[0.19.14](releases/v0.19.14.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md).
+- **Java 21+ applications:** Use the **`1.x`** line (latest: **[1.0.0](releases/v1.0.0.md)**). See [Upgrading to 0.19](upgrading-to-0.19.md) for Java 17 -> 21 upgrades.
 - **Java 17 applications:** Use **[0.18.1](releases/v0.18.1.md)** on the `0.18.x` line.
 
 ## Releases
 
 | Version | Date | Java | Highlights |
 | --- | --- | --- | --- |
+| **[1.0.0](releases/v1.0.0.md)** | 2026-12-24 | 21+ | SemVer `1.x` & Feature/Perf Freeze, hardened Lua trailer matrix & modular Redis core, Grafana/Prometheus observability pack, Maven Central POM readiness |
 | **[0.19.14](releases/v0.19.14.md)** | 2026-12-24 | 21+ | Fix Lua `and nil or` guard in `cachedb-upsert-body.lua` for live Redis hot-set writes and stabilize CI |
 | **[0.19.13](releases/v0.19.13.md)** | 2026-12-24 | 21+ | Fix Redis Lua hot-set trailer parsing (`genMarker` collision with `cachedb:hotset:v1`) on live Redis |
 | **[0.19.12](releases/v0.19.12.md)** | 2026-12-24 | 21+ | 1024-stripe L1, 0-RTT query/MSSQL warm paths, 1-RTT SQL fences/UNNEST/OPENJSON, 2.63× sort (-59% heap), 16-stripe crypto & budget |

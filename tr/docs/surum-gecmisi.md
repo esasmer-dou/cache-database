@@ -4,13 +4,14 @@
 
 Yayımlanan tüm CacheDB paketlerine kimlik doğrulaması olmadan herkese açık Maven deposundan (`https://esasmer-dou.github.io/cache-database/maven2`) ve [GitHub Sürümleri](https://github.com/esasmer-dou/cache-database/releases) sayfasından ulaşabilirsiniz.
 
-- **Java 21+ uygulamaları:** **`0.19.x`** hattını kullanın (güncel: **[0.19.14](releases/v0.19.14.md)**). Bkz. [0.19 Geçiş Rehberi](upgrading-to-0.19.md).
+- **Java 21+ uygulamaları:** **`1.x`** hattını kullanın (güncel: **[1.0.0](releases/v1.0.0.md)**). Java 17 -> 21 geçişi için bkz. [0.19 Geçiş Rehberi](upgrading-to-0.19.md).
 - **Java 17 uygulamaları:** `0.18.x` hattındaki **[0.18.1](releases/v0.18.1.md)** sürümünü kullanın.
 
 ## Sürümler
 
 | Sürüm | Tarih | Java | Öne Çıkanlar |
 | --- | --- | --- | --- |
+| **[1.0.0](releases/v1.0.0.md)** | 2026-12-24 | 21+ | SemVer `1.x` ve Özellik/Performans Dondurma, sertleştirilmiş Lua protokolü ve modüler Redis çekirdeği, Grafana/Prometheus paketi, Maven Central POM hazırlığı |
 | **[0.19.14](releases/v0.19.14.md)** | 2026-12-24 | 21+ | Canlı Redis sıcak-küme yazımları için Lua `and nil or` düzeltmesi ve CI kararlılığı |
 | **[0.19.13](releases/v0.19.13.md)** | 2026-12-24 | 21+ | Canlı Redis'te sıcak-küme Lua ek ayrıştırma düzeltmesi (`cachedb:hotset:v1` / `genMarker` çakışması) |
 | **[0.19.12](releases/v0.19.12.md)** | 2026-12-24 | 21+ | 1024-şeritli L1, 0-RTT sorgu/MSSQL oturumu, 1-RTT SQL fence/UNNEST/OPENJSON, 2,63× sıralama (-%59 heap), 16-şeritli kripto ve bütçe |

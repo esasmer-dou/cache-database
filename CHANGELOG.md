@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.0.0] - 2026-12-24
+
+Opens the SemVer `1.x` stability line and Feature & Performance Freeze, hardens the Redis Lua trailer protocol and modular core, adds contract-tested Grafana/Prometheus observability & sizing templates, and completes Maven Central Portal POM readiness. Drop-in compatible with `0.19.x`. ([EN](docs/releases/v1.0.0.md) · [TR](tr/docs/releases/v1.0.0.md))
+
+- **Feature & Performance Freeze:** Freezes public APIs, generated contracts, binary codecs (`BINARY_V2`, `~SC3:`), and `cachedb_v019` Redis Functions (`libraryVersion=1.0.0`) for backward-compatible `1.x` evolution.
+- **Hardened Lua Trailer & Modular Core:** Centralized `RedisUpsertTrailer` with 64-case String + Binary matrix tests; extracted `RedisVerifiedOwnersCache`, `RedisSingleFlightBoxes`, `RedisScoreRangePlanner` (fixing mixed range boundary inclusivity), and `RedisQueryScriptCatalog`; stabilized `Faz9RedisComparativeBenchmarkTest` JIT TLAB allocation check.
+- **Observability & Capacity Pack:** Added importable Grafana dashboard, Prometheus alert rules, 1M–50M RAM sizing tables, zero-downtime schema-evolution checklists, and `ObservabilityArtifactsContractTest`.
+- **Maven Central Readiness:** Added missing `<description>` metadata across all 23 publishable POMs, excluded internal test modules from Central uploads, added automated Maven Central readiness checks, and added EN/TR publishing guides.
+
+---
+
 ## [0.19.14] - 2026-12-24
 
 Replaces the Lua `and nil or` ternary trap in `cachedb-upsert-body.lua` with an explicit guard so live Redis hot-set writes always skip generation-marker parsing cleanly, and stabilizes CI benchmark jitter. Compatible with `0.19.x`. ([EN](docs/releases/v0.19.14.md) · [TR](tr/docs/releases/v0.19.14.md))

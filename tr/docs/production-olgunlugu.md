@@ -38,12 +38,14 @@ canlıya geçiş kontrolleri ayrı kalır.
 
 ## Production GA Framework Kontrolleri
 
-`0.19.14`, numaralandırılmış bir framework paket sürümüdür. Sürüm notlarında ham T4
-(`PASS_BY_ACCEPTANCE_EXCEPTION`) ve ayrı fiziksel Data Guard / topoloji doğrulama
-sınırları açıkça belirtilir. Kararlı sürüm numarası
-veya başarılı `FrameworkPackage` dağıtım kontrolü, tam GA onayı olarak sunulamaz.
-Varsayılan hazırlık kapsamı `ProductionGA` olarak kalır; aynı commit üzerindeki
-Data Guard workflow'u başarılı değilse bu kontrol başarısız olur.
+`1.0.0`, **Özellik ve Performans Dondurma** politikasıyla SemVer `1.x` hattını
+başlatan numaralandırılmış bir framework paket sürümüdür (`1.0.x` genel API ve
+iletim biçimini bozmadan yalnızca hata, kararlılık ve güvenlik düzeltmeleri
+sunar). Sürüm notlarında ham T4 (`PASS_BY_ACCEPTANCE_EXCEPTION`) ve ayrı fiziksel
+Data Guard / topoloji doğrulama sınırları açıkça belirtilir. Kararlı sürüm
+numarası veya başarılı `FrameworkPackage` dağıtım kontrolü, tam GA onayı olarak
+sunulamaz. Varsayılan hazırlık kapsamı `ProductionGA` olarak kalır; aynı commit
+üzerindeki Data Guard workflow'u başarılı değilse bu kontrol başarısız olur.
 
 | Kontrol | Zorunlu kanıt |
 | --- | --- |

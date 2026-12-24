@@ -5,9 +5,9 @@ Turkish version: [tr/DOKUMAN_HARITASI.md](tr/DOKUMAN_HARITASI.md)
 This page is the entry point for CacheDB documentation. It is organized by the
 questions a new user or technical lead is likely to ask.
 
-## 0.19.14 Release
+## 1.0.0 Release
 
-`0.19.14` is the latest release on the Java 21 `0.19.x` line. Start with the [v0.19.14 Release Notes](docs/releases/v0.19.14.md), [v0.19.13 Release Notes](docs/releases/v0.19.13.md), [Upgrading to CacheDB 0.19](docs/upgrading-to-0.19.md), and [Release History](docs/release-history.md).
+`1.0.0` opens the SemVer `1.x` stability line on Java 21 with a Feature & Performance Freeze (`1.0.x` ships bug/reliability/security fixes only). Start with the [v1.0.0 Release Notes](docs/releases/v1.0.0.md), [Observability & Sizing Pack](docs/observability/README.md), [Maven Central Publishing Guide](docs/maven-central-publishing.md), and [Release History](docs/release-history.md).
 
 ## First-Time Reader Path
 
@@ -39,7 +39,7 @@ For bulk L1 reads, soft TTL, causal tokens, facets and composite indexes, see
 | How do I configure server-assisted L1 tracking and invalidation? | [Server-Assisted Near-Cache Invalidation](docs/server-assisted-invalidation.md) and [Tracking Configuration](docs/near-cache-tracking-configuration.md) |
 | How do I use bounded async or Reactor APIs? | [Bounded Async and Reactor APIs](docs/async-reactor.md), [Redis Native Async Reads](docs/redis-native-async.md), and [Generated Repository Async Access](docs/generated-repository-async.md) |
 | How do tenant COUNT/FACET queries and explicit read models work? | [Redis Aggregation and Facets](docs/redis-aggregation.md) and [COUNT/FACET Read Models](docs/count-facet-read-model.md) |
-| How do I wire Micrometer or OpenTelemetry observations? | [Cache Observations and Tracing](docs/cache-observation.md) |
+| How do I wire Micrometer or OpenTelemetry observations? | [Cache Observations and Tracing](docs/cache-observation.md) and [Grafana/Prometheus Pack & Capacity Sizing](docs/observability/README.md) |
 | How are Redis JMH benchmarks and acceptance thresholds evaluated? | [Redis Performance Benchmarks](docs/performance-benchmarks.md) |
 | How do composite sort/range/seek indexes and rebuild fences work? | [Composite Range Indexes](docs/composite-range-indexes.md) and [Standalone Index Snapshots](docs/redis-standalone-index-snapshots.md) |
 | How do I migrate or use compile-time Spring Data repositories? | [Spring Data Migration](docs/spring-data-migration.md) and [Declarative Data Controls](docs/declarative-data-controls.md) |
@@ -72,7 +72,7 @@ For bulk L1 reads, soft TTL, causal tokens, facets and composite indexes, see
 | Stable release or application-specific production boundary? | [Production Readiness Contract](PRODUCTION_GA_CRITERIA.md) and [Stable Release Launch Kit](docs/stable-release-launch-kit.md) |
 | How do I decide whether a GA release can ship? | [Production GA Release Runbook](docs/production-ga-release-runbook.md) |
 | How do I cut a release? | [Release Flow](docs/release-flow.md) |
-| What is missing for Maven Central? | [Maven Central Publish Checklist](docs/maven-central-publish-checklist.md) |
+| What is missing for Maven Central? | [Maven Central Publishing Guide](docs/maven-central-publishing.md) and [Maven Central Publish Checklist](docs/maven-central-publish-checklist.md) |
 
 ## By Reader Type
 

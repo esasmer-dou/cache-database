@@ -7,11 +7,12 @@
     <parent>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cache-database</artifactId>
-        <version>0.19.14</version>
+        <version>1.0.0</version>
     </parent>
 
     <artifactId>cachedb-examples</artifactId>
     <name>cachedb-examples</name>
+    <description>Reference domain entities, projections, and runnable examples for CacheDB</description>
 
     <dependencies>
         <dependency>

@@ -173,10 +173,6 @@ public final class RedisFunctionExecutor {
             int hotEntityLimit,
             boolean lruEvict) {}
 
-    private static final byte[] HOTSET_MARKER_BYTES =
-            "cachedb:hotset:v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-    private static final byte[] ZERO_BYTE = new byte[] {'0'};
-    private static final byte[] ONE_BYTE = new byte[] {'1'};
     private static final String BATCH_EVICT_SENTINEL = "__CDB_HOT_EVICT__";
 
     boolean supportsInLuaHotSet() {
@@ -278,52 +274,19 @@ public final class RedisFunctionExecutor {
     }
 
     private static List<String> appendHotSetKeyString(List<String> baseKeys, HotSetFusion hotSet) {
-        ArrayList<String> out = new ArrayList<>(baseKeys.size() + 1);
-        out.addAll(baseKeys);
-        out.add(hotSet.hotSetKey());
-        return out;
+        return RedisUpsertTrailer.appendHotSetKeyString(baseKeys, hotSet);
     }
 
     private static List<String> appendHotSetArgsString(List<String> baseArgs, int hotKeyIndex, HotSetFusion hotSet) {
-        int colCount = baseArgs.size() > 19 ? Integer.parseInt(baseArgs.get(19)) : 0;
-        // Align trailerIndex + 7 (Lua 1-indexed) = 27 + 2 * colCount (0-indexed) even when near-cache invalidation is absent.
-        int minBeforeHotSet = 27 + (colCount * 2);
-        int padding = Math.max(0, minBeforeHotSet - baseArgs.size());
-        ArrayList<String> out = new ArrayList<>(baseArgs.size() + padding + 5);
-        out.addAll(baseArgs);
-        for (int i = 0; i < padding; i++) {
-            out.add("");
-        }
-        out.add("cachedb:hotset:v1");
-        out.add(Integer.toString(hotKeyIndex));
-        out.add(Long.toString(hotSet.nowMillis()));
-        out.add(Integer.toString(hotSet.hotEntityLimit()));
-        out.add(hotSet.lruEvict() ? "1" : "0");
-        return out;
+        return RedisUpsertTrailer.appendHotSetArgsString(baseArgs, hotKeyIndex, hotSet);
     }
 
     private static List<byte[]> appendHotSetKeyBytes(List<byte[]> baseKeys, HotSetFusion hotSet) {
-        ArrayList<byte[]> out = new ArrayList<>(baseKeys.size() + 1);
-        out.addAll(baseKeys);
-        out.add(hotSet.hotSetKeyBytes());
-        return out;
+        return RedisUpsertTrailer.appendHotSetKeyBytes(baseKeys, hotSet);
     }
 
     private static List<byte[]> appendHotSetArgsBytes(List<byte[]> baseArgs, int hotKeyIndex, HotSetFusion hotSet) {
-        int colCount = baseArgs.size() > 19 ? (int) RedisBinaryKeyPrefixes.parseAsciiLong(baseArgs.get(19)) : 0;
-        int minBeforeHotSet = 27 + (colCount * 2);
-        int padding = Math.max(0, minBeforeHotSet - baseArgs.size());
-        ArrayList<byte[]> out = new ArrayList<>(baseArgs.size() + padding + 5);
-        out.addAll(baseArgs);
-        for (int i = 0; i < padding; i++) {
-            out.add(RedisBinaryKeyPrefixes.EMPTY_BYTES);
-        }
-        out.add(HOTSET_MARKER_BYTES);
-        out.add(RedisBinaryKeyPrefixes.encodeLongAscii(hotKeyIndex));
-        out.add(RedisBinaryKeyPrefixes.encodeLongAscii(hotSet.nowMillis()));
-        out.add(RedisBinaryKeyPrefixes.encodeLongAscii(hotSet.hotEntityLimit()));
-        out.add(hotSet.lruEvict() ? ONE_BYTE : ZERO_BYTE);
-        return out;
+        return RedisUpsertTrailer.appendHotSetArgsBytes(baseArgs, hotKeyIndex, hotSet);
     }
 
     public boolean enabled() {

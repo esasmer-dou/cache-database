@@ -106,7 +106,8 @@ class Faz7Proposal2BatchUpsertWriteFusionTest {
     @Test
     void luaLibraryRendersBatchUpsertFunctionWithVersion0199() {
         RedisFunctionsConfig cfg = RedisFunctionsConfig.defaults();
-        assertTrue(cfg.libraryVersion().startsWith("0.19."), "Expected 0.19.x libraryVersion, got " + cfg.libraryVersion());
+        assertTrue(cfg.libraryVersion().startsWith("0.19.") || cfg.libraryVersion().startsWith("1."),
+                "Expected 0.19.x or 1.x libraryVersion, got " + cfg.libraryVersion());
         String source = new RedisFunctionLibrarySource().render(cfg);
         assertTrue(source.contains("redis.register_function('entity_upsert_v019_batch'"));
         assertTrue(source.contains("cachedb_upsert_slice(keys, kOffs[i], kcs[i], args, aOffs[i], acs[i], batchCtx)"));

@@ -7,11 +7,12 @@
     <parent>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cache-database</artifactId>
-        <version>0.19.14</version>
+        <version>1.0.0</version>
     </parent>
 
     <artifactId>cachedb-starter</artifactId>
     <name>cachedb-starter</name>
+    <description>Framework-neutral runtime bootstrapper, admin dashboard, and write-behind coordinator for CacheDB</description>
 
     <dependencies>
         <dependency>

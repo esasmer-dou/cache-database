@@ -289,7 +289,7 @@ export function validateSampleMatrix(read,parseScript=()=>{}){
                 'Merging must remain explicit opt-in, including demo');
             check(base['sample.cache-api.enabled']==='false'&&base['sample.range-data.enabled']==='false','Non-demo APIs must default false');
             for(const[key,value]of Object.entries(manifest.demoRequired))check(demo[key]===value,'Demo property differs: '+key);
-            const rootPom=read('pom.xml'),expectedVersion=(rootPom.match(/<artifactId>cache-database<\/artifactId>\s*<version>(0\.19\.\d+)<\/version>/)||[])[1];
+            const rootPom=read('pom.xml'),expectedVersion=(rootPom.match(/<artifactId>cache-database<\/artifactId>\s*<version>((?:0\.19|[1-9]\d*\.\d+)\.\d+)<\/version>/)||[])[1];
             const pom=read(root+'/pom.xml');check(Boolean(expectedVersion)&&pom.includes('<cachedb.version>'+expectedVersion+'</cachedb.version>'),'Unaligned sample version');
             for(const artifact of ['cachedb-reactor','cachedb-spring-data']){
                 const deps=[...pom.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)].filter(m=>m[0].includes('<artifactId>'+artifact+'</artifactId>'));

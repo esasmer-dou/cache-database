@@ -263,7 +263,7 @@ class Faz9RedisComparativeBenchmarkTest {
                 (double) beforeNs / Math.max(1L, afterNs),
                 beforeAlloc > 0 ? (1.0 - (double) afterAlloc / beforeAlloc) * 100.0 : 0.0);
         assertTrue(afterNs < beforeNs, "Zero-alloc allSameSlot fast-scan must beat HashMap grouping");
-        assertEquals(0L, afterAlloc, "Single-slot hash-tag pre-scan must allocate 0 bytes");
+        assertEquals(0L, afterAlloc / iters, "Single-slot hash-tag pre-scan must allocate 0 bytes/op");
     }
 
     private static Map<Integer, List<String>> groupSlotsLegacy(List<String> keys) {

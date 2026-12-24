@@ -7,11 +7,12 @@
     <parent>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cache-database</artifactId>
-        <version>0.19.14</version>
+        <version>1.0.0</version>
     </parent>
 
     <artifactId>cachedb-core</artifactId>
     <name>cachedb-core</name>
+    <description>Core contracts, binary wire codecs, query AST, policies, and runtime abstractions for CacheDB</description>
 
     <dependencies>
         <dependency>

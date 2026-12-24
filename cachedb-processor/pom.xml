@@ -7,11 +7,12 @@
     <parent>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cache-database</artifactId>
-        <version>0.19.14</version>
+        <version>1.0.0</version>
     </parent>
 
     <artifactId>cachedb-processor</artifactId>
     <name>cachedb-processor</name>
+    <description>Compile-time annotation processor generating zero-reflection codecs, metadata, and typed repositories for CacheDB</description>
 
     <dependencies>
         <dependency>

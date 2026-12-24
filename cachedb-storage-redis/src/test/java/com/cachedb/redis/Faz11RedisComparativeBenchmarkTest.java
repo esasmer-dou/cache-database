@@ -90,17 +90,11 @@ class Faz11RedisComparativeBenchmarkTest {
 
     @Test
     void benchmarkK15_HotSetAlignmentConditionalPatchDegradeAndVerifiedOwnersZeroLeak() throws Exception {
-        // 1. Verify appendHotSetArgsString aligns marker at 27 + 2*colCount even when near-cache args are omitted (size 25)
-        Method appendStr = RedisFunctionExecutor.class.getDeclaredMethod(
-                "appendHotSetArgsString", List.class, int.class, RedisFunctionExecutor.HotSetFusion.class);
-        appendStr.setAccessible(true);
-        ArrayList<String> baseArgs = new ArrayList<>(Collections.nCopies(25, ""));
-        baseArgs.set(19, "2"); // colCount = 2 -> baseArgs without near-cache has 25 + 4 = 29? Wait: 20 + 4 = 24 + 1 trailer = 25..29
+        // 1. Verify RedisUpsertTrailer.appendHotSetArgsString aligns marker at 27 + 2*colCount even when near-cache args are omitted (size 25)
         ArrayList<String> noNearArgs = new ArrayList<>(Collections.nCopies(25, "x"));
         noNearArgs.set(19, "0"); // colCount = 0 -> trailerIndex = 20 -> marker must be at 1-indexed 27 = 0-indexed 27!
         var fusion = new RedisFunctionExecutor.HotSetFusion("hot", "hot".getBytes(StandardCharsets.US_ASCII), 1000L, 500, true);
-        @SuppressWarnings("unchecked")
-        List<String> aligned = (List<String>) appendStr.invoke(null, noNearArgs, 9, fusion);
+        List<String> aligned = RedisUpsertTrailer.appendHotSetArgsString(noNearArgs, 9, fusion);
         assertEquals("cachedb:hotset:v1", aligned.get(27), "Hot-set marker must land at Lua trailerIndex+7 (0-indexed 27)");
         assertEquals("9", aligned.get(28));
 
@@ -113,30 +107,14 @@ class Faz11RedisComparativeBenchmarkTest {
                         && !upsertBody.contains("and nil or"),
                 "Hot-set trailer must never be misparsed as a malformed generation marker (no Lua nil-ternary trap)");
 
-        // 3. VerifiedOwners zero-leak test across 50,000 inserts/evictions (ENTRY_OVERHEAD_BYTES = 128L symmetric!)
-        Class<?> ownersClass = Class.forName("com.reactor.cachedb.redis.RedisEntityRepository$VerifiedOwners");
-        var ctor = ownersClass.getDeclaredConstructor();
-        ctor.setAccessible(true);
-        Object owners = ctor.newInstance();
-        Method put = ownersClass.getDeclaredMethod("put", Object.class, String.class);
-        put.setAccessible(true);
-        Method approxBytes = ownersClass.getDeclaredMethod("approxBytes");
-        approxBytes.setAccessible(true);
-        Method sizeMethod = ownersClass.getDeclaredMethod("size");
-        sizeMethod.setAccessible(true);
-        Field mapField = ownersClass.getDeclaredField("owners");
-        mapField.setAccessible(true);
+        // 3. RedisVerifiedOwnersCache zero-leak test across 50,000 inserts/evictions (ENTRY_OVERHEAD_BYTES = 128L symmetric!)
+        RedisVerifiedOwnersCache owners = new RedisVerifiedOwnersCache();
         for (int i = 0; i < 50_000; i++) {
-            put.invoke(owners, "id-" + i, "tenant-" + (i & 7));
+            owners.put("id-" + i, "tenant-" + (i & 7));
         }
-        long reportedBytes = (long) approxBytes.invoke(owners);
-        int finalSize = (int) sizeMethod.invoke(owners);
-        @SuppressWarnings("unchecked")
-        Map<String, String> innerMap = (Map<String, String>) mapField.get(owners);
-        long exactBytes = 0L;
-        for (var e : innerMap.entrySet()) {
-            exactBytes += 128L + 2L * (e.getKey().length() + e.getValue().length());
-        }
+        long reportedBytes = owners.approxBytes();
+        int finalSize = owners.size();
+        long exactBytes = owners.exactBytesForVerification();
         assertEquals(exactBytes, reportedBytes,
                 "VerifiedOwners approxBytes must have 0B drift across 50,000 inserts & evictions");
         assertTrue(finalSize > 10_000 && reportedBytes <= 4L * 1024 * 1024);
@@ -182,9 +160,7 @@ class Faz11RedisComparativeBenchmarkTest {
                 && RedisFacetIndexScripts.ORDERED_PAYLOAD_WINDOW.contains("ARGV[5]=='1'"));
 
         // K3: COMPOSITE_RANGE_PAYLOADS Lua fuses composite seek + payload MGET in 1 RTT
-        Field compField = RedisQueryIndexManager.class.getDeclaredField("COMPOSITE_RANGE_PAYLOADS");
-        compField.setAccessible(true);
-        String compLua = (String) compField.get(null);
+        String compLua = RedisQueryScriptCatalog.COMPOSITE_RANGE_PAYLOADS;
         assertTrue(compLua.contains("ZRANGE") && compLua.contains("MGET"), "COMPOSITE_RANGE_PAYLOADS must fuse ZRANGE+MGET");
 
         // K3: Impossible numeric range (amount > 50 AND amount < 10) short-circuits in 0 RTTs

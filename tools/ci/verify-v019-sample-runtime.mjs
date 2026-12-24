@@ -734,7 +734,7 @@ export function verifySampleRuntime({ repositoryRoot, receiptPath, receiptSha256
     const rootPom = xml(fs.readFileSync(safeFile(checkout, 'pom.xml'), 'utf8'));
     const reactorVersion = children(rootPom, 'version')[0]?.text.trim() ?? '';
     need(children(rootPom, 'groupId')[0]?.text.trim() === 'com.reactor.cachedb' &&
-        /^0\.19\.\d+$/.test(reactorVersion), 'Unexpected reactor version/group');
+        /^(?:0\.19|[1-9]\d*\.\d+)\.\d+$/.test(reactorVersion), 'Unexpected reactor version/group');
     const modules = children(rootPom, 'modules'); need(modules.length === 1, 'Exact reactor modules required');
     const moduleNames = children(modules[0], 'module').map(node => relative(node.text.trim()));
     sameMembers(moduleNames, moduleNames, 'Reactor modules');

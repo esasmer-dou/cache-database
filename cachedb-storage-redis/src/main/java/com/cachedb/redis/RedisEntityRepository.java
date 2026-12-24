@@ -303,56 +303,8 @@ public final class RedisEntityRepository<T, ID>
     }
     /** Null only for legacy standalone repositories without an injected runtime owner. */
     public RedisReadRuntime redisReadRuntime() { return pointReads == null ? null : pointReads.runtime(); }
-    private VerifiedOwners verifiedOwners = new VerifiedOwners();
-    private RedisEntityRepository<T, ID> withVerifiedOwners(VerifiedOwners owners) { verifiedOwners = owners; return this; }
-    private static final class VerifiedOwners {
-        private static final long ENTRY_OVERHEAD_BYTES = 128L;
-        private final java.util.concurrent.ConcurrentHashMap<String, String> owners =
-                new java.util.concurrent.ConcurrentHashMap<>(256);
-        private final java.util.concurrent.atomic.AtomicLong approxBytes =
-                new java.util.concurrent.atomic.AtomicLong();
-        private final java.util.concurrent.atomic.AtomicBoolean evicting =
-                new java.util.concurrent.atomic.AtomicBoolean();
-        String get(Object id) { return owners.get(String.valueOf(id)); }
-        int size() { return owners.size(); }
-        long approxBytes() { return approxBytes.get(); }
-        void put(Object id, String owner) {
-            String key = String.valueOf(id);
-            if (key.length() > 4096) return;
-            if ((owners.size() >= 16_384 || approxBytes.get() >= 4L * 1024 * 1024)
-                    && !owners.containsKey(key)
-                    && evicting.compareAndSet(false, true)) {
-                try {
-                    // Partial 25% eviction prevents a cold-cache thundering herd on :tenant GETs.
-                    int toRemove = Math.max(1, owners.size() >>> 2);
-                    var it = owners.entrySet().iterator();
-                    long freedBytes = 0L;
-                    while (toRemove-- > 0 && it.hasNext()) {
-                        var entry = it.next();
-                        String evictKey = entry.getKey();
-                        String evictVal = entry.getValue();
-                        if (owners.remove(evictKey, evictVal)) {
-                            freedBytes += ENTRY_OVERHEAD_BYTES + 2L * (evictKey.length() + evictVal.length());
-                        }
-                    }
-                    if (freedBytes > 0L) {
-                        long remaining = approxBytes.addAndGet(-freedBytes);
-                        if (remaining < 0L || owners.isEmpty()) approxBytes.set(0L);
-                    }
-                } finally {
-                    evicting.set(false);
-                }
-            }
-            String previous = owners.put(key, owner);
-            long delta = ENTRY_OVERHEAD_BYTES + 2L * (key.length() + owner.length());
-            if (previous != null) {
-                delta -= ENTRY_OVERHEAD_BYTES + 2L * (key.length() + previous.length());
-            }
-            if (delta != 0L) {
-                approxBytes.addAndGet(delta);
-            }
-        }
-    }
+    private RedisVerifiedOwnersCache verifiedOwners = new RedisVerifiedOwnersCache();
+    private RedisEntityRepository<T, ID> withVerifiedOwners(RedisVerifiedOwnersCache owners) { verifiedOwners = owners; return this; }
     private static final class WatchState<T, ID> {
         private final java.util.concurrent.locks.ReentrantLock registrationLock = new java.util.concurrent.locks.ReentrantLock();
         volatile RedisWatchRegistry<T, ID> registry;
@@ -2519,11 +2471,12 @@ public final class RedisEntityRepository<T, ID>
     private List<T> loadPageCoalesced(PageWindow pageWindow) {
         if (!readThroughConfig.singleFlight().enabled()) return loadPageFromSource(pageWindow);
         @SuppressWarnings("unchecked")
-        SingleFlightList<T> box = (SingleFlightList<T>) readFlights.load(
-                new ReadFlightKey("page", pageWindow, RouteCacheContext.currentContract()),
-                () -> new SingleFlightList<>(pageCacheManager.getCachedPage(pageWindow)
+        RedisSingleFlightBoxes.SingleFlightList<T> box = (RedisSingleFlightBoxes.SingleFlightList<T>) readFlights.load(
+                new RedisSingleFlightBoxes.ReadFlightKey("page", pageWindow, RouteCacheContext.currentContract()),
+                () -> new RedisSingleFlightBoxes.SingleFlightList<>(pageCacheManager.getCachedPage(pageWindow)
                         .orElseGet(() -> loadPageFromSource(pageWindow))));
-        return unwrapFlightList(box);
+        return RedisSingleFlightBoxes.unwrapList(
+                box, metadata.deeplyImmutable(), codec, readThroughConfig.singleFlight().maxResultCharacters());
     }
 
     private List<T> loadPageFromSource(PageWindow pageWindow) {
@@ -6241,56 +6194,26 @@ public final class RedisEntityRepository<T, ID>
         return (EntityQueryLoader<T>) binding.queryLoader();
     }
 
-    private static final class SingleFlightEntity<T> {
-        final T direct;
-        final java.util.concurrent.atomic.AtomicBoolean directClaimed = new java.util.concurrent.atomic.AtomicBoolean();
-        volatile String encoded;
-
-        SingleFlightEntity(T direct, String encoded) {
-            this.direct = direct;
-            this.encoded = encoded;
-        }
-    }
-
-    private static final class SingleFlightList<T> {
-        final List<T> direct;
-        final java.util.concurrent.atomic.AtomicBoolean directClaimed = new java.util.concurrent.atomic.AtomicBoolean();
-        volatile List<String> encoded;
-
-        SingleFlightList(List<T> direct) {
-            this.direct = direct == null ? List.of() : List.copyOf(direct);
-        }
-    }
-
     private Optional<T> loadByIdFromSource(ID id) {
         if (!readThroughConfig.mode().byIdEnabled() || !readThroughConfig.singleFlight().enabled())
             return loadByIdUncoalesced(id);
         @SuppressWarnings("unchecked")
-        SingleFlightEntity<T> box = (SingleFlightEntity<T>) readFlights.load(
-                new ReadFlightKey("id", id, RouteCacheContext.currentContract()), () -> {
+        RedisSingleFlightBoxes.SingleFlightEntity<T> box = (RedisSingleFlightBoxes.SingleFlightEntity<T>) readFlights.load(
+                new RedisSingleFlightBoxes.ReadFlightKey("id", id, RouteCacheContext.currentContract()), () -> {
                     if (useBinaryWire()) {
                         var raw = jedis.mgetBytes(binaryKeyPrefixes.entityKey(id), binaryKeyPrefixes.tombstoneKey(id));
                         if (raw.get(1) != null) return null;
-                        if (raw.get(0) != null) return new SingleFlightEntity<>(codec.fromWireBytes(raw.get(0)), null);
+                        if (raw.get(0) != null) return new RedisSingleFlightBoxes.SingleFlightEntity<>(codec.fromWireBytes(raw.get(0)), null);
                     } else {
                         var values = jedis.mget(fastEntityKey(id), fastTombstoneKey(id));
                         if (values.get(1) != null) return null;
                         if (values.get(0) != null) {
-                            return new SingleFlightEntity<>(codec.fromRedisValue(values.get(0)), values.get(0));
+                            return new RedisSingleFlightBoxes.SingleFlightEntity<>(codec.fromRedisValue(values.get(0)), values.get(0));
                         }
                     }
-                    return loadByIdUncoalesced(id).map(e -> new SingleFlightEntity<>(e, null)).orElse(null);
+                    return loadByIdUncoalesced(id).map(e -> new RedisSingleFlightBoxes.SingleFlightEntity<>(e, null)).orElse(null);
                 });
-        if (box == null) return Optional.empty();
-        if (metadata.deeplyImmutable() || box.directClaimed.compareAndSet(false, true)) {
-            return Optional.of(box.direct);
-        }
-        String serialized = box.encoded;
-        if (serialized == null) {
-            serialized = codec.toRedisValue(box.direct);
-            box.encoded = serialized;
-        }
-        return Optional.of(codec.fromRedisValue(serialized));
+        return RedisSingleFlightBoxes.unwrapEntity(box, metadata.deeplyImmutable(), codec);
     }
 
     private Optional<T> loadByIdUncoalesced(ID id) {
@@ -6347,53 +6270,16 @@ public final class RedisEntityRepository<T, ID>
     private List<T> loadQueryFromSource(QuerySpec querySpec) {
         if (!readThroughConfig.mode().queryEnabled() || !readThroughConfig.singleFlight().enabled())
             return loadQueryUncoalesced(querySpec);
-        var selection = new QueryFlightSelection(querySpec.rootGroup(), querySpec.sorts(), querySpec.offset(),
+        var selection = new RedisSingleFlightBoxes.QueryFlightSelection(querySpec.rootGroup(), querySpec.sorts(), querySpec.offset(),
                 querySpec.limit(), querySpec.queryTimeoutSeconds(), querySpec.fetchPlan().includes(),
                 querySpec.fetchPlan().relationLimits());
         @SuppressWarnings("unchecked")
-        SingleFlightList<T> box = (SingleFlightList<T>) readFlights.load(
-                new ReadFlightKey("query", selection, RouteCacheContext.currentContract()),
-                () -> new SingleFlightList<>(loadQueryUncoalesced(querySpec)));
-        return unwrapFlightList(box);
+        RedisSingleFlightBoxes.SingleFlightList<T> box = (RedisSingleFlightBoxes.SingleFlightList<T>) readFlights.load(
+                new RedisSingleFlightBoxes.ReadFlightKey("query", selection, RouteCacheContext.currentContract()),
+                () -> new RedisSingleFlightBoxes.SingleFlightList<>(loadQueryUncoalesced(querySpec)));
+        return RedisSingleFlightBoxes.unwrapList(
+                box, metadata.deeplyImmutable(), codec, readThroughConfig.singleFlight().maxResultCharacters());
     }
-
-    private List<T> unwrapFlightList(SingleFlightList<T> box) {
-        if (box == null || box.direct.isEmpty()) return List.of();
-        if (metadata.deeplyImmutable() || box.directClaimed.compareAndSet(false, true)) {
-            return box.direct;
-        }
-        List<String> serialized = box.encoded;
-        if (serialized == null) {
-            serialized = encodeFlightRows(box.direct);
-            box.encoded = serialized;
-        }
-        return decodeFlightRows(serialized);
-    }
-
-    private List<String> encodeFlightRows(List<T> rows) {
-        ArrayList<String> values = new ArrayList<>(rows.size());
-        long characters = 0;
-        for (T entity : rows) {
-            String value = codec.toRedisValue(entity);
-            characters += value.length();
-            if (characters > readThroughConfig.singleFlight().maxResultCharacters())
-                throw new IllegalArgumentException("Read-through flight exceeds maxResultCharacters="
-                        + readThroughConfig.singleFlight().maxResultCharacters());
-            values.add(value);
-        }
-        return List.copyOf(values);
-    }
-
-    private List<T> decodeFlightRows(List<String> values) {
-        ArrayList<T> rows = new ArrayList<>(values.size());
-        for (String value : values) rows.add(codec.fromRedisValue(value));
-        return rows;
-    }
-
-    private record ReadFlightKey(String kind, Object selection, RouteCacheContract contract) {}
-    private record QueryFlightSelection(com.reactor.cachedb.core.query.QueryGroup root,
-            List<QuerySort> sorts, int offset, int limit, int timeout, java.util.Set<String> includes,
-            Map<String, Integer> relationLimits) {}
 
     private List<T> loadQueryUncoalesced(QuerySpec querySpec) {
         RouteCacheContract contract = RouteCacheContext.currentContract();

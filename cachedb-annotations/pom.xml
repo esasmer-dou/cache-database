@@ -7,11 +7,12 @@
     <parent>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cache-database</artifactId>
-        <version>0.19.14</version>
+        <version>1.0.0</version>
     </parent>
 
     <artifactId>cachedb-annotations</artifactId>
     <name>cachedb-annotations</name>
+    <description>Compile-time annotations for CacheDB entities, projections, indexes, and routes</description>
 
     <dependencies>
         <dependency>

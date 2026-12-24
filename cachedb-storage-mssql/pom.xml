@@ -7,11 +7,12 @@
     <parent>
         <groupId>com.reactor.cachedb</groupId>
         <artifactId>cache-database</artifactId>
-        <version>0.19.14</version>
+        <version>1.0.0</version>
     </parent>
 
     <artifactId>cachedb-storage-mssql</artifactId>
     <name>cachedb-storage-mssql</name>
+    <description>Microsoft SQL Server storage dialect, TVP/MERGE batching, and source loaders for CacheDB</description>
 
     <dependencies>
         <dependency>

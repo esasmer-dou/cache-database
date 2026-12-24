@@ -536,7 +536,7 @@ try {
     const reactorModules = /<modules>([\s\S]*?)<\/modules>/.exec(rootPom)[1];
     const modules = [...reactorModules.matchAll(/<module>([^<]+)<\/module>/g)].map(match => match[1]);
     assert(modules.every(module => !module.startsWith('tools/benchmarks/')), 'Benchmark profiles must not enter the SDK fixture');
-    const reactorVersion = /<artifactId>cache-database<\/artifactId>\s*<version>(0\.19\.\d+)<\/version>/.exec(rootPom)[1];
+    const reactorVersion = /<artifactId>cache-database<\/artifactId>\s*<version>((?:0\.19|[1-9]\d*\.\d+)\.\d+)<\/version>/.exec(rootPom)[1];
     const sdk = [];
     for (const module of ['', ...modules]) {
         const pom = read(module ? module + '/pom.xml' : 'pom.xml');

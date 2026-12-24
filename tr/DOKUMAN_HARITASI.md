@@ -6,9 +6,9 @@ Bu sayfa, Türkçe dokümanların giriş kapısıdır. Amaç dosya adlarını ez
 değil, kullanıcının sorduğu soruya göre doğru belgeye hızlı gitmesini
 sağlamaktır.
 
-## 0.19.14 Sürümü
+## 1.0.0 Sürümü
 
-`0.19.14`, Java 21 `0.19.x` hattının en güncel sürümüdür. [v0.19.14 Sürüm Notları](docs/releases/v0.19.14.md), [v0.19.13 Sürüm Notları](docs/releases/v0.19.13.md), [CacheDB 0.19 Geçiş Rehberi](docs/upgrading-to-0.19.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
+`1.0.0`, Java 21 üzerinde Özellik ve Performans Dondurma politikasıyla SemVer `1.x` kararlılık hattını başlatır (`1.0.x` yalnızca hata, kararlılık ve güvenlik düzeltmeleri içerir). [v1.0.0 Sürüm Notları](docs/releases/v1.0.0.md), [Gözlemlenebilirlik ve Kapasite Rehberi](docs/gozlemlenebilirlik-panolari.md), [Maven Central Yayımlama Rehberi](docs/maven-central-yayimlama.md) ve [Sürüm Geçmişi](docs/surum-gecmisi.md) ile başlayabilirsiniz.
 
 ## İlk Kez Gelen Kullanıcı
 
@@ -41,7 +41,7 @@ ayarlarının hangi mantıkla yapılacağını anlaması için yeterli olmalıd�
 | Sunucu destekli L1 izleme ve geçersizleştirmeyi nasıl ayarlarım? | [Sunucu Destekli Yakın Önbellek Geçersizleştirmesi](docs/sunucu-destekli-gecersizlestirme.md) ve [İzleme Yapılandırması](docs/yakin-onbellek-izleme-yapilandirmasi.md) |
 | Sınırlı asenkron veya Reactor API'lerini nasıl kullanırım? | [Sınırlı Asenkron ve Reactor API'leri](docs/asenkron-reactor.md), [Redis Yerel Asenkron Okumaları](docs/redis-native-async.md) ve [Üretilen Repository ile Asenkron Erişim](docs/generated-repository-async.md) |
 | Kiracılı COUNT/FACET sorguları ve açık özet modelleri nasıl çalışır? | [Redis Aggregate ve Facet İşlemleri](docs/redis-aggregation.md) ve [COUNT/FACET Okuma Modeli](docs/count-facet-read-model.md) |
-| Micrometer veya OpenTelemetry gözlemlerini nasıl bağlarım? | [Önbellek Gözlemleri ve İzleme](docs/cache-gozlemlenebilirlik.md) |
+| Micrometer veya OpenTelemetry gözlemlerini nasıl bağlarım? | [Önbellek Gözlemleri ve İzleme](docs/cache-gozlemlenebilirlik.md) ve [Grafana/Prometheus Panoları ve Kapasite Rehberi](docs/gozlemlenebilirlik-panolari.md) |
 | Redis JMH performans ölçümleri ve kabul eşikleri nasıl değerlendirilir? | [Redis Performans Ölçümleri](docs/performans-olcumleri.md) |
 | Bileşik sıralama/aralık indeksleri ve yeniden kurma çitleri nasıl çalışır? | [Bileşik Aralık İndeksleri](docs/bilesik-aralik-indeksleri.md) ve [Bağımsız Redis İndeks Anlık Görünümleri](docs/redis-standalone-index-snapshots.md) |
 | Derleme zamanı Spring Data repository'lerine nasıl geçerim? | [Spring Data Geçiş Rehberi](docs/spring-data-migration.md) ve [Deklaratif Veri Kontrolleri](docs/deklaratif-veri-kontrolleri.md) |
@@ -74,7 +74,7 @@ ayarlarının hangi mantıkla yapılacağını anlaması için yeterli olmalıd�
 | Kararlı release ile uygulamaya özgü production sınırı nasıl ayrılır? | [Production Olgunluğu](docs/production-olgunlugu.md) ve [Stable Release Launch Kit](docs/stable-release-launch-kit.md) |
 | GA release çıkabilir mi, nasıl karar verilir? | [Production GA Release Runbook](docs/production-ga-release-runbook.md) |
 | Release nasıl kesilir? | [Release Akışı](docs/release-flow.md) |
-| Maven Central yayını için ne eksik? | [Maven Central Publish Checklist](docs/maven-central-publish-checklist.md) |
+| Maven Central yayını için ne eksik? | [Maven Central Yayımlama Rehberi](docs/maven-central-yayimlama.md) ve [Maven Central Publish Checklist](docs/maven-central-publish-checklist.md) |
 
 ## Kullanıcı Tipine Göre Rota
 
